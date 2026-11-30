@@ -1,6 +1,14 @@
-# ACM — Phase 0 prototype
+# ACM-twin
 
-A narrow, working slice of the Ambient Cognitive Mesh. Not the full ACM spec.
+[![CI](https://github.com/davieboy197/ACM-twin/actions/workflows/ci.yml/badge.svg)](https://github.com/davieboy197/ACM-twin/actions/workflows/ci.yml)
+
+**Your AI identity, signed and recoverable, that moves between the
+devices you own — private work never leaves a device you haven't
+paired.**
+
+A narrow, working slice of the Ambient Cognitive Mesh. Not the full
+ACM spec. A seed, not a product: take it, run it, argue with it,
+steal the pieces that work.
 
 ## What it does
 
