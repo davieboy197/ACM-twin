@@ -89,7 +89,11 @@ cargo run --release -p acm-node --bin bench   # measured timings
 
 See `RESEARCH.md` for the invariants, measured benchmarks,
 threat model, and open questions — written for researchers, with
-everything checkable in this repo. See `INTEGRATION.md` for what
+everything checkable in this repo. See `THINK_TANK.md` for five
+next projects that build on this one — Twin Memory, Mesh LLM
+Private Edition, Home Mesh Storage, a Twin Skill, and a Dormant
+Harvester — each with its problem, narrow first slice, and hard
+part. See `INTEGRATION.md` for what
 was borrowed from other projects (OpenDrop / TentaFlow pairing,
 exo mDNS discovery, colorful encrypted export, candle-fl / Burn /
 Flower for Phase 2) and what is still original. CI runs fmt, clippy, tests,
