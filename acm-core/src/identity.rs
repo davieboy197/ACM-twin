@@ -37,6 +37,10 @@ impl DeviceIdentity {
         *self.signing_key.verifying_key().as_bytes()
     }
 
+    pub(crate) fn signing_key_ref(&self) -> &SigningKey {
+        &self.signing_key
+    }
+
     /// Sign a capability advertisement.
     pub fn sign_capability(
         &self,
@@ -89,6 +93,11 @@ impl SignedCapability {
 
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{:02x}", b)).collect()
+}
+
+/// Hex of a public key, as used for a device ID. Shared with pairing.
+pub(crate) fn hex_pubkey(bytes: &[u8; 32]) -> String {
+    hex(bytes)
 }
 
 #[cfg(test)]

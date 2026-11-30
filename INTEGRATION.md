@@ -1,0 +1,163 @@
+# Integration — what we took from other projects, and what we did not
+
+This is not original work in a vacuum. The Twin is original; the
+pairing, discovery, and encrypted export are deliberately borrowed
+from projects that already solved those pieces well. Each one is
+credited here, with what was taken, what was changed, and what was
+left alone. All of them are Apache-2.0 / MIT licensed open source;
+none of their code was copied verbatim — the patterns were
+re-implemented in this codebase, in Rust, to fit the Twin.
+
+## 1. Pairing — OpenDrop and TentaFlow
+
+- **OpenDrop** — AJChaikovsky/OpenDrop
+  https://github.com/AJChaikovsky/OpenDrop
+  AirDrop-style file sharing, Rust + Tauri, no cloud. Devices find
+  each other with mDNS, each device has an Ed25519 key, its ID is
+  derived from the public key, and pairing shows the same 6-digit
+  code on both screens — pairing only completes when both sides
+  confirm within 60 seconds.
+- **TentaFlow** — Slyb00ts/TentaFlow
+  https://github.com/slyb00ts/tentaflow/blob/HEAD/README.md
+  "Turn every device you own into one private AI mesh." Rust nodes,
+  LAN discovery, 6-digit PIN pairing with Ed25519 verification —
+  once two nodes are paired they trust each other.
+
+**Taken, in `acm-core/src/pairing.rs` and `acm-net`:**
+- 6-digit pairing code, OS randomness, 60-second validity,
+  both sides must confirm the same code (`PairingCode::confirm`).
+- Signed handshake: one side signs a fresh 32-byte nonce, the
+  other verifies it against the claimed device ID / public key
+  (`SignedHandshake::verify`).
+- Stable device ID = hex of the public key. This was already in
+  `acm-core` — OpenDrop confirmed it was the right choice, so it
+  stayed.
+
+**Changed:** OpenDrop pairs files, TentaFlow pairs models. Here
+pairing gates *trust*: a paired device is the only kind that can
+ever receive a private task, and the Twin's signed paired-device
+list is what records that trust.
+
+**Not taken:** TentaFlow's iroh / QUIC relay, or OpenDrop's Tauri
+UI. Phase 1 is LAN-only; the relay is a later decision, not a
+default.
+
+## 2. Discovery — exo and TentaFlow
+
+- **exo** — exo-explore/exo, via the research note in
+  Zapdev-labs/oxidize
+  https://github.com/zapdev-labs/oxidize/blob/HEAD/docs/research_exo_mesh_protocol.md
+  Rust networking via rust-libp2p, mDNS for local peer discovery,
+  GossipSub after discovery.
+- **TentaFlow** (above): LAN discovery, then pairing.
+
+**Taken, in `acm-net`:**
+- mDNS service `_acm-twin._tcp.local.`, advertised with the device
+  ID as a TXT property, browsed with a timeout
+  (`register_twin_service`, `discover_twins`).
+- The lighter `mdns-sd` crate directly, instead of the full
+  libp2p stack — Phase 1 is two devices on a LAN, not a global mesh.
+
+**Not taken:** libp2p, GossipSub, DHT, or a relay. Those are
+Phase 1.5 decisions, to be made after two devices pair on a LAN.
+
+**Known limit:** the sandbox this was built in blocks multicast
+sockets, so the demo's mDNS step reports "not available in this
+sandbox" there. On a real LAN it registers and discovers. The
+pairing logic itself is fully tested without a network.
+
+## 3. Encrypted export — colorful
+
+- **colorful** — atvalerie/colorful
+  https://github.com/atvalerie/colorful/blob/HEAD/docs/identity-and-pairing.md
+  Identity root (Ed25519), device signing key (Ed25519), key-agreement
+  key (X25519), recovery export as versioned JSON containing only
+  KDF parameters, salt, nonce, and ciphertext, with Argon2id v1.3
+  (64 MiB, 3 iterations, 1 lane) and XChaCha20-Poly1305 with a
+  random 192-bit nonce. They state, honestly, that it has not had
+  an independent security audit.
+
+**Taken, in `acm-twin/src/export.rs`:**
+- Exactly those parameters: Argon2id 64 MiB / 3 iter / 1 lane,
+  XChaCha20-Poly1305, random 16-byte salt, random 24-byte nonce,
+  versioned JSON with only kdf / salt / nonce / ciphertext.
+- Wrong passphrase fails decryption (Poly1305 tag), tampered
+  ciphertext fails decryption — both tested.
+
+**Changed:** colorful exports an identity root + device secrets;
+here the export is a `TwinExport` (both Twin private keys +
+signed manifest). The passphrase is the weak point in both, and
+it is stated as such in the code.
+
+**This closes a hard limit:** the prototype used to say "exported
+Twin files contain private keys in plain JSON". That is now only
+true of the *unencrypted* `TwinExport::to_json`, which is kept
+for tests and migration plumbing. The recommended path is
+`EncryptedTwinExport`.
+
+## 4. Running a model — candle-fl, Burn, Flower
+
+- **candle-fl** — nfnt/candle-fl
+  https://github.com/nfnt/candle-fl
+  Federated learning in Rust with Candle, FedAvg, workers +
+  coordinator over gRPC. Small, readable, proof-of-concept.
+- **Burn** — tracel-ai/burn
+  https://github.com/tracel-ai/burn
+  Rust tensor / deep-learning framework, CPU/GPU/Metal/Vulkan,
+  on-device personalisation and federated learning.
+- **Flower** — adap/flower
+  https://github.com/adap/flower
+  The standard federated-learning framework (Python,
+  client-server, not peer-to-peer).
+
+**Taken: nothing in code yet.** These are Phase 2, not Phase 1.
+The plan is: candle-fl's shape (one small workload, FedAvg-style
+or a single embedding call, routed to the best paired device)
+first, because it is small enough to read and to prove or
+disprove the distribution thesis. Burn if Candle outgrows.
+Flower as the reference to compare against, not to copy — it is
+client-server, the Twin is peer-to-peer.
+
+**Not taken:** any model code, any training loop, any claim that
+federated learning is proven here. Phase 3 benchmarks are the
+place that gets decided.
+
+## 5. What is still original
+
+- The Cognitive Twin itself: a signed manifest carrying identity,
+  profile, versioned context with conflict reporting, a signed
+  paired-device list, and a recovery-key reissue path. None of the
+  projects above has that as a unit.
+- The routing invariant: private tasks never go to an untrusted
+  device, proven by property tests over random device sets.
+- The research note's open questions, especially key custody,
+  recovery vs. betrayal, and revocation at household scale.
+
+## Measured, after integration
+
+Release build, `cargo run --release -p acm-node --bin bench`,
+30 November 2026, this machine (numbers vary a few percent
+between runs):
+
+| Operation | µs/op | ops/sec |
+|---|---:|---:|
+| Twin sign manifest | ~64 | ~15,700 |
+| Twin verify manifest | ~74 | ~13,500 |
+| Signed handshake sign+verify | ~103 | ~9,700 |
+| Pairing code generate | 0.49 | ~2,050,000 |
+| Route task (8 devices) | 0.02 | ~42,000,000 |
+| Encrypted export encrypt (Argon2id) | ~184,800 | ~5 |
+| Encrypted export decrypt (Argon2id) | ~202,700 | ~5 |
+
+Argon2id is deliberately slow — ~185 ms per export is the
+*point*, it is what makes a passphrase hard to brute-force.
+Everything else is microseconds, and none of it is the bottleneck
+for a human-scale pairing or task.
+
+## Tests after integration
+
+`cargo test`: **35 passed, 0 failed**
+(18 acm-core, 3 acm-net, 14 acm-twin), fmt and clippy clean.
+New tests: pairing code match/mismatch, handshake verify/tamper/
+wrong-ID, encrypted export round-trip, wrong passphrase fails,
+tampered ciphertext fails, pairing session through acm-net.

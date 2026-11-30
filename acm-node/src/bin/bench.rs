@@ -85,6 +85,31 @@ fn main() {
         let _ = route_task(&task, &devices).unwrap();
     });
 
+    // Integrated from OpenDrop / TentaFlow.
+    use acm_core::{fresh_nonce, PairingCode};
+    bench("pairing_code generate", 1_000, || {
+        let _ = PairingCode::generate();
+    });
+    bench("signed handshake sign+verify", 1_000, || {
+        let handshake = device.sign_nonce(&fresh_nonce());
+        handshake.verify().unwrap();
+    });
+
+    // Integrated from colorful: Argon2id is deliberately slow.
+    use acm_twin::{EncryptedTwinExport, TwinExport};
+    let export = TwinExport {
+        signing_private_key: twin.signing_private_key_bytes(),
+        recovery_private_key: twin.recovery_private_key_bytes(),
+        manifest: manifest.clone(),
+    };
+    let encrypted = EncryptedTwinExport::encrypt(&export, "bench-passphrase").unwrap();
+    bench("encrypted export encrypt (Argon2id)", 10, || {
+        let _ = EncryptedTwinExport::encrypt(&export, "bench-passphrase").unwrap();
+    });
+    bench("encrypted export decrypt (Argon2id)", 10, || {
+        let _ = encrypted.decrypt("bench-passphrase").unwrap();
+    });
+
     println!("\nNote: signing is Ed25519 over a small JSON payload.");
     println!("Routing is a linear scan — O(n) in devices, negligible at this scale.");
 }

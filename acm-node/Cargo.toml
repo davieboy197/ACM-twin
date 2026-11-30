@@ -6,5 +6,7 @@ license = "Apache-2.0"
 
 [dependencies]
 acm-core = { path = "../acm-core" }
+acm-net = { path = "../acm-net" }
 acm-twin = { path = "../acm-twin" }
+mdns-sd = "0.14"
 serde_json = "1"

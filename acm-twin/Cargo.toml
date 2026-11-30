@@ -7,6 +7,8 @@ description = "Cognitive Twin for the Ambient Cognitive Mesh prototype: identity
 
 [dependencies]
 acm-core = { path = "../acm-core" }
+argon2 = "0.5"
+chacha20poly1305 = "0.10"
 ed25519-dalek = { version = "2", features = ["rand_core"] }
 rand = "0.8"
 serde = { version = "1", features = ["derive"] }

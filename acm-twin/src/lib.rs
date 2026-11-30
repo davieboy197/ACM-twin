@@ -12,9 +12,11 @@
 //!   pairing, which is Phase 1 work.
 
 pub mod context;
+pub mod export;
 pub mod identity;
 pub mod manifest;
 
 pub use context::{ContextEntry, TwinContext};
+pub use export::{EncryptedTwinExport, ExportError};
 pub use identity::{TwinError, TwinId, TwinIdentity};
 pub use manifest::{PairedDevice, TwinExport, TwinManifest, TwinProfile};

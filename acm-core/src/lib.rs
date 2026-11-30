@@ -4,8 +4,10 @@
 
 pub mod device;
 pub mod identity;
+pub mod pairing;
 pub mod task;
 
 pub use device::{Capability, DeviceId, TrustLevel};
 pub use identity::{DeviceIdentity, IdentityError, SignedCapability};
+pub use pairing::{fresh_nonce, PairingCode, PairingError, SignedHandshake};
 pub use task::{route_task, KnownDevice, Sensitivity, Task, TaskError};
