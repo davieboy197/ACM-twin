@@ -1,0 +1,141 @@
+# ACM Twin — research note
+
+A prototype, not a paper claim. Everything below is checkable in this
+repository: run the commands, read the tests, break the code and watch
+it fail (see the break/repair exercise in the project history).
+
+## The claim, narrowed
+
+Not "the full ACM works". The claim is narrower, and testable:
+
+> A personal AI identity — a Cognitive Twin — can be represented as a
+> signed manifest, carried between devices you own, with private work
+> provably never routed to an untrusted device, and with context that
+> merges without silent loss.
+
+That is what `acm-twin` + `acm-core` implement. Everything else in
+the ACM spec (FHE, ZK, BFT, CRDTs, 6G) is explicitly out of scope
+until this loop is proven.
+
+## Invariants, and how they are proven
+
+These are not assertions in a spec. They are tests in the code.
+
+### Routing
+
+1. **Private tasks never go to an untrusted device**, however strong
+   that device is. Hand test + property test over random device sets
+   (`acm-core/src/task.rs`, `property_tests`).
+2. **Public tasks pick the highest routing score** among eligible
+   devices. Property test over random device sets.
+3. **Routing score is finite and non-negative** for random hardware
+   profiles. Property test.
+
+### Twin identity and manifest
+
+4. **Twin ID = hex of the public key.** No registry, recomputable
+   by anyone holding the key.
+5. **A tampered manifest fails verification.** One changed context
+   byte breaks the Ed25519 signature.
+6. **A recovery-only manifest fails main verification** but passes
+   recovery verification — the two paths are deliberately distinct.
+7. **Export / import round-trips** preserve the Twin ID and a
+   verifiable manifest.
+
+### Context merge
+
+8. **Merge is idempotent**: merging the same context twice changes
+   nothing the second time. Property test.
+9. **Merging with an empty context changes nothing.** Property test.
+10. **Setting a value always increases its version by exactly 1.**
+    Property test.
+11. **Same-version, different-value merges are conflicts**, reported
+    to the caller, with the local value kept. Never silently overwritten.
+
+Property tests use `proptest`. If an invariant fails, proptest shrinks
+the input to the smallest failing case — that is the point: a
+researcher can trust the invariant more than a hand-picked example.
+
+## Measured performance
+
+Measured 30 November 2026, on this machine, release build,
+`cargo run --release -p acm-node --bin bench`:
+
+| Operation | µs/op | ops/sec |
+|---|---:|---:|
+| Device sign capability | 37.86 | 26,411 |
+| Device verify capability | 74.27 | 13,465 |
+| Twin sign manifest | 78.76 | 12,697 |
+| Twin verify manifest | 79.32 | 12,607 |
+| Twin verify recovery | 82.60 | 12,106 |
+| Route task (8 devices) | 0.03 | 30,975,912 |
+
+Interpretation, honestly: signing and verification are Ed25519 over a
+small JSON payload — tens of microseconds, thousands per second, far
+faster than any human-scale pairing or task routing needs. Routing is
+a linear scan, O(n) in devices, negligible at household scale.
+These numbers say nothing about FHE, ZK, model inference, or network
+latency, which are the expensive parts of the full vision and are not
+measured here.
+
+## Threat model
+
+Assumed attacker: on the local network, can impersonate a device,
+tamper with a manifest, or replay an old one. Can steal a device.
+
+Not assumed: hardware/OS trustworthy, biometrics are identity,
+a signature proves trust.
+
+Known gaps, stated in `COGNITIVE_TWIN.md`:
+
+- Exported Twin files contain private keys in plain JSON.
+- No OS keychain / secure-enclave storage yet.
+- No revocation service. Revocation is signing a new manifest
+  without the lost device.
+- No protection against a device that already holds the key and
+  is compromised.
+- Recovery key is powerful by design: it can reissue the Twin.
+  If it leaks, it betrays the Twin.
+
+## How to reproduce
+
+```bash
+cargo test          # 23 tests: unit + property tests
+cargo fmt --check
+cargo clippy --all-targets
+cargo run -p acm-node --bin demo    # two-device scenario, end to end
+cargo run --release -p acm-node --bin bench
+```
+
+CI (`.github/workflows/ci.yml`) runs fmt, clippy with `-D warnings`,
+tests, and the demo on every push / pull request.
+
+## Open questions for researchers
+
+1. **Key custody:** where should the Twin private key live on a
+   phone, a laptop, and a Pi, and how is it unlocked without
+   becoming the weakest link?
+2. **Recovery vs. betrayal:** is there a recovery design that is
+   both usable after losing a device and safe if the recovery key
+   leaks? What trade-off would you choose, and why?
+3. **Revocation at household scale:** how do you tell every device
+   you own that a key has rotated, when some of them are offline?
+4. **Context merge beyond highest-version-wins:** what should
+   happen when two devices edit the same entry at the same version
+   for weeks? Is a human conflict report enough?
+5. **When does distribution actually help?** Phase 3 benchmarks
+   (local vs. remote, latency, energy, battery) are the next
+   experiment. If they show local wins, that is a result, not a failure.
+6. **What would you steal?** If you were reviewing this as an
+   attacker, which piece — the manifest, the routing, the export,
+   the recovery — would you attack first, and what would you change?
+
+## What to steal, what to argue with
+
+Steal: the Twin manifest shape, the routing invariant, the
+context-merge conflict rule, the property tests.
+
+Argue with: the routing score (a made-up formula, not a benchmark),
+the recovery design, the lack of keychain storage, and every
+performance or cost number in the original ACM spec — none of those
+are in this prototype, on purpose.
