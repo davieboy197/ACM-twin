@@ -45,6 +45,7 @@ dependencies = [
  "acm-net",
  "acm-twin",
  "mdns-sd",
+ "serde",
  "serde_json",
 ]
 

@@ -10,4 +10,5 @@ acm-core = { path = "../acm-core" }
 acm-net = { path = "../acm-net" }
 acm-twin = { path = "../acm-twin" }
 mdns-sd = "0.14"
+serde = { version = "1", features = ["derive"] }
 serde_json = "1"

@@ -52,7 +52,14 @@ you depart. See `ONE_PROJECT.md` for the full story.
   conflict reporting on merge, signed paired-device list, signed
   manifest, JSON export/import for migration, and recovery-key
   reissue of a new Twin after the main key is lost
-- A passing test suite (`cargo test`) — 71 tests
+- A passing test suite (`cargo test`) — 90 tests
+- **Twin Skill (`skills/twin/SKILL.md`):** an agent skill that
+  lets a coding agent use the Twin — verify a manifest, route a
+  private task, resume a task that died — backed by a small CLI,
+  `twin verify` / `twin route` / `twin resume` / `twin wake-up`
+  (`cargo build -p acm-node --bin twin`). The skill's examples
+  are checked against the real code; its hard rules forbid the
+  things that would leak private work.
 - **Pairing, integrated from OpenDrop / TentaFlow:** a 6-digit code
   both sides confirm within 60 seconds, then a signed handshake
   proving the other device holds its key
