@@ -110,17 +110,30 @@ for tests and migration plumbing. The recommended path is
   The standard federated-learning framework (Python,
   client-server, not peer-to-peer).
 
-**Taken: nothing in code yet.** These are Phase 2, not Phase 1.
-The plan is: candle-fl's shape (one small workload, FedAvg-style
-or a single embedding call, routed to the best paired device)
-first, because it is small enough to read and to prove or
-disprove the distribution thesis. Burn if Candle outgrows.
-Flower as the reference to compare against, not to copy — it is
-client-server, the Twin is peer-to-peer.
+**Taken in code, 30 November 2026 — `acm-ai`, Phase 2's first
+workload.** Not a model, and not federated learning — the gate
+in front of a local model:
 
-**Not taken:** any model code, any training loop, any claim that
-federated learning is proven here. Phase 3 benchmarks are the
-place that gets decided.
+- A backend trait with two operations, `generate` and `embed`,
+  in `acm-ai/src/backend.rs`. Anything fancier is built on top.
+- `LocalBackend`: no model, no download. Summarises the first
+  sentence and embeds deterministically, so every routing and
+  trust rule can be tested without a GPU.
+- `OllamaBackend`: a real local model over HTTP
+  (`http://localhost:11434`, `ollama pull qwen2.5:1.5b`).
+  No cloud, no API key. If Ollama is not running it returns
+  `AiError::Unavailable`, never a silent cloud fallback.
+- `AiTask` / `run_ai_task`: the AI task is routed by the Twin
+  *before* any prompt is sent. Private AI tasks only run on
+  paired devices; a private task with only untrusted devices is
+  an error, not a leak. The result carries a checkpoint.
+- Demo step 11 shows it end to end; 8 new tests in `acm-ai`.
+
+**Not taken:** candle-fl's training loop, Burn, any model code
+of our own, any claim that distributed inference is proven here.
+Mesh LLM (see `THINK_TANK.md`) is the engine to compare against
+next — we are the gate, not the engine. Phase 3 benchmarks are
+the place that gets decided.
 
 ## 5. What is still original
 

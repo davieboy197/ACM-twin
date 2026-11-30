@@ -60,8 +60,14 @@ steal the pieces that work.
 - **acm-net — the networking:** Phase 1 discovery and pairing —
   mDNS on the LAN, and the pairing session tying code + handshake
   together.
+- **acm-ai — the AI:** Phase 2, the first real workload. A small
+  pluggable backend trait (`generate` / `embed`), a built-in
+  local backend that needs no model, and an Ollama backend for a
+  real local model. An AI task is routed by the Twin *before* any
+  prompt is sent — a private prompt never goes to an untrusted
+  device, even if it has the bigger model.
 - **acm-node — the runner:** the program you actually run. It puts
-  the other three together — `cargo run` for the node, `demo` for
+  the others together — `cargo run` for the node, `demo` for
   the full two-device story, `bench` for the timings.
 - **People:** davieboy197 owns the idea and the repo. The code was
   built with Guy, an AI assistant. Ideas were borrowed, with credit
@@ -72,9 +78,13 @@ steal the pieces that work.
 ## What it does NOT do
 
 - No TLS, no two-device exchange over the network yet. mDNS
-  discovery and pairing are in; the actual paired connection and
-  task execution are Phase 1 / Phase 2.
-- No actual task execution. That's Phase 2.
+  discovery and pairing are in; the actual paired connection is
+  Phase 1.
+- AI is a gate in front of a local model, not a model itself.
+  The local backend summarises and embeds deterministically for
+  tests and demos; the Ollama backend needs Ollama running
+  locally with a model pulled (`ollama pull qwen2.5:1.5b`).
+  No cloud AI, no API key, no RAG yet.
 - No encryption of payloads, FHE, ZK proofs, BFT consensus, or CRDTs.
 - No key storage. Keys live in memory and are lost on exit. Use the OS keychain before relying on this.
 

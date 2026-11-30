@@ -69,6 +69,27 @@ These are not assertions in a spec. They are tests in the code.
     elsewhere**, and never duplicates a task that already finished.
 18. **A woken untrusted device cannot continue a private task.**
 
+### AI integration
+
+19. **A private AI task is routed before any prompt is sent** —
+    routing succeeds first, then the backend is called. A prompt
+    is never handed to a backend before the Twin has chosen a
+    device for it.
+20. **A private AI task never runs on an untrusted device**, even
+    if that device has the bigger model. A public AI task may use
+    the fastest device, trusted or not.
+21. **An AI task with only untrusted devices available is an
+    error, not a leak** — the task is held, exactly like a private
+    compute task with no eligible device.
+22. **The Ollama backend fails cleanly when Ollama is not
+    running** — `AiError::Unavailable`, not a hang and not a
+    silent fallback to a cloud model. There is no cloud fallback
+    in this crate at all.
+
+All four are hand tests in `acm-ai/src/task.rs` and
+`acm-ai/src/ollama.rs`. The local backend is deterministic, so
+the routing tests do not depend on a model being installed.
+
 Property tests use `proptest`. If an invariant fails, proptest shrinks
 the input to the smallest failing case — that is the point: a
 researcher can trust the invariant more than a hand-picked example.

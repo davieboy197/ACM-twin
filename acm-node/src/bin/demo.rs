@@ -9,9 +9,7 @@
 //!    a conflict instead of silently losing one side.
 //! 5. The main Twin key is "lost" — the recovery key reissues a new Twin.
 
-use acm_core::{
-    route_task, Capability, DeviceId, DeviceIdentity, KnownDevice, Sensitivity, Task, TrustLevel,
-};
+use acm_core::{route_task, Capability, DeviceId, DeviceIdentity, KnownDevice, Task, TrustLevel};
 use acm_twin::{PairedDevice, TwinContext, TwinIdentity, TwinProfile};
 
 fn cap(name: &str, cores: u32, ram: f64, npu: bool) -> Capability {
@@ -233,6 +231,38 @@ fn main() {
             device: DeviceId("laptop".into())
         }
     );
+
+    // 11. AI integration: a private AI task is routed by the Twin
+    //    first, then run on the chosen device. The 64-core stranger
+    //    never sees the prompt, even though it is faster.
+    use acm_ai::{run_ai_task, AiBackend, AiKind, AiTask, LocalBackend};
+    use acm_core::task::Sensitivity;
+    let ai = AiTask {
+        id: "ai-1".into(),
+        prompt: "Summarise the mesh report. Second sentence.".into(),
+        sensitivity: Sensitivity::Private,
+        kind: AiKind::Summarise,
+        model: None,
+    };
+    let ai_result = run_ai_task(&ai, &known, &LocalBackend).unwrap();
+    println!("\n11. AI task (private, local backend)");
+    println!("    ran on: {}", ai_result.device.0);
+    println!("    output: {}", ai_result.output);
+    println!(
+        "    checkpoint complete: {}",
+        ai_result.checkpoint.is_complete()
+    );
+    assert_eq!(ai_result.device.0, "desktop");
+    // Ollama, if it is running locally, is the real-model backend.
+    // If it is not running, that is reported, not a crash.
+    {
+        use acm_ai::OllamaBackend;
+        let ollama = OllamaBackend::local("qwen2.5:1.5b");
+        match ollama.generate("Say hello in one sentence.") {
+            Ok(text) => println!("    ollama (qwen2.5:1.5b): {text}"),
+            Err(e) => println!("    ollama not running locally: {e}"),
+        }
+    }
 
     println!("\n=== demo complete ===");
 }

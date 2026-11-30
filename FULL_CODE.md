@@ -1,22 +1,24 @@
 # ACM-twin — Full Rust code, one file
 
 Every Rust file in the project, in one copy-paste document.
-2,467 lines across 15 files, plus the 5 `Cargo.toml` files at the end.
-Latest commit at the time this file was generated: 364cec2.
+2938 lines across 20 files, plus the 6 `Cargo.toml` files at the end.
+Latest commit at the time this file was generated: see git log.
 
 ## How to use this file
 
-1. Create the folders: `acm-core/src`, `acm-twin/src`, `acm-net/src`, `acm-node/src/bin`.
+1. Create the folders: `acm-core/src`, `acm-twin/src`, `acm-net/src`, `acm-ai/src`, `acm-node/src/bin`.
 2. For each section below, copy the code between the ```rust fences
    into the file named in the heading.
 3. Copy each `Cargo.toml` section into the matching path.
-4. Run `cargo test` — 46 tests should pass.
+4. Run `cargo test` — 54 tests should pass.
 
 Or clone the repo instead — the files are already laid out there:
 `git clone https://github.com/davieboy197/ACM-twin.git`
 
 The Twin's exported file contains private keys in plain JSON —
 use `EncryptedTwinExport` (Argon2id + XChaCha20-Poly1305) for real use.
+The Ollama backend needs Ollama running locally with a model pulled
+(`ollama pull qwen2.5:1.5b`); the local backend needs nothing.
 
 ## `acm-core/src/lib.rs`
 
@@ -2145,6 +2147,472 @@ mod tests {
 }
 ```
 
+## `acm-ai/src/lib.rs`
+
+```rust
+//! AI integrations for ACM-twin — Phase 2, the first real workload.
+//!
+//! A small, pluggable AI layer on top of the Twin's routing rules:
+//!
+//! - [`AiBackend`] — the trait every backend implements: `generate` and `embed`.
+//! - [`LocalBackend`] — built-in, no model, no download, no server.
+//!   Summarises and embeds deterministically, so every routing and
+//!   trust rule can be tested without a GPU.
+//! - [`OllamaBackend`] — a real local model, via Ollama on
+//!   `http://localhost:11434`. No cloud, no API key. Behind the
+//!   `ollama` feature (on by default). If Ollama is not running it
+//!   returns `AiError::Unavailable` instead of hanging.
+//! - [`AiTask`] / [`run_ai_task`] — an AI task routed by the Twin
+//!   *before* any prompt is sent. A private AI task only ever runs
+//!   on a paired device, even if an untrusted device has the
+//!   bigger model. The result carries a [`TaskCheckpoint`], so a
+//!   woken device can continue it instead of starting over.
+//!
+//! What this is NOT: a model, a cloud API, or a RAG system.
+//! It is the gate in front of a local model. Bring your own model
+//! (Ollama), or use the local backend for tests and demos.
+
+pub mod backend;
+pub mod local;
+pub mod task;
+
+#[cfg(feature = "ollama")]
+pub mod ollama;
+
+pub use backend::{AiBackend, AiError};
+pub use local::LocalBackend;
+pub use task::{run_ai_task, AiKind, AiResult, AiTask, AiTaskError};
+
+#[cfg(feature = "ollama")]
+pub use ollama::OllamaBackend;
+```
+
+## `acm-ai/src/backend.rs`
+
+```rust
+use thiserror::Error;
+
+#[derive(Debug, Error, PartialEq)]
+pub enum AiError {
+    #[error("AI backend unavailable: {0}")]
+    Unavailable(String),
+    #[error("AI backend error: {0}")]
+    Backend(String),
+    #[error("no model configured")]
+    NoModel,
+}
+
+/// What an AI backend must be able to do.
+///
+/// The trait is deliberately small: generate text, and embed text
+/// into a vector. Anything fancier (chat history, tools, RAG) is
+/// built on top of these two, not inside the backend.
+pub trait AiBackend {
+    /// Human-readable backend name, e.g. "ollama" or "local".
+    fn name(&self) -> &str;
+    /// Model this backend will use, if any.
+    fn model(&self) -> Option<&str>;
+    /// Generate a completion for a prompt.
+    fn generate(&self, prompt: &str) -> Result<String, AiError>;
+    /// Embed text into a fixed-size vector. Used for local search
+    /// and for Twin Memory later — same text always gives the same
+    /// vector from the same backend.
+    fn embed(&self, text: &str) -> Result<Vec<f32>, AiError>;
+}
+```
+
+## `acm-ai/src/local.rs`
+
+```rust
+use crate::backend::{AiBackend, AiError};
+
+/// A built-in backend that needs no model, no download, no server.
+///
+/// It does not do real AI. It summarises by taking the first
+/// sentence, and it embeds by hashing words into a small vector.
+/// That is the point: every routing, trust, checkpoint and
+/// self-resolve rule in this crate can be tested and demoed
+/// without a GPU, a model file, or the internet.
+///
+/// Swap it for `OllamaBackend` (or any real backend) in production;
+/// the routing rules do not change.
+pub struct LocalBackend;
+
+impl LocalBackend {
+    /// Deterministic 8-dimensional embedding: hash each word into
+    /// one of 8 buckets, count, then normalise. Same text, same vector.
+    fn embed_words(text: &str) -> Vec<f32> {
+        let mut v = vec![0f32; 8];
+        for word in text.split_whitespace() {
+            let mut h: u64 = 0;
+            for b in word.as_bytes() {
+                h = h.wrapping_mul(31).wrapping_add(*b as u64);
+            }
+            v[(h % 8) as usize] += 1.0;
+        }
+        let norm: f32 = v.iter().map(|x| x * x).sum::<f32>().sqrt();
+        if norm > 0.0 {
+            for x in &mut v {
+                *x /= norm;
+            }
+        }
+        v
+    }
+}
+
+impl AiBackend for LocalBackend {
+    fn name(&self) -> &str {
+        "local"
+    }
+
+    fn model(&self) -> Option<&str> {
+        None
+    }
+
+    fn generate(&self, prompt: &str) -> Result<String, AiError> {
+        let first = prompt.split(['.', '!', '?']).next().unwrap_or(prompt);
+        let words: Vec<&str> = first.split_whitespace().take(12).collect();
+        Ok(format!("[local summary] {}", words.join(" ")))
+    }
+
+    fn embed(&self, text: &str) -> Result<Vec<f32>, AiError> {
+        Ok(Self::embed_words(text))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn local_generate_summarises_first_sentence() {
+        let out = LocalBackend
+            .generate("Hello world. Second sentence.")
+            .unwrap();
+        assert!(out.contains("Hello world"));
+        assert!(!out.contains("Second sentence"));
+    }
+
+    #[test]
+    fn local_embed_is_deterministic_and_normalised() {
+        let a = LocalBackend.embed("the quick brown fox").unwrap();
+        let b = LocalBackend.embed("the quick brown fox").unwrap();
+        assert_eq!(a, b);
+        assert_eq!(a.len(), 8);
+        let norm: f32 = a.iter().map(|x| x * x).sum::<f32>().sqrt();
+        assert!((norm - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn local_embed_differs_for_different_text() {
+        let a = LocalBackend.embed("cats").unwrap();
+        let b = LocalBackend.embed("quantum physics").unwrap();
+        assert_ne!(a, b);
+    }
+}
+```
+
+## `acm-ai/src/ollama.rs`
+
+```rust
+use serde::{Deserialize, Serialize};
+
+use crate::backend::{AiBackend, AiError};
+
+/// A real local-model backend, talking to Ollama over HTTP.
+///
+/// Ollama runs on your own machine (default `http://localhost:11434`)
+/// and serves models you have downloaded, e.g. `ollama pull qwen2.5:1.5b`.
+/// No cloud, no API key, no prompt leaving the machine Ollama runs on
+/// — which is exactly why it fits the Twin: the model is local, and
+/// ACM-twin decides *which* local device may see the prompt.
+///
+/// This backend is behind the `ollama` feature (on by default).
+/// If Ollama is not running, `generate`/`embed` return
+/// `AiError::Unavailable` instead of hanging — the caller can then
+/// fall back to `LocalBackend` or hold the task.
+#[derive(Debug, Clone)]
+pub struct OllamaBackend {
+    pub base_url: String,
+    pub model: String,
+}
+
+#[derive(Debug, Serialize)]
+struct GenerateRequest<'a> {
+    model: &'a str,
+    prompt: &'a str,
+    stream: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct GenerateResponse {
+    response: String,
+}
+
+#[derive(Debug, Serialize)]
+struct EmbedRequest<'a> {
+    model: &'a str,
+    prompt: &'a str,
+}
+
+#[derive(Debug, Deserialize)]
+struct EmbedResponse {
+    embedding: Vec<f32>,
+}
+
+impl OllamaBackend {
+    pub fn new(base_url: &str, model: &str) -> Self {
+        Self {
+            base_url: base_url.trim_end_matches('/').to_string(),
+            model: model.to_string(),
+        }
+    }
+
+    pub fn local(model: &str) -> Self {
+        Self::new("http://localhost:11434", model)
+    }
+
+    fn client(&self) -> Result<reqwest::blocking::Client, AiError> {
+        reqwest::blocking::Client::builder()
+            .timeout(std::time::Duration::from_secs(120))
+            .build()
+            .map_err(|e| AiError::Unavailable(e.to_string()))
+    }
+}
+
+impl AiBackend for OllamaBackend {
+    fn name(&self) -> &str {
+        "ollama"
+    }
+
+    fn model(&self) -> Option<&str> {
+        Some(&self.model)
+    }
+
+    fn generate(&self, prompt: &str) -> Result<String, AiError> {
+        let client = self.client()?;
+        let url = format!("{}/api/generate", self.base_url);
+        let resp = client
+            .post(&url)
+            .json(&GenerateRequest {
+                model: &self.model,
+                prompt,
+                stream: false,
+            })
+            .send()
+            .map_err(|e| AiError::Unavailable(e.to_string()))?;
+        if !resp.status().is_success() {
+            return Err(AiError::Backend(format!(
+                "Ollama returned HTTP {}",
+                resp.status()
+            )));
+        }
+        let body: GenerateResponse = resp.json().map_err(|e| AiError::Backend(e.to_string()))?;
+        Ok(body.response)
+    }
+
+    fn embed(&self, text: &str) -> Result<Vec<f32>, AiError> {
+        let client = self.client()?;
+        let url = format!("{}/api/embeddings", self.base_url);
+        let resp = client
+            .post(&url)
+            .json(&EmbedRequest {
+                model: &self.model,
+                prompt: text,
+            })
+            .send()
+            .map_err(|e| AiError::Unavailable(e.to_string()))?;
+        if !resp.status().is_success() {
+            return Err(AiError::Backend(format!(
+                "Ollama returned HTTP {}",
+                resp.status()
+            )));
+        }
+        let body: EmbedResponse = resp.json().map_err(|e| AiError::Backend(e.to_string()))?;
+        Ok(body.embedding)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ollama_unavailable_when_nothing_listening() {
+        // Nothing listens on port 9, so this must fail cleanly,
+        // not hang and not panic.
+        let backend = OllamaBackend::new("http://127.0.0.1:9", "qwen2.5:1.5b");
+        let err = backend.generate("hello").unwrap_err();
+        assert!(matches!(err, AiError::Unavailable(_)));
+    }
+}
+```
+
+## `acm-ai/src/task.rs`
+
+```rust
+use acm_core::device::DeviceId;
+use acm_core::self_resolve::TaskCheckpoint;
+use acm_core::task::{route_task, KnownDevice, Sensitivity, Task, TaskError};
+use thiserror::Error;
+
+use crate::backend::{AiBackend, AiError};
+
+#[derive(Debug, Error)]
+pub enum AiTaskError {
+    #[error("routing failed: {0}")]
+    Routing(#[from] TaskError),
+    #[error("AI backend failed: {0}")]
+    Backend(#[from] AiError),
+}
+
+/// What kind of AI work this is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AiKind {
+    /// Generate text from a prompt.
+    Generate,
+    /// Summarise the prompt (local backend) or the text.
+    Summarise,
+    /// Embed the prompt into a vector.
+    Embed,
+}
+
+/// An AI task, routed by the Twin's rules before any prompt is sent.
+///
+/// Sensitivity is the whole point: a `Private` AI task is only
+/// ever run on a paired device, even if an untrusted device has
+/// the bigger model. A private prompt must never be sent to a
+/// stranger's node to get a faster answer.
+#[derive(Debug, Clone)]
+pub struct AiTask {
+    pub id: String,
+    pub prompt: String,
+    pub sensitivity: Sensitivity,
+    pub kind: AiKind,
+    pub model: Option<String>,
+}
+
+/// The result of running an AI task, with its checkpoint so a
+/// woken device can continue it instead of starting over.
+#[derive(Debug, Clone)]
+pub struct AiResult {
+    pub device: DeviceId,
+    pub output: String,
+    pub embedding: Option<Vec<f32>>,
+    pub checkpoint: TaskCheckpoint,
+}
+
+/// Route an AI task to the best eligible device, then run it there.
+///
+/// The backend is called by the *caller* on the chosen device in a
+/// real deployment — this function runs it in-process so the rule
+/// can be tested end to end: route first, check trust, then generate.
+/// The prompt is never handed to the backend before routing succeeds.
+pub fn run_ai_task(
+    task: &AiTask,
+    devices: &[KnownDevice],
+    backend: &dyn AiBackend,
+) -> Result<AiResult, AiTaskError> {
+    let core_task = Task {
+        id: task.id.clone(),
+        sensitivity: task.sensitivity,
+        payload: task.prompt.clone(),
+    };
+    let device = route_task(&core_task, devices)?;
+    let mut checkpoint = TaskCheckpoint::new(&task.id, 2);
+    checkpoint.advance(1);
+
+    let (output, embedding) = match task.kind {
+        AiKind::Generate | AiKind::Summarise => (backend.generate(&task.prompt)?, None),
+        AiKind::Embed => {
+            let vec = backend.embed(&task.prompt)?;
+            (format!("embedded {} dimensions", vec.len()), Some(vec))
+        }
+    };
+    checkpoint.advance(1);
+
+    Ok(AiResult {
+        device: device.id.clone(),
+        output,
+        embedding,
+        checkpoint,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::local::LocalBackend;
+    use acm_core::device::{Capability, TrustLevel};
+
+    fn dev(name: &str, cores: u32, trust: TrustLevel) -> KnownDevice {
+        KnownDevice {
+            id: DeviceId(name.into()),
+            trust,
+            capability: Capability {
+                device_name: name.into(),
+                cpu_cores: cores,
+                ram_gb: 16.0,
+                has_npu: false,
+                battery_percent: None,
+                plugged_in: true,
+            },
+        }
+    }
+
+    fn ai_task(sens: Sensitivity) -> AiTask {
+        AiTask {
+            id: "ai-1".into(),
+            prompt: "Summarise this. Second sentence.".into(),
+            sensitivity: sens,
+            kind: AiKind::Summarise,
+            model: None,
+        }
+    }
+
+    #[test]
+    fn private_ai_task_never_goes_to_untrusted() {
+        let devices = vec![
+            dev("stranger", 64, TrustLevel::Untrusted),
+            dev("my-laptop", 8, TrustLevel::Paired),
+        ];
+        let result = run_ai_task(&ai_task(Sensitivity::Private), &devices, &LocalBackend).unwrap();
+        assert_eq!(result.device.0, "my-laptop");
+        assert!(result.output.contains("Summarise this"));
+    }
+
+    #[test]
+    fn private_ai_task_with_only_untrusted_is_an_error() {
+        let devices = vec![dev("stranger", 64, TrustLevel::Untrusted)];
+        let err = run_ai_task(&ai_task(Sensitivity::Private), &devices, &LocalBackend).unwrap_err();
+        assert!(matches!(
+            err,
+            AiTaskError::Routing(TaskError::NoEligibleDevice)
+        ));
+    }
+
+    #[test]
+    fn public_ai_task_can_use_the_fastest_device() {
+        let devices = vec![
+            dev("stranger", 64, TrustLevel::Untrusted),
+            dev("my-laptop", 8, TrustLevel::Paired),
+        ];
+        let result = run_ai_task(&ai_task(Sensitivity::Public), &devices, &LocalBackend).unwrap();
+        assert_eq!(result.device.0, "stranger");
+    }
+
+    #[test]
+    fn ai_embed_task_returns_a_vector_and_a_complete_checkpoint() {
+        let devices = vec![dev("my-laptop", 8, TrustLevel::Paired)];
+        let mut task = ai_task(Sensitivity::Private);
+        task.kind = AiKind::Embed;
+        let result = run_ai_task(&task, &devices, &LocalBackend).unwrap();
+        assert_eq!(result.embedding.unwrap().len(), 8);
+        assert!(result.checkpoint.is_complete());
+    }
+}
+```
+
 ## `acm-node/src/main.rs`
 
 ```rust
@@ -2211,9 +2679,7 @@ fn main() {
 //!    a conflict instead of silently losing one side.
 //! 5. The main Twin key is "lost" — the recovery key reissues a new Twin.
 
-use acm_core::{
-    route_task, Capability, DeviceId, DeviceIdentity, KnownDevice, Sensitivity, Task, TrustLevel,
-};
+use acm_core::{route_task, Capability, DeviceId, DeviceIdentity, KnownDevice, Task, TrustLevel};
 use acm_twin::{PairedDevice, TwinContext, TwinIdentity, TwinProfile};
 
 fn cap(name: &str, cores: u32, ram: f64, npu: bool) -> Capability {
@@ -2436,6 +2902,38 @@ fn main() {
         }
     );
 
+    // 11. AI integration: a private AI task is routed by the Twin
+    //    first, then run on the chosen device. The 64-core stranger
+    //    never sees the prompt, even though it is faster.
+    use acm_ai::{run_ai_task, AiBackend, AiKind, AiTask, LocalBackend};
+    use acm_core::task::Sensitivity;
+    let ai = AiTask {
+        id: "ai-1".into(),
+        prompt: "Summarise the mesh report. Second sentence.".into(),
+        sensitivity: Sensitivity::Private,
+        kind: AiKind::Summarise,
+        model: None,
+    };
+    let ai_result = run_ai_task(&ai, &known, &LocalBackend).unwrap();
+    println!("\n11. AI task (private, local backend)");
+    println!("    ran on: {}", ai_result.device.0);
+    println!("    output: {}", ai_result.output);
+    println!(
+        "    checkpoint complete: {}",
+        ai_result.checkpoint.is_complete()
+    );
+    assert_eq!(ai_result.device.0, "desktop");
+    // Ollama, if it is running locally, is the real-model backend.
+    // If it is not running, that is reported, not a crash.
+    {
+        use acm_ai::OllamaBackend;
+        let ollama = OllamaBackend::local("qwen2.5:1.5b");
+        match ollama.generate("Say hello in one sentence.") {
+            Ok(text) => println!("    ollama (qwen2.5:1.5b): {text}"),
+            Err(e) => println!("    ollama not running locally: {e}"),
+        }
+    }
+
     println!("\n=== demo complete ===");
 }
 ```
@@ -2565,7 +3063,7 @@ fn main() {
 ```toml
 [workspace]
 resolver = "2"
-members = ["acm-core", "acm-net", "acm-node", "acm-twin"]
+members = ["acm-ai", "acm-core", "acm-net", "acm-node", "acm-twin"]
 ```
 
 ## `acm-core/Cargo.toml`
@@ -2628,6 +3126,29 @@ serde = { version = "1", features = ["derive"] }
 thiserror = "1"
 ```
 
+## `acm-ai/Cargo.toml`
+
+```toml
+[package]
+name = "acm-ai"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+acm-core = { path = "../acm-core" }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+thiserror = "2.0"
+reqwest = { version = "0.12", features = ["blocking", "json"], default-features = false, optional = true }
+
+[features]
+default = ["ollama"]
+ollama = ["dep:reqwest"]
+
+[dev-dependencies]
+proptest = "1.0"
+```
+
 ## `acm-node/Cargo.toml`
 
 ```toml
@@ -2638,6 +3159,7 @@ edition = "2021"
 license = "Apache-2.0"
 
 [dependencies]
+acm-ai = { path = "../acm-ai" }
 acm-core = { path = "../acm-core" }
 acm-net = { path = "../acm-net" }
 acm-twin = { path = "../acm-twin" }

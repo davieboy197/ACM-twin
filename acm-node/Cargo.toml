@@ -5,6 +5,7 @@ edition = "2021"
 license = "Apache-2.0"
 
 [dependencies]
+acm-ai = { path = "../acm-ai" }
 acm-core = { path = "../acm-core" }
 acm-net = { path = "../acm-net" }
 acm-twin = { path = "../acm-twin" }
