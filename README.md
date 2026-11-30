@@ -28,6 +28,17 @@ steal the pieces that work.
   XChaCha20-Poly1305, so no private key leaves in the clear
 - **mDNS discovery, integrated from exo / TentaFlow:** advertise and
   browse for ACM nodes on the LAN (`_acm-twin._tcp`)
+- **Self-resolving execution (`acm-core/src/self_resolve.rs`):**
+  when a device dies mid-task — sleeps, drops Wi-Fi, is killed —
+  the mesh notices, excludes that device, and resumes the same
+  task on another eligible device on its own. A private task is
+  never re-routed to an untrusted device; if no paired device is
+  left it is held and escalated, not leaked. It stops after 3
+  attempts instead of retrying forever. This is the problem no
+  other mesh in our survey closes end-to-end: TentaFlow falls back
+  to a bigger device at routing time, OpenDrop re-pairs a device
+  that is found again — neither resumes a stranded task, preserves
+  its context, and recovers its Twin without a human.
 
 ## Who does what inside this project
 

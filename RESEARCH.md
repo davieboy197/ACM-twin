@@ -52,6 +52,18 @@ These are not assertions in a spec. They are tests in the code.
 11. **Same-version, different-value merges are conflicts**, reported
     to the caller, with the local value kept. Never silently overwritten.
 
+### Self-resolution
+
+12. **A private task stranded by a dead device resumes on a paired
+    device, never on an untrusted one**, however strong that device
+    is. Hand tests + property test (`acm-core/src/self_resolve.rs`).
+13. **The failed device is never chosen again** for that task, even
+    if it is the strongest eligible device.
+14. **A private task with no paired device left is held and
+    escalated, not leaked** to an untrusted device.
+15. **Self-resolution stops after 3 attempts** and gives up, instead
+    of retrying forever.
+
 Property tests use `proptest`. If an invariant fails, proptest shrinks
 the input to the smallest failing case — that is the point: a
 researcher can trust the invariant more than a hand-picked example.
@@ -129,6 +141,13 @@ tests, and the demo on every push / pull request.
 6. **What would you steal?** If you were reviewing this as an
    attacker, which piece — the manifest, the routing, the export,
    the recovery — would you attack first, and what would you change?
+7. **Self-resolution, honestly:** is a task that dies mid-flight
+   really an unseen problem, or just an unhandled one? TentaFlow
+   falls back to a bigger device at routing time and OpenDrop
+   re-pairs a device that is found again — does this module's
+   resume + hold + give-up loop close a gap they leave, or is it
+   the same idea in different words? Argue with the claim, not
+   the code.
 
 ## What to steal, what to argue with
 

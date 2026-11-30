@@ -242,11 +242,7 @@ mod tests {
     fn manifest_verifies_and_tamper_fails() {
         let twin = TwinIdentity::generate();
         let manifest = twin
-            .sign_manifest(
-                TwinProfile::new("Alex"),
-                sample_context(),
-                sample_devices(),
-            )
+            .sign_manifest(TwinProfile::new("Alex"), sample_context(), sample_devices())
             .unwrap();
         assert!(manifest.verify().is_ok());
         assert!(manifest.verify_recovery().is_ok());

@@ -189,5 +189,16 @@ fn main() {
         }
     }
 
+    // 9. Self-resolving: the desktop dies mid-task, nobody is
+    //    watching — the mesh re-routes the same private task to the
+    //    laptop on its own, never to the stranger, and stops after
+    //    3 attempts instead of retrying forever.
+    use acm_core::{resolve_task_failure, Resolution, MAX_ATTEMPTS};
+    let r = resolve_task_failure(&private, &DeviceId("desktop".into()), &known, 1).unwrap();
+    println!("\n9. Self-resolving: desktop died mid-task");
+    println!("   resolution: {r:?}");
+    println!("   max attempts before giving up: {MAX_ATTEMPTS}");
+    assert_eq!(r, Resolution::ResumedOn(DeviceId("laptop".into())));
+
     println!("\n=== demo complete ===");
 }
