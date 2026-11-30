@@ -12,12 +12,40 @@ A narrow, working slice of the Ambient Cognitive Mesh. Not the full ACM spec.
   conflict reporting on merge, signed paired-device list, signed
   manifest, JSON export/import for migration, and recovery-key
   reissue of a new Twin after the main key is lost
-- A passing test suite (`cargo test`)
+- A passing test suite (`cargo test`) — 35 tests
+- **Pairing, integrated from OpenDrop / TentaFlow:** a 6-digit code
+  both sides confirm within 60 seconds, then a signed handshake
+  proving the other device holds its key
+- **Encrypted Twin export, integrated from colorful:** Argon2id +
+  XChaCha20-Poly1305, so no private key leaves in the clear
+- **mDNS discovery, integrated from exo / TentaFlow:** advertise and
+  browse for ACM nodes on the LAN (`_acm-twin._tcp`)
+
+## Who does what inside this project
+
+- **acm-core — the rules:** device identity, signed capabilities,
+  routing (private tasks never go to untrusted devices), pairing
+  code and signed handshake.
+- **acm-twin — the identity:** the Twin itself — ID from the public
+  key, profile, versioned context, signed manifest, paired-device
+  list, recovery-key reissue, encrypted export.
+- **acm-net — the networking:** Phase 1 discovery and pairing —
+  mDNS on the LAN, and the pairing session tying code + handshake
+  together.
+- **acm-node — the runner:** the program you actually run. It puts
+  the other three together — `cargo run` for the node, `demo` for
+  the full two-device story, `bench` for the timings.
+- **People:** David Llewellyn (davieboy197) owns the idea and the
+  repo. The code was built with Guy, his AI assistant. Ideas were
+  borrowed, with credit in `INTEGRATION.md`, from OpenDrop,
+  TentaFlow, exo, colorful, candle-fl, Burn and Flower — they do
+  not work on this project, their patterns fed into it.
 
 ## What it does NOT do
 
-- No networking — no mDNS, no TLS, no two-device exchange. That's Phase 1.
-- No pairing. Nothing marks a device as `Paired` yet, so private tasks have nowhere to go outside tests.
+- No TLS, no two-device exchange over the network yet. mDNS
+  discovery and pairing are in; the actual paired connection and
+  task execution are Phase 1 / Phase 2.
 - No actual task execution. That's Phase 2.
 - No encryption of payloads, FHE, ZK proofs, BFT consensus, or CRDTs.
 - No key storage. Keys live in memory and are lost on exit. Use the OS keychain before relying on this.
