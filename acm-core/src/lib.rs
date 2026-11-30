@@ -2,12 +2,14 @@
 //! Scope: device identity, capability advertisement, and simple task routing.
 //! Not included: encryption of task payloads, consensus, FHE, ZK proofs.
 
+pub mod attempt;
 pub mod device;
 pub mod identity;
 pub mod pairing;
 pub mod self_resolve;
 pub mod task;
 
+pub use attempt::{AttemptError, AttemptLog, AttemptRecord, AttemptStatus};
 pub use device::{Capability, DeviceId, TrustLevel};
 pub use identity::{DeviceIdentity, IdentityError, SignedCapability};
 pub use pairing::{fresh_nonce, PairingCode, PairingError, SignedHandshake};

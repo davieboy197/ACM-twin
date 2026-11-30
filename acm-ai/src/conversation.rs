@@ -59,6 +59,13 @@ impl Conversation {
         &self.messages
     }
 
+    /// Rebuild a conversation from messages, preserving their
+    /// order and roles exactly. Used by the file store in
+    /// `persist.rs`.
+    pub fn from_messages(messages: Vec<Message>) -> Self {
+        Self { messages }
+    }
+
     pub fn len(&self) -> usize {
         self.messages.len()
     }

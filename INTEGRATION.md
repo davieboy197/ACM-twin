@@ -135,7 +135,95 @@ Mesh LLM (see `THINK_TANK.md`) is the engine to compare against
 next — we are the gate, not the engine. Phase 3 benchmarks are
 the place that gets decided.
 
-## 5. What is still original
+## 5. Persistent sessions, durable attempts, Twin Memory — chaz and Eidetica
+
+- **chaz** — arcuru/chaz
+  https://github.com/arcuru/chaz
+  [EXPERIMENTAL] Eidetica-native AI agent framework, Rust.
+  An agent orchestrator (harness) built directly on its own
+  decentralised database: sessions, agents, tools, scheduling,
+  persistent shareable sessions, Matrix/Discord bridges. The
+  author commented on this project's r/localfirst post on
+  30 November 2026, and this section is the answer to that
+  comment — what was learned from his project, and what was
+  built from it.
+- **Eidetica** — the database underneath chaz: a decentralised
+  Merkle-CRDT database, synced over iroh P2P and HTTP. The
+  database layer itself is the coordination: writes to a
+  session DB drive agent execution (on_write callbacks), and
+  the same store is what makes sessions persistent and
+  shareable via tickets.
+
+**What was learned:**
+- Sessions should survive restarts. Chaz keeps conversation
+  history and agent state in its database; this project kept
+  its memory and conversation in memory only, and forgot
+  everything on exit. That gap is now closed at file scale
+  (below), not database scale.
+- Record the attempt *before* running the task. Chaz records
+  an attempt in the session DB first, so a completed request
+  is never run again after a restart. This project had no such
+  record — a restart re-ran completed work.
+- Database-as-coordination: let a durable write drive what
+  happens next, instead of keeping the state only in the
+  running process.
+- Approval gates, leak scanning and injection warnings matter
+  for an agent with tools. This project's assistant has no
+  tools yet, so those gates are noted here as the next step,
+  not built here.
+- Sync is the hard part. Chaz's author is still ironing out
+  bugs in the database layer, especially around sync. This
+  project's answer is deliberately smaller: a versioned merge
+  with reported conflicts, plus a journal — and property tests
+  proving the merge converges when updates do not conflict.
+
+**Taken, in code, 30 November 2026 — patterns only, re-implemented from scratch:**
+- Persistent memory + conversation (`acm-ai/src/persist.rs`):
+  `save_assistant` / `load_assistant` write the assistant's
+  memories (text, embedding, timestamp) and conversation
+  history to one local JSON file, and read them back exactly.
+  A corrupted or truncated file is an error, never silently
+  accepted as empty.
+- Durable attempt record (`acm-core/src/attempt.rs`):
+  `AttemptLog` records an attempt before running, marks it
+  complete after, and `has_completed` tells a restarted
+  process not to re-run a finished task. File-backed, same
+  corrupt-file rule.
+- Twin Memory (`acm-twin/src/memory.rs`): a versioned memory
+  store — key, value, version, writing device, signed by the
+  Twin — merged with the TwinContext rules (higher version
+  wins; same-version different-value is a reported conflict,
+  never silently overwritten), journaled so a device that dies
+  mid-write replays the journal on wake-up, and synced between
+  two stores with private entries dropped, not leaked, when
+  the peer is untrusted. Property tests prove merge
+  convergence for non-conflicting updates.
+
+**NOT taken, and why:**
+- No Eidetica code, and no code from chaz at all. Both are
+  AGPL-3.0, which is incompatible with this repo's Apache-2.0
+  licence. Copying their code would have forced this whole
+  repo onto the AGPL. The patterns were re-implemented here,
+  in Rust, to fit the Twin — that is the legal line, and it
+  was not crossed.
+- No CRDT sync yet. Twin Memory merges in memory from a
+  store the caller hands it; there is no network transport,
+  no iroh, no Merkle tree. A synced Twin Memory store is the
+  next step (THINK_TANK.md), not this one.
+- No Matrix/Discord bridges, no ReAct tool loop, no approval
+  gates, no leak scanning. The assistant has no tools to gate
+  yet.
+- No vector search in Twin Memory. RAG lives in `acm-ai`
+  already; this store is keyed memory, not embeddings.
+
+**What remains open:** a synced Twin Memory store across two
+real devices (the Phase 1 transport, plus merge over the wire);
+approval and leak gates once the assistant gains tools; and
+the honest question from THINK_TANK.md — is memory that moves
+with the Twin actually better than memory that lives in one
+app? That is answered by using it, not by this doc.
+
+## 6. What is still original
 
 - The Cognitive Twin itself: a signed manifest carrying identity,
   profile, versioned context with conflict reporting, a signed

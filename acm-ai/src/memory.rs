@@ -39,10 +39,13 @@ pub struct ScoredMemory {
 /// `add_memory` embeds the text with the backend and keeps the
 /// vector alongside it; `retrieve` embeds the query the same way
 /// and returns the top-n most similar memories by cosine
-/// similarity. In-memory only for now — nothing is written to
-/// disk, so memories are lost when the process exits. A persistent
-/// store (for example the Twin Memory idea in THINK_TANK.md) is
-/// a later step, not this one.
+/// similarity. The store itself lives in memory, but it can be
+/// saved to and loaded from a local file with
+/// [`crate::persist::save_assistant`] / [`crate::persist::load_assistant`]
+/// — that is a local file store, not a synced database: it does
+/// not move memories between devices, and it does not merge
+/// them. A synced Twin Memory store is a later step
+/// (THINK_TANK.md), not this one.
 #[derive(Debug, Default)]
 pub struct MemoryStore {
     entries: Vec<MemoryEntry>,
@@ -70,6 +73,14 @@ impl MemoryStore {
 
     pub fn entries(&self) -> &[MemoryEntry] {
         &self.entries
+    }
+
+    /// Rebuild a store from entries, preserving their text,
+    /// embeddings and timestamps exactly. Used by the file
+    /// store in `persist.rs` — loading never re-embeds, so a
+    /// round-trip keeps the vectors the backend produced.
+    pub fn from_entries(entries: Vec<MemoryEntry>) -> Self {
+        Self { entries }
     }
 
     /// Store a memory: embed it with the backend, keep text +

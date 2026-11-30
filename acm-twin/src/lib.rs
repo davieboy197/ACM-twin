@@ -15,8 +15,10 @@ pub mod context;
 pub mod export;
 pub mod identity;
 pub mod manifest;
+pub mod memory;
 
 pub use context::{ContextEntry, TwinContext};
 pub use export::{EncryptedTwinExport, ExportError};
 pub use identity::{TwinError, TwinId, TwinIdentity};
 pub use manifest::{PairedDevice, TwinExport, TwinManifest, TwinProfile};
+pub use memory::{JournalRecord, MemoryError, MergeReport, SignedMemoryEntry, TwinMemoryStore};

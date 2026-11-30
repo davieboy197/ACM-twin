@@ -24,6 +24,10 @@
 //!   history + memory + local model, routed by the Twin first.
 //!   A private turn with only untrusted devices is an error,
 //!   not a leak.
+//! - [`save_assistant`] / [`load_assistant`] — persistence:
+//!   the assistant's memory and conversation saved to a local
+//!   JSON file, so they survive a restart. A local file store,
+//!   not a synced database — it does not move between devices.
 //!
 //! What this is NOT: a model, or a cloud API. It is the full
 //! assistant layer in front of a local model. Bring your own
@@ -37,6 +41,7 @@ pub mod backend;
 pub mod conversation;
 pub mod local;
 pub mod memory;
+pub mod persist;
 pub mod task;
 
 #[cfg(feature = "ollama")]
@@ -47,6 +52,7 @@ pub use backend::{AiBackend, AiError};
 pub use conversation::{Conversation, Message, Role};
 pub use local::LocalBackend;
 pub use memory::{ask_with_memory, cosine_similarity, MemoryEntry, MemoryStore, ScoredMemory};
+pub use persist::{load_assistant, save_assistant, PersistError};
 pub use task::{run_ai_task, AiKind, AiResult, AiTask, AiTaskError};
 
 #[cfg(feature = "ollama")]

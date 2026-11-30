@@ -129,8 +129,10 @@ you depart. See `ONE_PROJECT.md` for the full story.
   deterministically for tests and demos; the Ollama backend needs
   Ollama running locally with a model pulled
   (`ollama pull qwen2.5:1.5b`, or `llama3:8b` for more capacity).
-  No cloud AI, no API key. The memory store is in-memory only —
-  memories are lost when the process exits. Capacity is limited
+  No cloud AI, no API key. The assistant's memory can be saved
+  to a local file and loaded back after a restart, but it is not
+  yet synced between devices — Twin Memory merges stores in
+  memory, and a synced store is still to come. Capacity is limited
   by the model and the hardware it runs on: a small local model
   is not a cloud model.
 - No encryption of payloads, FHE, ZK proofs, BFT consensus, or CRDTs.

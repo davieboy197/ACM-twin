@@ -98,6 +98,14 @@ impl TwinIdentity {
         self.signing_key.verifying_key()
     }
 
+    /// Sign arbitrary bytes with the Twin's signing key — used
+    /// by Twin Memory entries. The caller decides what the bytes
+    /// mean; the signature only proves this Twin signed them.
+    pub fn sign_bytes(&self, bytes: &[u8]) -> Vec<u8> {
+        use ed25519_dalek::Signer;
+        self.signing_key.sign(bytes).to_bytes().to_vec()
+    }
+
     /// Sign a manifest for this Twin. Also adds a recovery signature,
     /// so continuity can later be proven by the recovery key alone.
     pub fn sign_manifest(

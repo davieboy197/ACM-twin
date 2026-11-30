@@ -107,6 +107,50 @@ These are not assertions in a spec. They are tests in the code.
 27. **Conversation history renders in order, with roles**,
     and summarising an empty conversation is not an error.
 
+### Persistence (learned from chaz)
+
+28. **Save/load round-trips preserve memories and order.**
+    Saving an assistant and loading it back keeps every
+    memory's text, embedding and timestamp, and every
+    conversation message in order with its role — and the
+    loaded memory still retrieves. Hand tests in
+    `acm-ai/src/persist.rs`.
+29. **A corrupted or truncated file is an error, never an
+    empty store.** Truncated JSON, an empty file, an unknown
+    message role, and an unsupported version all fail the
+    load. Accepting a damaged file as empty would silently
+    lose the user's memories.
+30. **A completed attempt is not re-run after a restart.**
+    `AttemptLog` records the attempt before running and marks
+    it complete after; after a save, drop and reload, a
+    completed task is refused a second run, while an
+    incomplete attempt can be retried. Hand tests in
+    `acm-core/src/attempt.rs`.
+
+### Twin Memory
+
+31. **Merge takes the higher version, and reports same-version
+    conflicts instead of silently overwriting.** The local
+    value is kept and the key is reported. Hand tests in
+    `acm-twin/src/memory.rs`, plus a property test that merge
+    never silently overwrites.
+32. **Merge converges for non-conflicting updates, in either
+    order.** Two stores built from disjoint keys, merged in
+    either direction, end up with exactly the same entries,
+    and nothing is lost. Property test — the sync property
+    chaz had to iron out the hard way.
+33. **Private memory never syncs to an untrusted peer.**
+    Merging a store from an untrusted peer drops its private
+    entries — they are not read, not stored, not leaked —
+    while public entries are taken. The same entries from a
+    paired peer are taken. Hand test.
+34. **Journal replay after a kill restores committed writes
+    and skips uncommitted ones.** Replaying a journal after a
+    simulated kill restores every committed entry at the right
+    version; a record marked uncommitted never appears. A
+    tampered entry fails signature verification, and an entry
+    from a different Twin is rejected on merge.
+
 All seven are hand tests in `acm-ai/src/task.rs`,
 `acm-ai/src/ollama.rs`, `acm-ai/src/conversation.rs`,
 `acm-ai/src/memory.rs` and `acm-ai/src/assistant.rs`. The local
