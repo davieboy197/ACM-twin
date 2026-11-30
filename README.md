@@ -2,13 +2,39 @@
 
 [![CI](https://github.com/davieboy197/ACM-twin/actions/workflows/ci.yml/badge.svg)](https://github.com/davieboy197/ACM-twin/actions/workflows/ci.yml)
 
-**Your AI identity, signed and recoverable, that moves between the
-devices you own — private work never leaves a device you haven't
-paired.**
+**Your personal AI, private, on your devices.**
+
+An AI that knows you, remembers you, and runs on your own
+devices — private work never leaves a device you haven't paired.
+No cloud, no API key, no account. That is the product. The Twin
+and the mesh are how it works, underneath.
 
 A narrow, working slice of the Ambient Cognitive Mesh. Not the full
 ACM spec. A seed, not a product: take it, run it, argue with it,
 steal the pieces that work.
+
+## What a normal person gets
+
+- **An AI that knows you.** Your Twin is your identity — signed,
+  recoverable, moving between the devices you own.
+- **An AI that remembers you.** Conversation history plus a
+  memory store: tell it something once, ask about it later,
+  and it retrieves what you told it (RAG, local, in-memory).
+- **An AI that runs on your devices.** A real local model
+  through Ollama (`qwen2.5:1.5b` by default, or a bigger one
+  like `llama3:8b` if your machine can run it), or the built-in
+  local backend for tests and demos.
+- **An AI that keeps private work private.** A private prompt
+  only ever runs on a paired device — even if an untrusted
+  device has the bigger model. If no paired device is available,
+  the task is held, not leaked.
+
+The parts that make it work: the Cognitive Twin (`acm-twin`,
+identity and trust), AURA (`aura/`, your DNA and memory),
+the mesh (`acm-core` / `acm-net`, routing, pairing, discovery,
+self-resolving tasks), and WillCraft Global (`willcraft/`,
+your will, for when you depart). See `ONE_PROJECT.md` for
+the full story.
 
 **One project now:** this repo is also home to AURA (Python —
 your DNA and memory, in `aura/`) and WillCraft Global (Flutter —
@@ -26,7 +52,7 @@ you depart. See `ONE_PROJECT.md` for the full story.
   conflict reporting on merge, signed paired-device list, signed
   manifest, JSON export/import for migration, and recovery-key
   reissue of a new Twin after the main key is lost
-- A passing test suite (`cargo test`) — 54 tests
+- A passing test suite (`cargo test`) — 71 tests
 - **Pairing, integrated from OpenDrop / TentaFlow:** a 6-digit code
   both sides confirm within 60 seconds, then a signed handshake
   proving the other device holds its key
@@ -66,12 +92,17 @@ you depart. See `ONE_PROJECT.md` for the full story.
 - **acm-net — the networking:** Phase 1 discovery and pairing —
   mDNS on the LAN, and the pairing session tying code + handshake
   together.
-- **acm-ai — the AI:** Phase 2, the first real workload. A small
+- **acm-ai — the AI:** the full local assistant. A small
   pluggable backend trait (`generate` / `embed`), a built-in
   local backend that needs no model, and an Ollama backend for a
-  real local model. An AI task is routed by the Twin *before* any
-  prompt is sent — a private prompt never goes to an untrusted
-  device, even if it has the bigger model.
+  real local model (model configurable: `qwen2.5:1.5b` by default,
+  `llama3:8b` for more capacity if the machine can run it).
+  On top: multi-turn conversation history, an in-memory memory
+  store with RAG retrieval by cosine similarity, and an
+  `Assistant` that runs a turn end to end. An AI task is routed
+  by the Twin *before* any prompt is sent — a private prompt
+  never goes to an untrusted device, even if it has the bigger
+  model.
 - **acm-node — the runner:** the program you actually run. It puts
   the others together — `cargo run` for the node, `demo` for
   the full two-device story, `bench` for the timings.
@@ -86,11 +117,15 @@ you depart. See `ONE_PROJECT.md` for the full story.
 - No TLS, no two-device exchange over the network yet. mDNS
   discovery and pairing are in; the actual paired connection is
   Phase 1.
-- AI is a gate in front of a local model, not a model itself.
-  The local backend summarises and embeds deterministically for
-  tests and demos; the Ollama backend needs Ollama running
-  locally with a model pulled (`ollama pull qwen2.5:1.5b`).
-  No cloud AI, no API key, no RAG yet.
+- AI is the full assistant layer in front of a local model, not
+  a model itself. The local backend summarises and embeds
+  deterministically for tests and demos; the Ollama backend needs
+  Ollama running locally with a model pulled
+  (`ollama pull qwen2.5:1.5b`, or `llama3:8b` for more capacity).
+  No cloud AI, no API key. The memory store is in-memory only —
+  memories are lost when the process exits. Capacity is limited
+  by the model and the hardware it runs on: a small local model
+  is not a cloud model.
 - No encryption of payloads, FHE, ZK proofs, BFT consensus, or CRDTs.
 - No key storage. Keys live in memory and are lost on exit. Use the OS keychain before relying on this.
 

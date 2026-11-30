@@ -264,5 +264,44 @@ fn main() {
         }
     }
 
+    // 12. The full local AI assistant: conversation history +
+    //    memory (RAG) + local model, routed by the Twin first.
+    //    The user tells it something, it stores it as a memory,
+    //    then a follow-up retrieves that memory and the answer
+    //    is grounded in it — and the private turn still runs
+    //    only on a paired device.
+    use acm_ai::Assistant;
+    // Sensitivity is already imported above, at step 11.
+    let mut assistant = Assistant::new();
+    let t1 = assistant
+        .turn(
+            "My favourite colour is blue.",
+            "turn-1",
+            Sensitivity::Private,
+            &known,
+            &LocalBackend,
+        )
+        .unwrap();
+    println!("\n12. Full local AI assistant (conversation + memory + model)");
+    println!("    turn 1 ran on: {}", t1.device.0);
+    println!("    turn 1 answer: {}", t1.answer);
+    println!("    memories stored: {}", assistant.memory.len());
+    let t2 = assistant
+        .turn(
+            "What is my favourite colour?",
+            "turn-2",
+            Sensitivity::Private,
+            &known,
+            &LocalBackend,
+        )
+        .unwrap();
+    println!("    turn 2 ran on: {}", t2.device.0);
+    println!("    turn 2 memories used: {:?}", t2.memories_used);
+    println!("    turn 2 answer: {}", t2.answer);
+    assert_eq!(t2.device.0, "desktop");
+    assert!(!t2.memories_used.is_empty());
+    assert!(t2.answer.contains("blue"));
+    assert_eq!(assistant.conversation.len(), 4);
+
     println!("\n=== demo complete ===");
 }

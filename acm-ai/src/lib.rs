@@ -15,20 +15,38 @@
 //!   on a paired device, even if an untrusted device has the
 //!   bigger model. The result carries a [`TaskCheckpoint`], so a
 //!   woken device can continue it instead of starting over.
+//! - [`Conversation`] — multi-turn chat history, rendered into
+//!   the prompt the model sees, with a backend summary.
+//! - [`MemoryStore`] / [`ask_with_memory`] — an in-memory RAG
+//!   store: memories are embedded with the backend and retrieved
+//!   by cosine similarity, then prepended to the prompt as context.
+//! - [`Assistant`] / [`run_assistant_turn`] — the full assistant:
+//!   history + memory + local model, routed by the Twin first.
+//!   A private turn with only untrusted devices is an error,
+//!   not a leak.
 //!
-//! What this is NOT: a model, a cloud API, or a RAG system.
-//! It is the gate in front of a local model. Bring your own model
-//! (Ollama), or use the local backend for tests and demos.
+//! What this is NOT: a model, or a cloud API. It is the full
+//! assistant layer in front of a local model. Bring your own
+//! model (Ollama), or use the local backend for tests and demos.
+//! Capacity is limited by the model and the hardware it runs on:
+//! a small local model is not a cloud model, and this crate does
+//! not pretend otherwise.
 
+pub mod assistant;
 pub mod backend;
+pub mod conversation;
 pub mod local;
+pub mod memory;
 pub mod task;
 
 #[cfg(feature = "ollama")]
 pub mod ollama;
 
+pub use assistant::{run_assistant_turn, Assistant, AssistantTurn};
 pub use backend::{AiBackend, AiError};
+pub use conversation::{Conversation, Message, Role};
 pub use local::LocalBackend;
+pub use memory::{ask_with_memory, cosine_similarity, MemoryEntry, MemoryStore, ScoredMemory};
 pub use task::{run_ai_task, AiKind, AiResult, AiTask, AiTaskError};
 
 #[cfg(feature = "ollama")]

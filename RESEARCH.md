@@ -86,9 +86,32 @@ These are not assertions in a spec. They are tests in the code.
     silent fallback to a cloud model. There is no cloud fallback
     in this crate at all.
 
-All four are hand tests in `acm-ai/src/task.rs` and
-`acm-ai/src/ollama.rs`. The local backend is deterministic, so
-the routing tests do not depend on a model being installed.
+### The full local assistant
+
+23. **A relevant memory ranks first in retrieval**, and an
+    irrelevant memory scores lower. Hand tests + a property test
+    that cosine similarity is always in [-1, 1] and is 1.0 for a
+    vector against itself (`acm-ai/src/memory.rs`).
+24. **The RAG prompt always contains the retrieved memories
+    verbatim** — if it did not, the answer would be ungrounded
+    and the retrieval pointless. Hand test.
+25. **An assistant turn stores the exchange in history and in
+    memory**, so a follow-up can retrieve what the assistant
+    was told. Hand test: told "my favourite colour is blue",
+    asked later, the answer contains "blue" and names the
+    memory it used.
+26. **A private assistant turn with only untrusted devices is
+    an error, not a leak** — routing runs before any prompt
+    reaches a backend, and no answer or memory is stored from
+    a turn that never ran.
+27. **Conversation history renders in order, with roles**,
+    and summarising an empty conversation is not an error.
+
+All seven are hand tests in `acm-ai/src/task.rs`,
+`acm-ai/src/ollama.rs`, `acm-ai/src/conversation.rs`,
+`acm-ai/src/memory.rs` and `acm-ai/src/assistant.rs`. The local
+backend is deterministic, so the routing and retrieval tests do
+not depend on a model being installed.
 
 Property tests use `proptest`. If an invariant fails, proptest shrinks
 the input to the smallest failing case — that is the point: a

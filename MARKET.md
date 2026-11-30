@@ -7,9 +7,20 @@ as direction, not promises.
 ## Short answer
 
 Yes, the market is moving this way — toward AI running on
-your own devices instead of in the cloud. But it is moving
-there in a specific way, and this project sits in a small
-corner of it, not the middle.
+your own devices instead of in the cloud. This repo used to
+sit on the edge of that market: a mesh protocol for
+researchers. It now leads with the middle: a personal AI
+that knows you, remembers you, and runs on your own devices,
+privately. That is what Apple, Google and Microsoft are
+selling to normal people, and it is the biggest part of the
+on-device AI market.
+
+The mesh is still here — it is the engine underneath, not
+the product on the front. The Twin is how the AI knows it
+is you, the memory is how it remembers you, and the routing
+is how private work stays private. Nobody in the middle of
+the market is selling the whole of that as open code, and
+nobody is doing the departing half (WillCraft) at all.
 
 ## On-device AI is growing fast
 

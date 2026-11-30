@@ -10,10 +10,23 @@ use crate::backend::{AiBackend, AiError};
 /// — which is exactly why it fits the Twin: the model is local, and
 /// ACM-twin decides *which* local device may see the prompt.
 ///
+/// The model is configurable: `OllamaBackend::local("qwen2.5:1.5b")`
+/// is the default — small, fast, runs on modest hardware. A bigger
+/// local model gives more capacity if the machine can run it, for
+/// example `ollama pull llama3:8b` then
+/// `OllamaBackend::local("llama3:8b")` (needs roughly 5 GB of RAM
+/// free for the 8B model; a bigger model still needs a machine
+/// that can hold it). Capacity is limited by the model and the
+/// hardware — a small local model is not a cloud model, and this
+/// crate does not pretend otherwise. Note the embedding model is
+/// separate: use `ollama pull nomic-embed-text` for embeddings
+/// if you want real vectors instead of the local backend's hashes.
+///
 /// This backend is behind the `ollama` feature (on by default).
 /// If Ollama is not running, `generate`/`embed` return
 /// `AiError::Unavailable` instead of hanging — the caller can then
-/// fall back to `LocalBackend` or hold the task.
+/// fall back to `LocalBackend` or hold the task. There is no cloud
+/// fallback anywhere in this crate.
 #[derive(Debug, Clone)]
 pub struct OllamaBackend {
     pub base_url: String,

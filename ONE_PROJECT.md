@@ -1,11 +1,18 @@
-# One Project — Your Digital Self, From Device to Device, and Beyond
+# One Project — Your Personal AI, Private, On Your Devices
 
-One codebase, three parts, one story. This repo used to be only
-the ACM-twin. Since 30 November 2026 it is the whole thing:
+One codebase, three parts, one story. This repo used to lead
+with the mesh — a protocol for researchers. It now leads with
+the middle of the market: a personal AI that knows you,
+remembers you, and runs on your own devices, privately.
+The Twin and the mesh are the engine underneath, not the
+product on the front.
 
-1. **You are alive, moving between your own devices.**
-   Your identity, your memory and your AI follow you — and
-   private work never leaves a device you haven't paired.
+The story, in order:
+
+1. **You are alive, using your personal AI.**
+   It knows you, remembers what you told it, and runs on your
+   own devices — private work never leaves a device you
+   haven't paired.
 2. **You depart from the world.**
    What you built and what you knew does not vanish with you.
 3. **Your family can access it.**
@@ -19,11 +26,15 @@ the ACM-twin. Since 30 November 2026 it is the whole thing:
 The Twin. Signed identity (Ed25519), versioned context, signed
 paired-device list, recovery-key reissue, private-task routing,
 self-resolving tasks with checkpoints, mDNS discovery and
-pairing, and an AI gate in front of a local model (Ollama
-backend + built-in local backend).
+pairing, and the full local AI assistant: conversation history,
+in-memory memory with RAG retrieval, and an Ollama backend
+for a real local model (plus a built-in local backend for
+tests and demos).
 
-`cargo test` — 54 tests passing. `cargo run -p acm-node --bin demo`
-runs the full two-device story end to end.
+`cargo test` — see the test count in the README (it grows as
+the assistant grows). `cargo run -p acm-node --bin demo`
+runs the full two-device story end to end, now through step 12:
+the full assistant, remembering what it was told.
 
 See `README.md`, `COGNITIVE_TWIN.md`, `RESEARCH.md`,
 `INTEGRATION.md`, `THINK_TANK.md`, and `FULL_CODE.md` (all the

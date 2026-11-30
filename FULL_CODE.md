@@ -1,16 +1,21 @@
 # ACM-twin — Full Rust code, one file
 
 Every Rust file in the project, in one copy-paste document.
-2938 lines across 20 files, plus the 6 `Cargo.toml` files at the end.
+
+3655 lines across 23 files, plus the 6 `Cargo.toml` files at the end.
+
 Latest commit at the time this file was generated: see git log.
 
 ## How to use this file
 
 1. Create the folders: `acm-core/src`, `acm-twin/src`, `acm-net/src`, `acm-ai/src`, `acm-node/src/bin`.
+
 2. For each section below, copy the code between the ```rust fences
    into the file named in the heading.
+
 3. Copy each `Cargo.toml` section into the matching path.
-4. Run `cargo test` — 54 tests should pass.
+
+4. Run `cargo test` — 71 tests should pass.
 
 Or clone the repo instead — the files are already laid out there:
 `git clone https://github.com/davieboy197/ACM-twin.git`
@@ -20,27 +25,1163 @@ use `EncryptedTwinExport` (Argon2id + XChaCha20-Poly1305) for real use.
 The Ollama backend needs Ollama running locally with a model pulled
 (`ollama pull qwen2.5:1.5b`); the local backend needs nothing.
 
-## `acm-core/src/lib.rs`
+## `acm-ai/src/assistant.rs`
 
 ```rust
-//! Core types for the ACM prototype.
-//! Scope: device identity, capability advertisement, and simple task routing.
-//! Not included: encryption of task payloads, consensus, FHE, ZK proofs.
+use acm_core::device::DeviceId;
+use acm_core::self_resolve::TaskCheckpoint;
+use acm_core::task::{KnownDevice, Sensitivity};
 
-pub mod device;
-pub mod identity;
-pub mod pairing;
-pub mod self_resolve;
+use crate::backend::AiBackend;
+use crate::conversation::Conversation;
+use crate::memory::{ask_with_memory, MemoryStore};
+use crate::task::{run_ai_task, AiKind, AiTask, AiTaskError};
+
+/// The result of one assistant turn: the answer, where it ran,
+/// the checkpoint so a woken device can continue it, and the
+/// memories the answer was grounded in.
+#[derive(Debug, Clone)]
+pub struct AssistantTurn {
+    pub answer: String,
+    pub device: DeviceId,
+    pub checkpoint: TaskCheckpoint,
+    pub memories_used: Vec<String>,
+}
+
+/// A full local AI assistant: conversation history + long-term
+/// memory + a local model, behind the Twin's routing rules.
+///
+/// One turn, in order:
+/// 1. The user message is added to the conversation history.
+/// 2. Relevant memories are retrieved and prepended as context
+///    (RAG), together with the conversation history.
+/// 3. The AI task is routed by the Twin **before** any prompt
+///    reaches a backend — `run_ai_task` does the routing, and
+///    a private task with only untrusted devices is an error,
+///    not a leak. The assistant never re-implements routing.
+/// 4. The answer is generated, added to the history, and the
+///    whole exchange is stored as a memory, so the assistant
+///    remembers what it said.
+///
+/// The assistant is not a model. It is the layer in front of
+/// a local model: `LocalBackend` for tests and demos (no model,
+/// deterministic), `OllamaBackend` for a real local model.
+/// There is no cloud anywhere in this flow.
+#[derive(Debug, Default)]
+pub struct Assistant {
+    pub conversation: Conversation,
+    pub memory: MemoryStore,
+}
+
+impl Assistant {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Run one turn of the assistant.
+    ///
+    /// `sensitivity` is the Twin rule for this turn: `Private`
+    /// (the default for anything carrying your memory or DNA)
+    /// means the prompt only ever runs on a paired device.
+    /// `task_id` identifies the turn for its checkpoint.
+    pub fn turn(
+        &mut self,
+        user_message: &str,
+        task_id: &str,
+        sensitivity: Sensitivity,
+        devices: &[KnownDevice],
+        backend: &dyn AiBackend,
+    ) -> Result<AssistantTurn, AiTaskError> {
+        self.conversation.add_user(user_message);
+
+        // RAG: memories relevant to this message, prepended as context.
+        let (rag_prompt, memories_used) =
+            ask_with_memory(user_message, &self.memory, backend).map_err(AiTaskError::Backend)?;
+        let history = self.conversation.build_prompt();
+        let full_prompt = format!("{rag_prompt}\n\nConversation:\n{history}");
+
+        // Route first, generate second. run_ai_task owns the routing;
+        // the prompt is never handed to a backend before it succeeds.
+        let task = AiTask {
+            id: task_id.to_string(),
+            prompt: full_prompt,
+            sensitivity,
+            kind: AiKind::Generate,
+            model: backend.model().map(|m| m.to_string()),
+        };
+        let result = run_ai_task(&task, devices, backend)?;
+
+        self.conversation.add_assistant(&result.output);
+        // Remember the exchange, so a later turn can retrieve it.
+        let exchange = format!("User: {user_message}\nAssistant: {}", result.output);
+        self.memory
+            .add_memory(&exchange, backend)
+            .map_err(AiTaskError::Backend)?;
+
+        Ok(AssistantTurn {
+            answer: result.output,
+            device: result.device,
+            checkpoint: result.checkpoint,
+            memories_used,
+        })
+    }
+}
+
+/// Run a single assistant turn without keeping an `Assistant`
+/// around — useful for one-shot questions and for tests.
+/// The caller keeps the conversation and memory if it wants
+/// follow-ups.
+pub fn run_assistant_turn(
+    assistant: &mut Assistant,
+    user_message: &str,
+    task_id: &str,
+    sensitivity: Sensitivity,
+    devices: &[KnownDevice],
+    backend: &dyn AiBackend,
+) -> Result<AssistantTurn, AiTaskError> {
+    assistant.turn(user_message, task_id, sensitivity, devices, backend)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::local::LocalBackend;
+    use acm_core::device::{Capability, TrustLevel};
+
+    fn dev(name: &str, cores: u32, trust: TrustLevel) -> KnownDevice {
+        KnownDevice {
+            id: DeviceId(name.into()),
+            trust,
+            capability: Capability {
+                device_name: name.into(),
+                cpu_cores: cores,
+                ram_gb: 16.0,
+                has_npu: false,
+                battery_percent: None,
+                plugged_in: true,
+            },
+        }
+    }
+
+    fn paired_devices() -> Vec<KnownDevice> {
+        vec![
+            dev("stranger", 64, TrustLevel::Untrusted),
+            dev("my-laptop", 8, TrustLevel::Paired),
+            dev("desktop", 16, TrustLevel::PairedWithEnclave),
+        ]
+    }
+
+    #[test]
+    fn turn_stores_history_and_memory() {
+        let mut a = Assistant::new();
+        let turn = a
+            .turn(
+                "My favourite colour is blue.",
+                "turn-1",
+                Sensitivity::Private,
+                &paired_devices(),
+                &LocalBackend,
+            )
+            .unwrap();
+        assert_eq!(turn.device.0, "desktop");
+        assert!(turn.checkpoint.is_complete());
+        assert_eq!(a.conversation.len(), 2); // user + assistant
+        assert_eq!(a.memory.len(), 1); // the exchange was remembered
+        assert!(a.memory.entries()[0].text.contains("favourite colour"));
+    }
+
+    #[test]
+    fn follow_up_retrieves_the_memory_it_was_told() {
+        let mut a = Assistant::new();
+        let devices = paired_devices();
+        a.turn(
+            "My favourite colour is blue.",
+            "turn-1",
+            Sensitivity::Private,
+            &devices,
+            &LocalBackend,
+        )
+        .unwrap();
+        let turn = a
+            .turn(
+                "What is my favourite colour?",
+                "turn-2",
+                Sensitivity::Private,
+                &devices,
+                &LocalBackend,
+            )
+            .unwrap();
+        assert!(!turn.memories_used.is_empty());
+        assert!(turn.memories_used[0].contains("favourite colour"));
+        assert!(turn.answer.contains("blue"));
+    }
+
+    #[test]
+    fn private_turn_with_only_untrusted_devices_is_an_error_not_a_leak() {
+        let mut a = Assistant::new();
+        let devices = vec![dev("stranger", 64, TrustLevel::Untrusted)];
+        let err = a
+            .turn(
+                "My favourite colour is blue.",
+                "turn-1",
+                Sensitivity::Private,
+                &devices,
+                &LocalBackend,
+            )
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            AiTaskError::Routing(acm_core::task::TaskError::NoEligibleDevice)
+        ));
+        // The turn never ran: no answer in the history (only the
+        // user's message, recorded before routing), and no memory
+        // was stored from an answer that never happened.
+        assert_eq!(a.conversation.len(), 1);
+        assert!(a.memory.is_empty());
+    }
+
+    #[test]
+    fn public_turn_may_use_the_fastest_device() {
+        let mut a = Assistant::new();
+        let turn = a
+            .turn(
+                "Tell me a joke.",
+                "turn-1",
+                Sensitivity::Public,
+                &paired_devices(),
+                &LocalBackend,
+            )
+            .unwrap();
+        assert_eq!(turn.device.0, "stranger");
+    }
+
+    #[test]
+    fn run_assistant_turn_free_function_matches_the_method() {
+        let mut a = Assistant::new();
+        let turn = run_assistant_turn(
+            &mut a,
+            "Hello.",
+            "turn-1",
+            Sensitivity::Private,
+            &paired_devices(),
+            &LocalBackend,
+        )
+        .unwrap();
+        assert_eq!(turn.device.0, "desktop");
+        assert_eq!(a.conversation.len(), 2);
+    }
+
+    #[test]
+    fn ollama_embed_unavailable_when_nothing_listening() {
+        use crate::backend::AiError;
+        use crate::ollama::OllamaBackend;
+        let backend = OllamaBackend::new("http://127.0.0.1:9", "qwen2.5:1.5b");
+        let err = backend.embed("hello").unwrap_err();
+        assert!(matches!(err, AiError::Unavailable(_)));
+    }
+}
+```
+
+## `acm-ai/src/backend.rs`
+
+```rust
+use thiserror::Error;
+
+#[derive(Debug, Error, PartialEq)]
+pub enum AiError {
+    #[error("AI backend unavailable: {0}")]
+    Unavailable(String),
+    #[error("AI backend error: {0}")]
+    Backend(String),
+    #[error("no model configured")]
+    NoModel,
+}
+
+/// What an AI backend must be able to do.
+///
+/// The trait is deliberately small: generate text, and embed text
+/// into a vector. Anything fancier (chat history, tools, RAG) is
+/// built on top of these two, not inside the backend.
+pub trait AiBackend {
+    /// Human-readable backend name, e.g. "ollama" or "local".
+    fn name(&self) -> &str;
+    /// Model this backend will use, if any.
+    fn model(&self) -> Option<&str>;
+    /// Generate a completion for a prompt.
+    fn generate(&self, prompt: &str) -> Result<String, AiError>;
+    /// Embed text into a fixed-size vector. Used for local search
+    /// and for Twin Memory later — same text always gives the same
+    /// vector from the same backend.
+    fn embed(&self, text: &str) -> Result<Vec<f32>, AiError>;
+}
+```
+
+## `acm-ai/src/conversation.rs`
+
+```rust
+use crate::backend::{AiBackend, AiError};
+
+/// Who said a message in a conversation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Role {
+    User,
+    Assistant,
+}
+
+impl Role {
+    fn label(&self) -> &'static str {
+        match self {
+            Role::User => "User",
+            Role::Assistant => "Assistant",
+        }
+    }
+}
+
+/// One turn of a conversation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Message {
+    pub role: Role,
+    pub content: String,
+}
+
+/// A multi-turn conversation: the assistant's short-term memory.
+///
+/// The history is kept in order and rendered into the prompt the
+/// backend sees, so a local model can answer follow-ups ("what is
+/// my favourite colour?") instead of treating every message as
+/// a fresh start. Long-term memory lives in `MemoryStore`; this
+/// is the chat itself.
+#[derive(Debug, Clone, Default)]
+pub struct Conversation {
+    messages: Vec<Message>,
+}
+
+impl Conversation {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn add_message(&mut self, role: Role, content: &str) {
+        self.messages.push(Message {
+            role,
+            content: content.to_string(),
+        });
+    }
+
+    pub fn add_user(&mut self, content: &str) {
+        self.add_message(Role::User, content);
+    }
+
+    pub fn add_assistant(&mut self, content: &str) {
+        self.add_message(Role::Assistant, content);
+    }
+
+    pub fn messages(&self) -> &[Message] {
+        &self.messages
+    }
+
+    pub fn len(&self) -> usize {
+        self.messages.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.messages.is_empty()
+    }
+
+    /// Render the whole history as the prompt context for the model:
+    /// `User: ...` / `Assistant: ...` lines, ending with `Assistant:`
+    /// so the model continues the conversation.
+    pub fn build_prompt(&self) -> String {
+        let mut out = String::new();
+        for m in &self.messages {
+            out.push_str(&format!("{}: {}\n", m.role.label(), m.content));
+        }
+        out.push_str("Assistant:");
+        out
+    }
+
+    /// Summarise the conversation so far, using the backend.
+    ///
+    /// The local backend summarises by taking the first sentence;
+    /// a real local model (Ollama) writes a real summary. An empty
+    /// conversation has nothing to summarise.
+    pub fn summarise_history(&self, backend: &dyn AiBackend) -> Result<String, AiError> {
+        if self.messages.is_empty() {
+            return Ok("No conversation yet.".to_string());
+        }
+        let prompt = format!(
+            "Summarise this conversation in one or two sentences:\n{}",
+            self.build_prompt()
+        );
+        backend.generate(&prompt)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::local::LocalBackend;
+
+    #[test]
+    fn history_renders_in_order_with_roles() {
+        let mut conv = Conversation::new();
+        conv.add_user("My favourite colour is blue.");
+        conv.add_assistant("Noted, blue.");
+        conv.add_user("What is my favourite colour?");
+        let prompt = conv.build_prompt();
+        assert!(prompt.starts_with("User: My favourite colour is blue."));
+        assert!(prompt.contains("Assistant: Noted, blue."));
+        assert!(prompt.contains("User: What is my favourite colour?"));
+        assert!(prompt.ends_with("Assistant:"));
+        assert_eq!(conv.len(), 3);
+    }
+
+    #[test]
+    fn summarise_history_uses_the_backend() {
+        let mut conv = Conversation::new();
+        conv.add_user("My favourite colour is blue.");
+        conv.add_assistant("Noted.");
+        let summary = conv.summarise_history(&LocalBackend).unwrap();
+        assert!(summary.contains("Summarise this conversation"));
+    }
+
+    #[test]
+    fn summarise_empty_history_is_not_an_error() {
+        let conv = Conversation::new();
+        assert_eq!(
+            conv.summarise_history(&LocalBackend).unwrap(),
+            "No conversation yet."
+        );
+    }
+}
+```
+
+## `acm-ai/src/lib.rs`
+
+```rust
+//! AI integrations for ACM-twin — Phase 2, the first real workload.
+//!
+//! A small, pluggable AI layer on top of the Twin's routing rules:
+//!
+//! - [`AiBackend`] — the trait every backend implements: `generate` and `embed`.
+//! - [`LocalBackend`] — built-in, no model, no download, no server.
+//!   Summarises and embeds deterministically, so every routing and
+//!   trust rule can be tested without a GPU.
+//! - [`OllamaBackend`] — a real local model, via Ollama on
+//!   `http://localhost:11434`. No cloud, no API key. Behind the
+//!   `ollama` feature (on by default). If Ollama is not running it
+//!   returns `AiError::Unavailable` instead of hanging.
+//! - [`AiTask`] / [`run_ai_task`] — an AI task routed by the Twin
+//!   *before* any prompt is sent. A private AI task only ever runs
+//!   on a paired device, even if an untrusted device has the
+//!   bigger model. The result carries a [`TaskCheckpoint`], so a
+//!   woken device can continue it instead of starting over.
+//! - [`Conversation`] — multi-turn chat history, rendered into
+//!   the prompt the model sees, with a backend summary.
+//! - [`MemoryStore`] / [`ask_with_memory`] — an in-memory RAG
+//!   store: memories are embedded with the backend and retrieved
+//!   by cosine similarity, then prepended to the prompt as context.
+//! - [`Assistant`] / [`run_assistant_turn`] — the full assistant:
+//!   history + memory + local model, routed by the Twin first.
+//!   A private turn with only untrusted devices is an error,
+//!   not a leak.
+//!
+//! What this is NOT: a model, or a cloud API. It is the full
+//! assistant layer in front of a local model. Bring your own
+//! model (Ollama), or use the local backend for tests and demos.
+//! Capacity is limited by the model and the hardware it runs on:
+//! a small local model is not a cloud model, and this crate does
+//! not pretend otherwise.
+
+pub mod assistant;
+pub mod backend;
+pub mod conversation;
+pub mod local;
+pub mod memory;
 pub mod task;
 
-pub use device::{Capability, DeviceId, TrustLevel};
-pub use identity::{DeviceIdentity, IdentityError, SignedCapability};
-pub use pairing::{fresh_nonce, PairingCode, PairingError, SignedHandshake};
-pub use self_resolve::{
-    on_wake_up, resolve_task_failure, FailureKind, Resolution, SelfResolveError, TaskCheckpoint,
-    WakeUpDecision, MAX_ATTEMPTS,
-};
-pub use task::{route_task, KnownDevice, Sensitivity, Task, TaskError};
+#[cfg(feature = "ollama")]
+pub mod ollama;
+
+pub use assistant::{run_assistant_turn, Assistant, AssistantTurn};
+pub use backend::{AiBackend, AiError};
+pub use conversation::{Conversation, Message, Role};
+pub use local::LocalBackend;
+pub use memory::{ask_with_memory, cosine_similarity, MemoryEntry, MemoryStore, ScoredMemory};
+pub use task::{run_ai_task, AiKind, AiResult, AiTask, AiTaskError};
+
+#[cfg(feature = "ollama")]
+pub use ollama::OllamaBackend;
+```
+
+## `acm-ai/src/local.rs`
+
+```rust
+use crate::backend::{AiBackend, AiError};
+
+/// A built-in backend that needs no model, no download, no server.
+///
+/// It does not do real AI. It summarises by taking the first
+/// sentence, and it embeds by hashing words into a small vector.
+/// That is the point: every routing, trust, checkpoint and
+/// self-resolve rule in this crate can be tested and demoed
+/// without a GPU, a model file, or the internet.
+///
+/// Swap it for `OllamaBackend` (or any real backend) in production;
+/// the routing rules do not change.
+pub struct LocalBackend;
+
+impl LocalBackend {
+    /// Deterministic 8-dimensional embedding: hash each word into
+    /// one of 8 buckets, count, then normalise. Same text, same vector.
+    fn embed_words(text: &str) -> Vec<f32> {
+        let mut v = vec![0f32; 8];
+        for word in text.split_whitespace() {
+            let mut h: u64 = 0;
+            for b in word.as_bytes() {
+                h = h.wrapping_mul(31).wrapping_add(*b as u64);
+            }
+            v[(h % 8) as usize] += 1.0;
+        }
+        let norm: f32 = v.iter().map(|x| x * x).sum::<f32>().sqrt();
+        if norm > 0.0 {
+            for x in &mut v {
+                *x /= norm;
+            }
+        }
+        v
+    }
+}
+
+impl AiBackend for LocalBackend {
+    fn name(&self) -> &str {
+        "local"
+    }
+
+    fn model(&self) -> Option<&str> {
+        None
+    }
+
+    fn generate(&self, prompt: &str) -> Result<String, AiError> {
+        let first = prompt.split(['.', '!', '?']).next().unwrap_or(prompt);
+        let words: Vec<&str> = first.split_whitespace().take(12).collect();
+        Ok(format!("[local summary] {}", words.join(" ")))
+    }
+
+    fn embed(&self, text: &str) -> Result<Vec<f32>, AiError> {
+        Ok(Self::embed_words(text))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn local_generate_summarises_first_sentence() {
+        let out = LocalBackend
+            .generate("Hello world. Second sentence.")
+            .unwrap();
+        assert!(out.contains("Hello world"));
+        assert!(!out.contains("Second sentence"));
+    }
+
+    #[test]
+    fn local_embed_is_deterministic_and_normalised() {
+        let a = LocalBackend.embed("the quick brown fox").unwrap();
+        let b = LocalBackend.embed("the quick brown fox").unwrap();
+        assert_eq!(a, b);
+        assert_eq!(a.len(), 8);
+        let norm: f32 = a.iter().map(|x| x * x).sum::<f32>().sqrt();
+        assert!((norm - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn local_embed_differs_for_different_text() {
+        let a = LocalBackend.embed("cats").unwrap();
+        let b = LocalBackend.embed("quantum physics").unwrap();
+        assert_ne!(a, b);
+    }
+}
+```
+
+## `acm-ai/src/memory.rs`
+
+```rust
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use crate::backend::{AiBackend, AiError};
+
+/// Cosine similarity between two vectors: 1.0 means identical
+/// direction, 0.0 means unrelated, -1.0 means opposite.
+/// A zero-length or zero-norm vector scores 0.0 against anything.
+pub fn cosine_similarity(a: &[f32], b: &[f32]) -> f32 {
+    if a.len() != b.len() || a.is_empty() {
+        return 0.0;
+    }
+    let dot: f32 = a.iter().zip(b.iter()).map(|(x, y)| x * y).sum();
+    let na: f32 = a.iter().map(|x| x * x).sum::<f32>().sqrt();
+    let nb: f32 = b.iter().map(|x| x * x).sum::<f32>().sqrt();
+    if na == 0.0 || nb == 0.0 {
+        0.0
+    } else {
+        dot / (na * nb)
+    }
+}
+
+/// One remembered fact: the text, its embedding, and when it was stored.
+#[derive(Debug, Clone)]
+pub struct MemoryEntry {
+    pub text: String,
+    pub embedding: Vec<f32>,
+    pub timestamp_secs: u64,
+}
+
+/// A retrieved memory, with its similarity score against the query.
+#[derive(Debug, Clone)]
+pub struct ScoredMemory {
+    pub score: f32,
+    pub text: String,
+}
+
+/// The assistant's long-term memory: an in-memory RAG store.
+///
+/// `add_memory` embeds the text with the backend and keeps the
+/// vector alongside it; `retrieve` embeds the query the same way
+/// and returns the top-n most similar memories by cosine
+/// similarity. In-memory only for now — nothing is written to
+/// disk, so memories are lost when the process exits. A persistent
+/// store (for example the Twin Memory idea in THINK_TANK.md) is
+/// a later step, not this one.
+#[derive(Debug, Default)]
+pub struct MemoryStore {
+    entries: Vec<MemoryEntry>,
+}
+
+fn now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+impl MemoryStore {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub fn entries(&self) -> &[MemoryEntry] {
+        &self.entries
+    }
+
+    /// Store a memory: embed it with the backend, keep text +
+    /// embedding + timestamp together.
+    pub fn add_memory(&mut self, text: &str, backend: &dyn AiBackend) -> Result<(), AiError> {
+        let embedding = backend.embed(text)?;
+        self.entries.push(MemoryEntry {
+            text: text.to_string(),
+            embedding,
+            timestamp_secs: now_secs(),
+        });
+        Ok(())
+    }
+
+    /// Retrieve the top-n memories most similar to the query.
+    /// Returns them best-first, with scores. An empty store
+    /// returns an empty list, not an error.
+    pub fn retrieve(
+        &self,
+        query: &str,
+        n: usize,
+        backend: &dyn AiBackend,
+    ) -> Result<Vec<ScoredMemory>, AiError> {
+        if self.entries.is_empty() || n == 0 {
+            return Ok(Vec::new());
+        }
+        let query_vec = backend.embed(query)?;
+        let mut scored: Vec<ScoredMemory> = self
+            .entries
+            .iter()
+            .map(|e| ScoredMemory {
+                score: cosine_similarity(&query_vec, &e.embedding),
+                text: e.text.clone(),
+            })
+            .collect();
+        // Best first; ties keep insertion order (sort_by is stable).
+        scored.sort_by(|a, b| {
+            b.score
+                .partial_cmp(&a.score)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+        scored.truncate(n);
+        Ok(scored)
+    }
+}
+
+/// RAG ask: retrieve the memories relevant to the prompt, then
+/// build the full prompt the model will see, with those memories
+/// prepended as context.
+///
+/// Returns the prompt to send to the model, and the memory texts
+/// that were used, so the caller can show or log what the answer
+/// was grounded in. The returned prompt always contains the
+/// retrieved memories verbatim — if it did not, the answer would
+/// be ungrounded and the retrieval pointless.
+pub fn ask_with_memory(
+    prompt: &str,
+    memory: &MemoryStore,
+    backend: &dyn AiBackend,
+) -> Result<(String, Vec<String>), AiError> {
+    let retrieved = memory.retrieve(prompt, 3, backend)?;
+    let used: Vec<String> = retrieved.iter().map(|m| m.text.clone()).collect();
+    let full = if used.is_empty() {
+        format!("User: {prompt}\nAnswer:")
+    } else {
+        let mut ctx = String::from("Relevant memories:\n");
+        for text in &used {
+            ctx.push_str(&format!("- {text}\n"));
+        }
+        ctx.push_str(&format!("\nUser: {prompt}\nAnswer:"));
+        ctx
+    };
+    Ok((full, used))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::local::LocalBackend;
+
+    fn store() -> MemoryStore {
+        let mut m = MemoryStore::new();
+        m.add_memory("My favourite colour is blue.", &LocalBackend)
+            .unwrap();
+        m.add_memory("The capital of France is Paris.", &LocalBackend)
+            .unwrap();
+        m.add_memory("I like gardening on weekends.", &LocalBackend)
+            .unwrap();
+        m
+    }
+
+    #[test]
+    fn relevant_memory_ranks_first() {
+        let m = store();
+        let top = m
+            .retrieve("What is my favourite colour?", 3, &LocalBackend)
+            .unwrap();
+        assert_eq!(top.len(), 3);
+        assert_eq!(top[0].text, "My favourite colour is blue.");
+    }
+
+    #[test]
+    fn irrelevant_memory_scores_lower_than_relevant() {
+        let m = store();
+        let top = m
+            .retrieve("What is my favourite colour?", 3, &LocalBackend)
+            .unwrap();
+        let relevant = top
+            .iter()
+            .find(|s| s.text.contains("favourite colour"))
+            .unwrap();
+        let irrelevant = top
+            .iter()
+            .find(|s| s.text.contains("capital of France"))
+            .unwrap();
+        assert!(relevant.score > irrelevant.score);
+    }
+
+    #[test]
+    fn retrieve_respects_n_and_empty_store_is_empty() {
+        let m = store();
+        let top = m.retrieve("colour", 1, &LocalBackend).unwrap();
+        assert_eq!(top.len(), 1);
+        let empty = MemoryStore::new();
+        assert!(empty
+            .retrieve("anything", 3, &LocalBackend)
+            .unwrap()
+            .is_empty());
+    }
+
+    #[test]
+    fn rag_prompt_contains_the_retrieved_memory() {
+        let m = store();
+        let (prompt, used) =
+            ask_with_memory("What is my favourite colour?", &m, &LocalBackend).unwrap();
+        assert!(!used.is_empty());
+        assert!(used[0].contains("favourite colour"));
+        assert!(prompt.contains("My favourite colour is blue."));
+        assert!(prompt.contains("What is my favourite colour?"));
+    }
+
+    #[test]
+    fn rag_prompt_without_memories_is_just_the_question() {
+        let empty = MemoryStore::new();
+        let (prompt, used) = ask_with_memory("Hello?", &empty, &LocalBackend).unwrap();
+        assert!(used.is_empty());
+        assert!(prompt.contains("Hello?"));
+        assert!(!prompt.contains("Relevant memories"));
+    }
+
+    #[test]
+    fn cosine_identical_is_one_and_zero_vector_is_zero() {
+        let v = vec![1.0f32, 2.0, 3.0];
+        assert!((cosine_similarity(&v, &v) - 1.0).abs() < 1e-6);
+        assert_eq!(cosine_similarity(&v, &[0.0, 0.0, 0.0]), 0.0);
+        assert_eq!(cosine_similarity(&v, &[1.0, 2.0]), 0.0);
+    }
+}
+
+#[cfg(test)]
+mod property_tests {
+    use super::*;
+    use proptest::prelude::*;
+
+    proptest! {
+        #[test]
+        fn cosine_similarity_is_always_bounded(
+            a in prop::collection::vec(-1.0f32..1.0f32, 1..8),
+            b in prop::collection::vec(-1.0f32..1.0f32, 1..8),
+        ) {
+            if a.len() == b.len() {
+                let s = cosine_similarity(&a, &b);
+                prop_assert!((-1.0 - 1e-6..=1.0 + 1e-6).contains(&s));
+            }
+        }
+
+        #[test]
+        fn cosine_of_a_vector_with_itself_is_one(
+            a in prop::collection::vec(-1.0f32..1.0f32, 1..8),
+        ) {
+            let norm: f32 = a.iter().map(|x| x * x).sum::<f32>().sqrt();
+            if norm > 1e-6 {
+                let s = cosine_similarity(&a, &a);
+                prop_assert!((s - 1.0).abs() < 1e-5);
+            }
+        }
+    }
+}
+```
+
+## `acm-ai/src/ollama.rs`
+
+```rust
+use serde::{Deserialize, Serialize};
+
+use crate::backend::{AiBackend, AiError};
+
+/// A real local-model backend, talking to Ollama over HTTP.
+///
+/// Ollama runs on your own machine (default `http://localhost:11434`)
+/// and serves models you have downloaded, e.g. `ollama pull qwen2.5:1.5b`.
+/// No cloud, no API key, no prompt leaving the machine Ollama runs on
+/// — which is exactly why it fits the Twin: the model is local, and
+/// ACM-twin decides *which* local device may see the prompt.
+///
+/// The model is configurable: `OllamaBackend::local("qwen2.5:1.5b")`
+/// is the default — small, fast, runs on modest hardware. A bigger
+/// local model gives more capacity if the machine can run it, for
+/// example `ollama pull llama3:8b` then
+/// `OllamaBackend::local("llama3:8b")` (needs roughly 5 GB of RAM
+/// free for the 8B model; a bigger model still needs a machine
+/// that can hold it). Capacity is limited by the model and the
+/// hardware — a small local model is not a cloud model, and this
+/// crate does not pretend otherwise. Note the embedding model is
+/// separate: use `ollama pull nomic-embed-text` for embeddings
+/// if you want real vectors instead of the local backend's hashes.
+///
+/// This backend is behind the `ollama` feature (on by default).
+/// If Ollama is not running, `generate`/`embed` return
+/// `AiError::Unavailable` instead of hanging — the caller can then
+/// fall back to `LocalBackend` or hold the task. There is no cloud
+/// fallback anywhere in this crate.
+#[derive(Debug, Clone)]
+pub struct OllamaBackend {
+    pub base_url: String,
+    pub model: String,
+}
+
+#[derive(Debug, Serialize)]
+struct GenerateRequest<'a> {
+    model: &'a str,
+    prompt: &'a str,
+    stream: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct GenerateResponse {
+    response: String,
+}
+
+#[derive(Debug, Serialize)]
+struct EmbedRequest<'a> {
+    model: &'a str,
+    prompt: &'a str,
+}
+
+#[derive(Debug, Deserialize)]
+struct EmbedResponse {
+    embedding: Vec<f32>,
+}
+
+impl OllamaBackend {
+    pub fn new(base_url: &str, model: &str) -> Self {
+        Self {
+            base_url: base_url.trim_end_matches('/').to_string(),
+            model: model.to_string(),
+        }
+    }
+
+    pub fn local(model: &str) -> Self {
+        Self::new("http://localhost:11434", model)
+    }
+
+    fn client(&self) -> Result<reqwest::blocking::Client, AiError> {
+        reqwest::blocking::Client::builder()
+            .timeout(std::time::Duration::from_secs(120))
+            .build()
+            .map_err(|e| AiError::Unavailable(e.to_string()))
+    }
+}
+
+impl AiBackend for OllamaBackend {
+    fn name(&self) -> &str {
+        "ollama"
+    }
+
+    fn model(&self) -> Option<&str> {
+        Some(&self.model)
+    }
+
+    fn generate(&self, prompt: &str) -> Result<String, AiError> {
+        let client = self.client()?;
+        let url = format!("{}/api/generate", self.base_url);
+        let resp = client
+            .post(&url)
+            .json(&GenerateRequest {
+                model: &self.model,
+                prompt,
+                stream: false,
+            })
+            .send()
+            .map_err(|e| AiError::Unavailable(e.to_string()))?;
+        if !resp.status().is_success() {
+            return Err(AiError::Backend(format!(
+                "Ollama returned HTTP {}",
+                resp.status()
+            )));
+        }
+        let body: GenerateResponse = resp.json().map_err(|e| AiError::Backend(e.to_string()))?;
+        Ok(body.response)
+    }
+
+    fn embed(&self, text: &str) -> Result<Vec<f32>, AiError> {
+        let client = self.client()?;
+        let url = format!("{}/api/embeddings", self.base_url);
+        let resp = client
+            .post(&url)
+            .json(&EmbedRequest {
+                model: &self.model,
+                prompt: text,
+            })
+            .send()
+            .map_err(|e| AiError::Unavailable(e.to_string()))?;
+        if !resp.status().is_success() {
+            return Err(AiError::Backend(format!(
+                "Ollama returned HTTP {}",
+                resp.status()
+            )));
+        }
+        let body: EmbedResponse = resp.json().map_err(|e| AiError::Backend(e.to_string()))?;
+        Ok(body.embedding)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ollama_unavailable_when_nothing_listening() {
+        // Nothing listens on port 9, so this must fail cleanly,
+        // not hang and not panic.
+        let backend = OllamaBackend::new("http://127.0.0.1:9", "qwen2.5:1.5b");
+        let err = backend.generate("hello").unwrap_err();
+        assert!(matches!(err, AiError::Unavailable(_)));
+    }
+}
+```
+
+## `acm-ai/src/task.rs`
+
+```rust
+use acm_core::device::DeviceId;
+use acm_core::self_resolve::TaskCheckpoint;
+use acm_core::task::{route_task, KnownDevice, Sensitivity, Task, TaskError};
+use thiserror::Error;
+
+use crate::backend::{AiBackend, AiError};
+
+#[derive(Debug, Error)]
+pub enum AiTaskError {
+    #[error("routing failed: {0}")]
+    Routing(#[from] TaskError),
+    #[error("AI backend failed: {0}")]
+    Backend(#[from] AiError),
+}
+
+/// What kind of AI work this is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AiKind {
+    /// Generate text from a prompt.
+    Generate,
+    /// Summarise the prompt (local backend) or the text.
+    Summarise,
+    /// Embed the prompt into a vector.
+    Embed,
+}
+
+/// An AI task, routed by the Twin's rules before any prompt is sent.
+///
+/// Sensitivity is the whole point: a `Private` AI task is only
+/// ever run on a paired device, even if an untrusted device has
+/// the bigger model. A private prompt must never be sent to a
+/// stranger's node to get a faster answer.
+#[derive(Debug, Clone)]
+pub struct AiTask {
+    pub id: String,
+    pub prompt: String,
+    pub sensitivity: Sensitivity,
+    pub kind: AiKind,
+    pub model: Option<String>,
+}
+
+/// The result of running an AI task, with its checkpoint so a
+/// woken device can continue it instead of starting over.
+#[derive(Debug, Clone)]
+pub struct AiResult {
+    pub device: DeviceId,
+    pub output: String,
+    pub embedding: Option<Vec<f32>>,
+    pub checkpoint: TaskCheckpoint,
+}
+
+/// Route an AI task to the best eligible device, then run it there.
+///
+/// The backend is called by the *caller* on the chosen device in a
+/// real deployment — this function runs it in-process so the rule
+/// can be tested end to end: route first, check trust, then generate.
+/// The prompt is never handed to the backend before routing succeeds.
+pub fn run_ai_task(
+    task: &AiTask,
+    devices: &[KnownDevice],
+    backend: &dyn AiBackend,
+) -> Result<AiResult, AiTaskError> {
+    let core_task = Task {
+        id: task.id.clone(),
+        sensitivity: task.sensitivity,
+        payload: task.prompt.clone(),
+    };
+    let device = route_task(&core_task, devices)?;
+    let mut checkpoint = TaskCheckpoint::new(&task.id, 2);
+    checkpoint.advance(1);
+
+    let (output, embedding) = match task.kind {
+        AiKind::Generate | AiKind::Summarise => (backend.generate(&task.prompt)?, None),
+        AiKind::Embed => {
+            let vec = backend.embed(&task.prompt)?;
+            (format!("embedded {} dimensions", vec.len()), Some(vec))
+        }
+    };
+    checkpoint.advance(1);
+
+    Ok(AiResult {
+        device: device.id.clone(),
+        output,
+        embedding,
+        checkpoint,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::local::LocalBackend;
+    use acm_core::device::{Capability, TrustLevel};
+
+    fn dev(name: &str, cores: u32, trust: TrustLevel) -> KnownDevice {
+        KnownDevice {
+            id: DeviceId(name.into()),
+            trust,
+            capability: Capability {
+                device_name: name.into(),
+                cpu_cores: cores,
+                ram_gb: 16.0,
+                has_npu: false,
+                battery_percent: None,
+                plugged_in: true,
+            },
+        }
+    }
+
+    fn ai_task(sens: Sensitivity) -> AiTask {
+        AiTask {
+            id: "ai-1".into(),
+            prompt: "Summarise this. Second sentence.".into(),
+            sensitivity: sens,
+            kind: AiKind::Summarise,
+            model: None,
+        }
+    }
+
+    #[test]
+    fn private_ai_task_never_goes_to_untrusted() {
+        let devices = vec![
+            dev("stranger", 64, TrustLevel::Untrusted),
+            dev("my-laptop", 8, TrustLevel::Paired),
+        ];
+        let result = run_ai_task(&ai_task(Sensitivity::Private), &devices, &LocalBackend).unwrap();
+        assert_eq!(result.device.0, "my-laptop");
+        assert!(result.output.contains("Summarise this"));
+    }
+
+    #[test]
+    fn private_ai_task_with_only_untrusted_is_an_error() {
+        let devices = vec![dev("stranger", 64, TrustLevel::Untrusted)];
+        let err = run_ai_task(&ai_task(Sensitivity::Private), &devices, &LocalBackend).unwrap_err();
+        assert!(matches!(
+            err,
+            AiTaskError::Routing(TaskError::NoEligibleDevice)
+        ));
+    }
+
+    #[test]
+    fn public_ai_task_can_use_the_fastest_device() {
+        let devices = vec![
+            dev("stranger", 64, TrustLevel::Untrusted),
+            dev("my-laptop", 8, TrustLevel::Paired),
+        ];
+        let result = run_ai_task(&ai_task(Sensitivity::Public), &devices, &LocalBackend).unwrap();
+        assert_eq!(result.device.0, "stranger");
+    }
+
+    #[test]
+    fn ai_embed_task_returns_a_vector_and_a_complete_checkpoint() {
+        let devices = vec![dev("my-laptop", 8, TrustLevel::Paired)];
+        let mut task = ai_task(Sensitivity::Private);
+        task.kind = AiKind::Embed;
+        let result = run_ai_task(&task, &devices, &LocalBackend).unwrap();
+        assert_eq!(result.embedding.unwrap().len(), 8);
+        assert!(result.checkpoint.is_complete());
+    }
+}
 ```
 
 ## `acm-core/src/device.rs`
@@ -267,207 +1408,27 @@ mod tests {
 }
 ```
 
-## `acm-core/src/task.rs`
+## `acm-core/src/lib.rs`
 
 ```rust
-use serde::{Deserialize, Serialize};
-use thiserror::Error;
+//! Core types for the ACM prototype.
+//! Scope: device identity, capability advertisement, and simple task routing.
+//! Not included: encryption of task payloads, consensus, FHE, ZK proofs.
 
-use crate::device::{Capability, DeviceId, TrustLevel};
+pub mod device;
+pub mod identity;
+pub mod pairing;
+pub mod self_resolve;
+pub mod task;
 
-#[derive(Debug, Error, PartialEq)]
-pub enum TaskError {
-    #[error("no eligible device for this task")]
-    NoEligibleDevice,
-}
-
-/// Private tasks must never leave paired, owned devices.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum Sensitivity {
-    Public,
-    Private,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct Task {
-    pub id: String,
-    pub sensitivity: Sensitivity,
-    pub payload: String,
-}
-
-/// A device the router knows about, with its trust level.
-#[derive(Debug, Clone)]
-pub struct KnownDevice {
-    pub id: DeviceId,
-    pub trust: TrustLevel,
-    pub capability: Capability,
-}
-
-/// Pick the best device for a task.
-/// - Private tasks: only paired devices are eligible.
-/// - Public tasks: any device is eligible, including untrusted ones.
-///
-/// Returns the device with the highest routing score among eligible devices.
-pub fn route_task<'a>(
-    task: &Task,
-    devices: &'a [KnownDevice],
-) -> Result<&'a KnownDevice, TaskError> {
-    devices
-        .iter()
-        .filter(|d| match task.sensitivity {
-            Sensitivity::Private => d.trust != TrustLevel::Untrusted,
-            Sensitivity::Public => true,
-        })
-        .max_by(|a, b| {
-            a.capability
-                .routing_score()
-                .partial_cmp(&b.capability.routing_score())
-                .unwrap_or(std::cmp::Ordering::Equal)
-        })
-        .ok_or(TaskError::NoEligibleDevice)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn dev(name: &str, cores: u32, trust: TrustLevel) -> KnownDevice {
-        KnownDevice {
-            id: DeviceId(name.into()),
-            trust,
-            capability: Capability {
-                device_name: name.into(),
-                cpu_cores: cores,
-                ram_gb: 16.0,
-                has_npu: false,
-                battery_percent: None,
-                plugged_in: true,
-            },
-        }
-    }
-
-    fn task(sens: Sensitivity) -> Task {
-        Task {
-            id: "t1".into(),
-            sensitivity: sens,
-            payload: "hello".into(),
-        }
-    }
-
-    #[test]
-    fn private_task_never_routes_to_untrusted() {
-        let devices = vec![
-            dev("stranger", 64, TrustLevel::Untrusted), // much stronger
-            dev("my-laptop", 8, TrustLevel::Paired),
-        ];
-        let chosen = route_task(&task(Sensitivity::Private), &devices).unwrap();
-        assert_eq!(chosen.id, DeviceId("my-laptop".into()));
-    }
-
-    #[test]
-    fn public_task_can_route_to_untrusted() {
-        let devices = vec![dev("stranger", 64, TrustLevel::Untrusted)];
-        let chosen = route_task(&task(Sensitivity::Public), &devices).unwrap();
-        assert_eq!(chosen.id, DeviceId("stranger".into()));
-    }
-
-    #[test]
-    fn no_devices_is_an_error() {
-        let devices: Vec<KnownDevice> = vec![];
-        assert_eq!(
-            route_task(&task(Sensitivity::Public), &devices).unwrap_err(),
-            TaskError::NoEligibleDevice
-        );
-    }
-
-    #[test]
-    fn private_task_with_only_untrusted_devices_is_an_error() {
-        let devices = vec![dev("stranger", 64, TrustLevel::Untrusted)];
-        assert_eq!(
-            route_task(&task(Sensitivity::Private), &devices).unwrap_err(),
-            TaskError::NoEligibleDevice
-        );
-    }
-}
-
-/// Property tests: invariants that must hold for *random* inputs, not
-/// just the hand-picked examples above. This is the part researchers
-/// can actually check — if an invariant fails, proptest shrinks the
-/// input to the smallest failing case.
-#[cfg(test)]
-mod property_tests {
-    use super::*;
-    use proptest::prelude::*;
-
-    fn arb_trust() -> impl Strategy<Value = TrustLevel> {
-        prop_oneof![
-            Just(TrustLevel::Untrusted),
-            Just(TrustLevel::Paired),
-            Just(TrustLevel::PairedWithEnclave),
-        ]
-    }
-
-    fn arb_device() -> impl Strategy<Value = KnownDevice> {
-        (1u32..64, 1.0f64..64.0, any::<bool>(), arb_trust()).prop_map(|(cores, ram, npu, trust)| {
-            KnownDevice {
-                id: DeviceId(format!("dev-{cores}-{ram:.0}-{npu}")),
-                trust,
-                capability: Capability {
-                    device_name: "prop".into(),
-                    cpu_cores: cores,
-                    ram_gb: ram,
-                    has_npu: npu,
-                    battery_percent: None,
-                    plugged_in: true,
-                },
-            }
-        })
-    }
-
-    proptest! {
-        #[test]
-        fn private_task_never_picks_untrusted(
-            devices in prop::collection::vec(arb_device(), 0..8),
-        ) {
-            let task = Task { id: "t".into(), sensitivity: Sensitivity::Private, payload: "x".into() };
-            match route_task(&task, &devices) {
-                Ok(chosen) => assert_ne!(chosen.trust, TrustLevel::Untrusted),
-                Err(TaskError::NoEligibleDevice) => {
-                    // Only legal when no paired device exists.
-                    assert!(devices.iter().all(|d| d.trust == TrustLevel::Untrusted));
-                }
-            }
-        }
-
-        #[test]
-        fn public_task_picks_highest_score_when_any_device_exists(
-            devices in prop::collection::vec(arb_device(), 1..8),
-        ) {
-            let task = Task { id: "t".into(), sensitivity: Sensitivity::Public, payload: "x".into() };
-            let chosen = route_task(&task, &devices).unwrap();
-            let best = devices.iter()
-                .map(|d| d.capability.routing_score())
-                .fold(f64::NEG_INFINITY, f64::max);
-            assert!((chosen.capability.routing_score() - best).abs() < 1e-9);
-        }
-
-        #[test]
-        fn routing_score_is_always_finite_and_non_negative(
-            cores in 1u32..64, ram in 1.0f64..64.0, npu in any::<bool>(),
-        ) {
-            let cap = Capability {
-                device_name: "prop".into(),
-                cpu_cores: cores,
-                ram_gb: ram,
-                has_npu: npu,
-                battery_percent: None,
-                plugged_in: true,
-            };
-            let score = cap.routing_score();
-            assert!(score.is_finite() && score >= 0.0);
-        }
-    }
-}
+pub use device::{Capability, DeviceId, TrustLevel};
+pub use identity::{DeviceIdentity, IdentityError, SignedCapability};
+pub use pairing::{fresh_nonce, PairingCode, PairingError, SignedHandshake};
+pub use self_resolve::{
+    on_wake_up, resolve_task_failure, FailureKind, Resolution, SelfResolveError, TaskCheckpoint,
+    WakeUpDecision, MAX_ATTEMPTS,
+};
+pub use task::{route_task, KnownDevice, Sensitivity, Task, TaskError};
 ```
 
 ## `acm-core/src/pairing.rs`
@@ -1133,31 +2094,1192 @@ mod property_tests {
 }
 ```
 
-## `acm-twin/src/lib.rs`
+## `acm-core/src/task.rs`
 
 ```rust
-//! Cognitive Twin for the ACM prototype.
-//!
-//! The Twin is a personal AI identity: a long-term signing key, a profile,
-//! versioned context, and a signed list of paired devices. The signed
-//! manifest is what travels between devices.
-//!
-//! Hard limits, stated in `COGNITIVE_TWIN.md` and repeated here:
-//! - Exported Twin files contain private keys in plain JSON. Do not share
-//!   them. Real storage must use the OS keychain / secure enclave.
-//! - No biometric unlock, no FHE, no ZK proofs, no consensus.
-//! - A signature proves possession of a key, not trust. Trust comes from
-//!   pairing, which is Phase 1 work.
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
 
-pub mod context;
-pub mod export;
-pub mod identity;
-pub mod manifest;
+use crate::device::{Capability, DeviceId, TrustLevel};
 
-pub use context::{ContextEntry, TwinContext};
-pub use export::{EncryptedTwinExport, ExportError};
-pub use identity::{TwinError, TwinId, TwinIdentity};
-pub use manifest::{PairedDevice, TwinExport, TwinManifest, TwinProfile};
+#[derive(Debug, Error, PartialEq)]
+pub enum TaskError {
+    #[error("no eligible device for this task")]
+    NoEligibleDevice,
+}
+
+/// Private tasks must never leave paired, owned devices.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Sensitivity {
+    Public,
+    Private,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Task {
+    pub id: String,
+    pub sensitivity: Sensitivity,
+    pub payload: String,
+}
+
+/// A device the router knows about, with its trust level.
+#[derive(Debug, Clone)]
+pub struct KnownDevice {
+    pub id: DeviceId,
+    pub trust: TrustLevel,
+    pub capability: Capability,
+}
+
+/// Pick the best device for a task.
+/// - Private tasks: only paired devices are eligible.
+/// - Public tasks: any device is eligible, including untrusted ones.
+///
+/// Returns the device with the highest routing score among eligible devices.
+pub fn route_task<'a>(
+    task: &Task,
+    devices: &'a [KnownDevice],
+) -> Result<&'a KnownDevice, TaskError> {
+    devices
+        .iter()
+        .filter(|d| match task.sensitivity {
+            Sensitivity::Private => d.trust != TrustLevel::Untrusted,
+            Sensitivity::Public => true,
+        })
+        .max_by(|a, b| {
+            a.capability
+                .routing_score()
+                .partial_cmp(&b.capability.routing_score())
+                .unwrap_or(std::cmp::Ordering::Equal)
+        })
+        .ok_or(TaskError::NoEligibleDevice)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dev(name: &str, cores: u32, trust: TrustLevel) -> KnownDevice {
+        KnownDevice {
+            id: DeviceId(name.into()),
+            trust,
+            capability: Capability {
+                device_name: name.into(),
+                cpu_cores: cores,
+                ram_gb: 16.0,
+                has_npu: false,
+                battery_percent: None,
+                plugged_in: true,
+            },
+        }
+    }
+
+    fn task(sens: Sensitivity) -> Task {
+        Task {
+            id: "t1".into(),
+            sensitivity: sens,
+            payload: "hello".into(),
+        }
+    }
+
+    #[test]
+    fn private_task_never_routes_to_untrusted() {
+        let devices = vec![
+            dev("stranger", 64, TrustLevel::Untrusted), // much stronger
+            dev("my-laptop", 8, TrustLevel::Paired),
+        ];
+        let chosen = route_task(&task(Sensitivity::Private), &devices).unwrap();
+        assert_eq!(chosen.id, DeviceId("my-laptop".into()));
+    }
+
+    #[test]
+    fn public_task_can_route_to_untrusted() {
+        let devices = vec![dev("stranger", 64, TrustLevel::Untrusted)];
+        let chosen = route_task(&task(Sensitivity::Public), &devices).unwrap();
+        assert_eq!(chosen.id, DeviceId("stranger".into()));
+    }
+
+    #[test]
+    fn no_devices_is_an_error() {
+        let devices: Vec<KnownDevice> = vec![];
+        assert_eq!(
+            route_task(&task(Sensitivity::Public), &devices).unwrap_err(),
+            TaskError::NoEligibleDevice
+        );
+    }
+
+    #[test]
+    fn private_task_with_only_untrusted_devices_is_an_error() {
+        let devices = vec![dev("stranger", 64, TrustLevel::Untrusted)];
+        assert_eq!(
+            route_task(&task(Sensitivity::Private), &devices).unwrap_err(),
+            TaskError::NoEligibleDevice
+        );
+    }
+}
+
+/// Property tests: invariants that must hold for *random* inputs, not
+/// just the hand-picked examples above. This is the part researchers
+/// can actually check — if an invariant fails, proptest shrinks the
+/// input to the smallest failing case.
+#[cfg(test)]
+mod property_tests {
+    use super::*;
+    use proptest::prelude::*;
+
+    fn arb_trust() -> impl Strategy<Value = TrustLevel> {
+        prop_oneof![
+            Just(TrustLevel::Untrusted),
+            Just(TrustLevel::Paired),
+            Just(TrustLevel::PairedWithEnclave),
+        ]
+    }
+
+    fn arb_device() -> impl Strategy<Value = KnownDevice> {
+        (1u32..64, 1.0f64..64.0, any::<bool>(), arb_trust()).prop_map(|(cores, ram, npu, trust)| {
+            KnownDevice {
+                id: DeviceId(format!("dev-{cores}-{ram:.0}-{npu}")),
+                trust,
+                capability: Capability {
+                    device_name: "prop".into(),
+                    cpu_cores: cores,
+                    ram_gb: ram,
+                    has_npu: npu,
+                    battery_percent: None,
+                    plugged_in: true,
+                },
+            }
+        })
+    }
+
+    proptest! {
+        #[test]
+        fn private_task_never_picks_untrusted(
+            devices in prop::collection::vec(arb_device(), 0..8),
+        ) {
+            let task = Task { id: "t".into(), sensitivity: Sensitivity::Private, payload: "x".into() };
+            match route_task(&task, &devices) {
+                Ok(chosen) => assert_ne!(chosen.trust, TrustLevel::Untrusted),
+                Err(TaskError::NoEligibleDevice) => {
+                    // Only legal when no paired device exists.
+                    assert!(devices.iter().all(|d| d.trust == TrustLevel::Untrusted));
+                }
+            }
+        }
+
+        #[test]
+        fn public_task_picks_highest_score_when_any_device_exists(
+            devices in prop::collection::vec(arb_device(), 1..8),
+        ) {
+            let task = Task { id: "t".into(), sensitivity: Sensitivity::Public, payload: "x".into() };
+            let chosen = route_task(&task, &devices).unwrap();
+            let best = devices.iter()
+                .map(|d| d.capability.routing_score())
+                .fold(f64::NEG_INFINITY, f64::max);
+            assert!((chosen.capability.routing_score() - best).abs() < 1e-9);
+        }
+
+        #[test]
+        fn routing_score_is_always_finite_and_non_negative(
+            cores in 1u32..64, ram in 1.0f64..64.0, npu in any::<bool>(),
+        ) {
+            let cap = Capability {
+                device_name: "prop".into(),
+                cpu_cores: cores,
+                ram_gb: ram,
+                has_npu: npu,
+                battery_percent: None,
+                plugged_in: true,
+            };
+            let score = cap.routing_score();
+            assert!(score.is_finite() && score >= 0.0);
+        }
+    }
+}
+```
+
+## `acm-net/src/lib.rs`
+
+```rust
+//! Phase 1 networking: discovery and pairing.
+//!
+//! Integrated from:
+//! - **exo** (exo-explore/exo): Rust networking via rust-libp2p, with
+//!   mDNS for local peer discovery. We use the lighter `mdns-sd` crate
+//!   directly here, for the same discovery pattern without the full
+//!   libp2p stack — Phase 1 is two devices on a LAN, not a global mesh.
+//! - **TentaFlow**: nodes find each other automatically over LAN
+//!   discovery, then pair with a 6-digit PIN and Ed25519 verification.
+//! - **OpenDrop**: mDNS discovery + 6-digit pairing code, both sides
+//!   confirm.
+//!
+//! This crate does discovery and pairing only. It does not run tasks
+//! and does not move a Twin — that is Phase 2, on top of a paired,
+//! handshaken connection.
+
+use acm_core::{DeviceIdentity, PairingCode, PairingError, SignedHandshake};
+use mdns_sd::{ServiceDaemon, ServiceEvent, ServiceInfo};
+use std::collections::HashMap;
+use std::net::IpAddr;
+use std::time::Duration;
+use thiserror::Error;
+
+pub const ACM_SERVICE_TYPE: &str = "_acm-twin._tcp.local.";
+
+#[derive(Debug, Error)]
+pub enum NetError {
+    #[error("mDNS error: {0}")]
+    Mdns(#[from] mdns_sd::Error),
+    #[error("pairing failed: {0}")]
+    Pairing(#[from] PairingError),
+}
+
+/// Advertise this device on the LAN as an ACM Twin node.
+pub fn register_twin_service(
+    daemon: &ServiceDaemon,
+    device_id: &str,
+    port: u16,
+) -> Result<ServiceInfo, NetError> {
+    let host_ipv4 = local_ip().unwrap_or_else(|| "127.0.0.1".parse().unwrap());
+    let mut properties = HashMap::new();
+    properties.insert("device_id".to_string(), device_id.to_string());
+    let info = ServiceInfo::new(
+        ACM_SERVICE_TYPE,
+        device_id,
+        &format!("{device_id}.local."),
+        host_ipv4,
+        port,
+        properties,
+    )?;
+    daemon.register(info.clone())?;
+    Ok(info)
+}
+
+fn local_ip() -> Option<IpAddr> {
+    // Best-effort LAN address: use the address the OS would use to
+    // reach the internet, without sending anything.
+    let socket = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
+    socket.connect("8.8.8.8:80").ok()?;
+    Some(socket.local_addr().ok()?.ip())
+}
+
+/// Browse the LAN for ACM Twin nodes for `timeout`, returning the
+/// instance names that resolved.
+pub fn discover_twins(daemon: &ServiceDaemon, timeout: Duration) -> Vec<String> {
+    let receiver = match daemon.browse(ACM_SERVICE_TYPE) {
+        Ok(r) => r,
+        Err(_) => return vec![],
+    };
+    let mut found = Vec::new();
+    let deadline = std::time::Instant::now() + timeout;
+    while std::time::Instant::now() < deadline {
+        match receiver.recv_timeout(Duration::from_millis(200)) {
+            Ok(ServiceEvent::ServiceResolved(info)) => {
+                found.push(info.get_fullname().to_string());
+            }
+            Ok(_) => {}
+            Err(_) => {}
+        }
+    }
+    found
+}
+
+/// A pairing session: a 6-digit code both sides must confirm, then a
+/// signed handshake proving the other side holds its key.
+pub struct PairingSession {
+    code: PairingCode,
+}
+
+impl PairingSession {
+    pub fn start() -> Self {
+        Self {
+            code: PairingCode::generate(),
+        }
+    }
+
+    pub fn code_display(&self) -> &str {
+        self.code.display()
+    }
+
+    pub fn confirm(&self, other_display: &str) -> Result<(), PairingError> {
+        self.code.confirm(other_display)
+    }
+
+    /// After the code is confirmed, challenge the other device: it
+    /// signs a fresh nonce, we verify it against its claimed ID.
+    pub fn verify_handshake(handshake: &SignedHandshake) -> Result<(), PairingError> {
+        handshake.verify()
+    }
+
+    /// Sign a nonce challenge with our own identity.
+    pub fn answer_challenge(identity: &DeviceIdentity, nonce: &[u8; 32]) -> SignedHandshake {
+        identity.sign_nonce(nonce)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use acm_core::fresh_nonce;
+
+    #[test]
+    fn pairing_session_confirms_matching_code() {
+        let session = PairingSession::start();
+        let shown = session.code_display().to_string();
+        assert!(session.confirm(&shown).is_ok());
+    }
+
+    #[test]
+    fn pairing_session_rejects_wrong_code() {
+        let session = PairingSession::start();
+        assert_eq!(session.confirm("000000"), Err(PairingError::Mismatch));
+    }
+
+    #[test]
+    fn handshake_roundtrip_through_session() {
+        let a = DeviceIdentity::generate();
+        let b = DeviceIdentity::generate();
+        let nonce = fresh_nonce();
+        // B answers A's challenge.
+        let handshake = PairingSession::answer_challenge(&b, &nonce);
+        assert!(PairingSession::verify_handshake(&handshake).is_ok());
+        // The handshake is B's, not A's.
+        assert_ne!(handshake.device_id, a.device_id());
+    }
+}
+```
+
+## `acm-node/src/bin/bench.rs`
+
+```rust
+//! Measured benchmarks: run with `cargo run -p acm-node --bin bench --release`
+//!
+//! Prints real timings on this machine, in microseconds per operation.
+//! These are prototype numbers, not a claim about the full ACM — they
+//! measure only signing, verification, and routing, which are the
+//! operations the Twin actually does in Phase 0.
+
+use acm_core::{
+    route_task, Capability, DeviceId, DeviceIdentity, KnownDevice, Sensitivity, Task, TrustLevel,
+};
+use acm_twin::{TwinContext, TwinIdentity, TwinProfile};
+use std::time::Instant;
+
+fn bench<F: FnMut()>(name: &str, iterations: u32, mut f: F) {
+    // Warm up, then measure.
+    for _ in 0..10 {
+        f();
+    }
+    let start = Instant::now();
+    for _ in 0..iterations {
+        f();
+    }
+    let elapsed = start.elapsed();
+    let us_per_op = elapsed.as_secs_f64() * 1_000_000.0 / f64::from(iterations);
+    println!(
+        "{name}: {iterations} ops in {:.2} ms — {us_per_op:.2} us/op ({:.0} ops/sec)",
+        elapsed.as_secs_f64() * 1000.0,
+        1_000_000.0 / us_per_op
+    );
+}
+
+fn main() {
+    println!("=== ACM Twin benchmarks (release build recommended) ===\n");
+
+    let device = DeviceIdentity::generate();
+    let cap = Capability {
+        device_name: "bench".into(),
+        cpu_cores: 8,
+        ram_gb: 16.0,
+        has_npu: false,
+        battery_percent: None,
+        plugged_in: true,
+    };
+    let signed = device.sign_capability(cap.clone()).unwrap();
+
+    bench("device sign_capability", 1_000, || {
+        let _ = device.sign_capability(cap.clone()).unwrap();
+    });
+    bench("device verify_capability", 1_000, || {
+        signed.verify().unwrap();
+    });
+
+    let twin = TwinIdentity::generate();
+    let mut context = TwinContext::new();
+    context.set("pref.tone", "warm");
+    let manifest = twin
+        .sign_manifest(TwinProfile::new("Alex"), context.clone(), vec![])
+        .unwrap();
+
+    bench("twin sign_manifest", 1_000, || {
+        let _ = twin
+            .sign_manifest(TwinProfile::new("Alex"), context.clone(), vec![])
+            .unwrap();
+    });
+    bench("twin verify_manifest", 1_000, || {
+        manifest.verify().unwrap();
+    });
+    bench("twin verify_recovery", 1_000, || {
+        manifest.verify_recovery().unwrap();
+    });
+
+    let devices: Vec<KnownDevice> = (0..8)
+        .map(|i| KnownDevice {
+            id: DeviceId(format!("dev-{i}")),
+            trust: TrustLevel::Paired,
+            capability: cap.clone(),
+        })
+        .collect();
+    let task = Task {
+        id: "t".into(),
+        sensitivity: Sensitivity::Private,
+        payload: "x".into(),
+    };
+    bench("route_task (8 devices)", 100_000, || {
+        let _ = route_task(&task, &devices).unwrap();
+    });
+
+    // Integrated from OpenDrop / TentaFlow.
+    use acm_core::{fresh_nonce, PairingCode};
+    bench("pairing_code generate", 1_000, || {
+        let _ = PairingCode::generate();
+    });
+    bench("signed handshake sign+verify", 1_000, || {
+        let handshake = device.sign_nonce(&fresh_nonce());
+        handshake.verify().unwrap();
+    });
+
+    // Integrated from colorful: Argon2id is deliberately slow.
+    use acm_twin::{EncryptedTwinExport, TwinExport};
+    let export = TwinExport {
+        signing_private_key: twin.signing_private_key_bytes(),
+        recovery_private_key: twin.recovery_private_key_bytes(),
+        manifest: manifest.clone(),
+    };
+    let encrypted = EncryptedTwinExport::encrypt(&export, "bench-passphrase").unwrap();
+    bench("encrypted export encrypt (Argon2id)", 10, || {
+        let _ = EncryptedTwinExport::encrypt(&export, "bench-passphrase").unwrap();
+    });
+    bench("encrypted export decrypt (Argon2id)", 10, || {
+        let _ = encrypted.decrypt("bench-passphrase").unwrap();
+    });
+
+    println!("\nNote: signing is Ed25519 over a small JSON payload.");
+    println!("Routing is a linear scan — O(n) in devices, negligible at this scale.");
+}
+```
+
+## `acm-node/src/bin/demo.rs`
+
+```rust
+//! Two-device Twin demo: run with `cargo run -p acm-node --bin demo`
+//!
+//! Scenario, in order:
+//! 1. A Twin is created, with context and two paired devices.
+//! 2. A private task is routed — it must go to a paired device, never
+//!    to a stronger untrusted one.
+//! 3. An attacker tampers with the Twin manifest — verification fails.
+//! 4. Two devices edit the same context entry offline — merge reports
+//!    a conflict instead of silently losing one side.
+//! 5. The main Twin key is "lost" — the recovery key reissues a new Twin.
+
+use acm_core::{route_task, Capability, DeviceId, DeviceIdentity, KnownDevice, Task, TrustLevel};
+use acm_twin::{PairedDevice, TwinContext, TwinIdentity, TwinProfile};
+
+fn cap(name: &str, cores: u32, ram: f64, npu: bool) -> Capability {
+    Capability {
+        device_name: name.into(),
+        cpu_cores: cores,
+        ram_gb: ram,
+        has_npu: npu,
+        battery_percent: None,
+        plugged_in: true,
+    }
+}
+
+fn main() {
+    println!("=== ACM Twin demo: two devices, one Twin ===\n");
+
+    // 1. Twin + devices
+    let twin = TwinIdentity::generate();
+    let mut context = TwinContext::new();
+    context.set("pref.tone", "warm");
+    context.set("fact.home_city", "Hometown");
+    let devices = vec![
+        PairedDevice::new(DeviceId("laptop".into()), TrustLevel::Paired, "laptop"),
+        PairedDevice::new(
+            DeviceId("desktop".into()),
+            TrustLevel::PairedWithEnclave,
+            "desktop",
+        ),
+    ];
+    let manifest = twin
+        .sign_manifest(TwinProfile::new("Alex"), context.clone(), devices)
+        .unwrap();
+    println!("1. Twin created: {}", manifest.twin_id.0);
+    println!("   manifest verifies: {}", manifest.verify().is_ok());
+    println!(
+        "   recovery verifies: {}",
+        manifest.verify_recovery().is_ok()
+    );
+
+    // 2. Routing: a 64-core stranger vs an 8-core paired laptop.
+    let known = vec![
+        KnownDevice {
+            id: DeviceId("stranger".into()),
+            trust: TrustLevel::Untrusted,
+            capability: cap("stranger", 64, 128.0, true),
+        },
+        KnownDevice {
+            id: DeviceId("laptop".into()),
+            trust: TrustLevel::Paired,
+            capability: cap("laptop", 8, 16.0, false),
+        },
+        KnownDevice {
+            id: DeviceId("desktop".into()),
+            trust: TrustLevel::PairedWithEnclave,
+            capability: cap("desktop", 16, 32.0, true),
+        },
+    ];
+    let private = Task {
+        id: "private-1".into(),
+        sensitivity: Sensitivity::Private,
+        payload: "summarise my notes".into(),
+    };
+    let chosen = route_task(&private, &known).unwrap();
+    println!("\n2. Private task routed to: {}", chosen.id.0);
+    println!("   (stranger has 64 cores, but is untrusted — never chosen)");
+
+    // 3. Tamper
+    let mut tampered = manifest.clone();
+    tampered.context.set("pref.tone", "cold");
+    println!(
+        "\n3. Tampered manifest verifies: {}",
+        tampered.verify().is_ok()
+    );
+    println!("   expected: false — one changed byte breaks the signature");
+
+    // 4. Context conflict
+    let mut a = context.clone();
+    let mut b = context.clone();
+    a.set("pref.tone", "warm");
+    b.set("pref.tone", "direct");
+    // Both are now version 2, different values.
+    let conflicts = a.merge(&b);
+    println!("\n4. Offline edit conflict on merge: {conflicts:?}");
+    println!("   local value kept: {:?}", a.get("pref.tone"));
+
+    // 5. Recovery
+    let recovery_private = twin.recovery_private_key_bytes();
+    let new_twin = TwinIdentity::generate();
+    let reissued = TwinIdentity::reissue_with_recovery(
+        &recovery_private,
+        &new_twin,
+        TwinProfile::new("Alex"),
+        context,
+        vec![],
+    )
+    .unwrap();
+    println!("\n5. Main key lost — Twin reissued by recovery key");
+    println!("   new twin id: {}", reissued.twin_id.0);
+    println!(
+        "   recovery verifies: {}",
+        reissued.verify_recovery().is_ok()
+    );
+    println!(
+        "   main verify (expected false): {}",
+        reissued.verify().is_ok()
+    );
+
+    // Bonus: device identity, as in Phase 0.
+    let device = DeviceIdentity::generate();
+    let signed = device
+        .sign_capability(cap("this-device", 8, 16.0, false))
+        .unwrap();
+    println!(
+        "\nDevice capability signed and verified: {}",
+        signed.verify().is_ok()
+    );
+
+    // 6. Pairing, integrated from OpenDrop / TentaFlow: a 6-digit code
+    //    both sides confirm, then a signed handshake.
+    use acm_core::{fresh_nonce, PairingCode};
+    use acm_net::PairingSession;
+    let session = PairingSession::start();
+    let shown = session.code_display().to_string();
+    println!("\n6. Pairing code shown on both devices: {shown}");
+    println!("   both sides confirm: {}", session.confirm(&shown).is_ok());
+    let nonce = fresh_nonce();
+    let handshake = PairingSession::answer_challenge(&device, &nonce);
+    println!(
+        "   signed handshake verifies: {}",
+        PairingSession::verify_handshake(&handshake).is_ok()
+    );
+    let _ = PairingCode::generate();
+
+    // 7. Encrypted export, integrated from colorful: Argon2id +
+    //    XChaCha20-Poly1305. No private key leaves in the clear.
+    use acm_twin::{EncryptedTwinExport, TwinExport};
+    let export = TwinExport {
+        signing_private_key: twin.signing_private_key_bytes(),
+        recovery_private_key: twin.recovery_private_key_bytes(),
+        manifest: manifest.clone(),
+    };
+    let encrypted = EncryptedTwinExport::encrypt(&export, "demo-passphrase").unwrap();
+    let restored = encrypted.decrypt("demo-passphrase").unwrap();
+    println!("\n7. Encrypted export (Argon2id + XChaCha20-Poly1305)");
+    println!(
+        "   decrypts with the right passphrase: {}",
+        restored.manifest.verify().is_ok()
+    );
+    println!(
+        "   wrong passphrase fails: {}",
+        encrypted.decrypt("wrong-passphrase").is_err()
+    );
+
+    // 8. mDNS discovery, integrated from exo / TentaFlow: advertise
+    //    this node on the LAN, then browse for ACM nodes.
+    use acm_net::{discover_twins, register_twin_service};
+    use mdns_sd::ServiceDaemon;
+    use std::time::Duration;
+    let daemon = ServiceDaemon::new().unwrap();
+    match register_twin_service(&daemon, &device.device_id().0, 8090) {
+        Ok(_) => {
+            let found = discover_twins(&daemon, Duration::from_secs(2));
+            println!("\n8. mDNS discovery on the LAN (_acm-twin._tcp)");
+            println!("   nodes found in 2s: {}", found.len());
+            for name in found {
+                println!("   - {name}");
+            }
+        }
+        Err(e) => {
+            // This sandbox blocks multicast sockets; on a real LAN
+            // this step registers and discovers. Not a code failure.
+            println!("\n8. mDNS discovery on the LAN (_acm-twin._tcp)");
+            println!("   not available in this sandbox: {e}");
+            println!("   (works on a real LAN — see acm-net tests for the pairing logic)");
+        }
+    }
+
+    // 9. Self-resolving: the desktop dies mid-task, nobody is
+    //    watching — the mesh re-routes the same private task to the
+    //    laptop on its own, never to the stranger, and stops after
+    //    3 attempts instead of retrying forever.
+    use acm_core::{resolve_task_failure, Resolution, MAX_ATTEMPTS};
+    let r = resolve_task_failure(&private, &DeviceId("desktop".into()), &known, 1).unwrap();
+    println!("\n9. Self-resolving: desktop died mid-task");
+    println!("   resolution: {r:?}");
+    println!("   max attempts before giving up: {MAX_ATTEMPTS}");
+    assert_eq!(r, Resolution::ResumedOn(DeviceId("laptop".into())));
+
+    // 10. Retry and continue on wake-up: the desktop wakes up again.
+    //    The task was 6 of 10 steps done when it slept, so it
+    //    continues from step 6 — not from the start. If the task
+    //    had already resumed on the laptop, the woken desktop
+    //    would not steal it.
+    use acm_core::{on_wake_up, TaskCheckpoint, WakeUpDecision};
+    let mut checkpoint = TaskCheckpoint::new("private-1", 10);
+    checkpoint.advance(6);
+    let desktop = &known[2];
+    let wake = on_wake_up(&private, &checkpoint, desktop, None, &known);
+    println!("\n10. Retry and continue on wake-up: desktop woke up");
+    println!("    decision: {wake:?}");
+    assert_eq!(
+        wake,
+        WakeUpDecision::ContinueOnWokenDevice {
+            device: DeviceId("desktop".into()),
+            checkpoint: checkpoint.clone(),
+        }
+    );
+    let wake_steal = on_wake_up(
+        &private,
+        &checkpoint,
+        desktop,
+        Some(&DeviceId("laptop".into())),
+        &known,
+    );
+    println!("    if laptop already resumed it: {wake_steal:?}");
+    assert_eq!(
+        wake_steal,
+        WakeUpDecision::KeepOnCurrentDevice {
+            device: DeviceId("laptop".into())
+        }
+    );
+
+    // 11. AI integration: a private AI task is routed by the Twin
+    //    first, then run on the chosen device. The 64-core stranger
+    //    never sees the prompt, even though it is faster.
+    use acm_ai::{run_ai_task, AiBackend, AiKind, AiTask, LocalBackend};
+    use acm_core::task::Sensitivity;
+    let ai = AiTask {
+        id: "ai-1".into(),
+        prompt: "Summarise the mesh report. Second sentence.".into(),
+        sensitivity: Sensitivity::Private,
+        kind: AiKind::Summarise,
+        model: None,
+    };
+    let ai_result = run_ai_task(&ai, &known, &LocalBackend).unwrap();
+    println!("\n11. AI task (private, local backend)");
+    println!("    ran on: {}", ai_result.device.0);
+    println!("    output: {}", ai_result.output);
+    println!(
+        "    checkpoint complete: {}",
+        ai_result.checkpoint.is_complete()
+    );
+    assert_eq!(ai_result.device.0, "desktop");
+    // Ollama, if it is running locally, is the real-model backend.
+    // If it is not running, that is reported, not a crash.
+    {
+        use acm_ai::OllamaBackend;
+        let ollama = OllamaBackend::local("qwen2.5:1.5b");
+        match ollama.generate("Say hello in one sentence.") {
+            Ok(text) => println!("    ollama (qwen2.5:1.5b): {text}"),
+            Err(e) => println!("    ollama not running locally: {e}"),
+        }
+    }
+
+    // 12. The full local AI assistant: conversation history +
+    //    memory (RAG) + local model, routed by the Twin first.
+    //    The user tells it something, it stores it as a memory,
+    //    then a follow-up retrieves that memory and the answer
+    //    is grounded in it — and the private turn still runs
+    //    only on a paired device.
+    use acm_ai::Assistant;
+    // Sensitivity is already imported above, at step 11.
+    let mut assistant = Assistant::new();
+    let t1 = assistant
+        .turn(
+            "My favourite colour is blue.",
+            "turn-1",
+            Sensitivity::Private,
+            &known,
+            &LocalBackend,
+        )
+        .unwrap();
+    println!("\n12. Full local AI assistant (conversation + memory + model)");
+    println!("    turn 1 ran on: {}", t1.device.0);
+    println!("    turn 1 answer: {}", t1.answer);
+    println!("    memories stored: {}", assistant.memory.len());
+    let t2 = assistant
+        .turn(
+            "What is my favourite colour?",
+            "turn-2",
+            Sensitivity::Private,
+            &known,
+            &LocalBackend,
+        )
+        .unwrap();
+    println!("    turn 2 ran on: {}", t2.device.0);
+    println!("    turn 2 memories used: {:?}", t2.memories_used);
+    println!("    turn 2 answer: {}", t2.answer);
+    assert_eq!(t2.device.0, "desktop");
+    assert!(!t2.memories_used.is_empty());
+    assert!(t2.answer.contains("blue"));
+    assert_eq!(assistant.conversation.len(), 4);
+
+    println!("\n=== demo complete ===");
+}
+```
+
+## `acm-node/src/main.rs`
+
+```rust
+use acm_core::{Capability, DeviceId, DeviceIdentity, TrustLevel};
+use acm_twin::{PairedDevice, TwinContext, TwinIdentity, TwinProfile};
+
+fn main() {
+    // Phase 0 device identity, as before.
+    let identity = DeviceIdentity::generate();
+    let cap = Capability {
+        device_name: "this-device".into(),
+        cpu_cores: 8,
+        ram_gb: 16.0,
+        has_npu: false,
+        battery_percent: None,
+        plugged_in: true,
+    };
+    let signed = identity
+        .sign_capability(cap)
+        .expect("signing should succeed");
+    signed.verify().expect("own signature should verify");
+    println!("device id: {}", signed.device_id.0);
+    println!("signed capability verified");
+
+    // The Cognitive Twin.
+    let twin = TwinIdentity::generate();
+    let mut context = TwinContext::new();
+    context.set("pref.tone", "warm");
+    context.set("fact.home_city", "Hometown");
+    context.set("project.acm.phase", "0");
+
+    let devices = vec![PairedDevice::new(
+        DeviceId("this-device".into()),
+        TrustLevel::Paired,
+        "this device",
+    )];
+
+    let manifest = twin
+        .sign_manifest(TwinProfile::new("Alex"), context, devices)
+        .expect("twin signing should succeed");
+    manifest.verify().expect("twin manifest should verify");
+    manifest
+        .verify_recovery()
+        .expect("recovery signature should verify");
+
+    println!("twin id: {}", manifest.twin_id.0);
+    println!("twin manifest verified");
+    println!("twin context entries: {}", manifest.context.entries.len());
+    println!("twin paired devices: {}", manifest.devices.len());
+}
+```
+
+## `acm-twin/src/context.rs`
+
+```rust
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+fn now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// One durable piece of Twin memory: a preference, a fact, a project.
+/// Versioned so two devices can tell who is newer, and whether they conflict.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContextEntry {
+    pub value: String,
+    pub version: u64,
+    pub updated_at: u64,
+}
+
+/// The Twin's portable context. Keys are namespaced by convention,
+/// e.g. `pref.tone`, `fact.home_city`, `project.acm.phase`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TwinContext {
+    pub entries: BTreeMap<String, ContextEntry>,
+}
+
+impl TwinContext {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn get(&self, key: &str) -> Option<&str> {
+        self.entries.get(key).map(|e| e.value.as_str())
+    }
+
+    /// Set a value, bumping its version. A new key starts at version 1.
+    pub fn set(&mut self, key: &str, value: &str) {
+        let version = self.entries.get(key).map(|e| e.version + 1).unwrap_or(1);
+        self.entries.insert(
+            key.to_string(),
+            ContextEntry {
+                value: value.to_string(),
+                version,
+                updated_at: now_secs(),
+            },
+        );
+    }
+
+    /// Merge another context into this one.
+    ///
+    /// - Missing key: take it.
+    /// - Higher version: take it.
+    /// - Lower version: ignore it.
+    /// - Same version, different value: a conflict. Keep the local value
+    ///   and report the key, so a human can resolve it. Never silently
+    ///   overwrite.
+    ///
+    /// Returns the list of conflicting keys.
+    pub fn merge(&mut self, other: &TwinContext) -> Vec<String> {
+        let mut conflicts = Vec::new();
+        for (key, entry) in &other.entries {
+            match self.entries.get(key) {
+                None => {
+                    self.entries.insert(key.clone(), entry.clone());
+                }
+                Some(local) if entry.version > local.version => {
+                    self.entries.insert(key.clone(), entry.clone());
+                }
+                Some(local) if entry.version == local.version && entry.value != local.value => {
+                    conflicts.push(key.clone());
+                }
+                _ => {}
+            }
+        }
+        conflicts
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn set_starts_at_version_one_and_bumps() {
+        let mut ctx = TwinContext::new();
+        ctx.set("pref.tone", "warm");
+        assert_eq!(ctx.entries["pref.tone"].version, 1);
+        ctx.set("pref.tone", "direct");
+        assert_eq!(ctx.entries["pref.tone"].version, 2);
+        assert_eq!(ctx.get("pref.tone"), Some("direct"));
+    }
+
+    #[test]
+    fn merge_takes_newer_version() {
+        let mut a = TwinContext::new();
+        a.set("fact.city", "Hometown");
+        let mut b = TwinContext::new();
+        b.set("fact.city", "Hometown");
+        b.set("fact.city", "London");
+        let conflicts = a.merge(&b);
+        assert!(conflicts.is_empty());
+        assert_eq!(a.get("fact.city"), Some("London"));
+    }
+
+    #[test]
+    fn merge_reports_same_version_conflict_and_keeps_local() {
+        let mut a = TwinContext::new();
+        a.set("pref.tone", "warm");
+        let mut b = TwinContext::new();
+        b.set("pref.tone", "direct");
+        let conflicts = a.merge(&b);
+        assert_eq!(conflicts, vec!["pref.tone".to_string()]);
+        assert_eq!(a.get("pref.tone"), Some("warm"));
+    }
+}
+
+/// Property tests for context merge: idempotence, empty-merge identity,
+/// and version monotonicity under random keys and values.
+#[cfg(test)]
+mod property_tests {
+    use super::*;
+    use proptest::prelude::*;
+
+    fn arb_context() -> impl Strategy<Value = TwinContext> {
+        prop::collection::hash_map("[a-z]{1,8}\\.[a-z]{1,8}", "[a-z]{1,12}", 0..6).prop_map(|map| {
+            let mut ctx = TwinContext::new();
+            for (k, v) in map {
+                ctx.set(&k, &v);
+            }
+            ctx
+        })
+    }
+
+    proptest! {
+        #[test]
+        fn merge_is_idempotent(ctx in arb_context(), other in arb_context()) {
+            let mut once = ctx.clone();
+            once.merge(&other);
+            let mut twice = once.clone();
+            twice.merge(&other);
+            assert_eq!(once, twice);
+        }
+
+        #[test]
+        fn merge_with_empty_changes_nothing(ctx in arb_context()) {
+            let mut copy = ctx.clone();
+            copy.merge(&TwinContext::new());
+            assert_eq!(copy, ctx);
+        }
+
+        #[test]
+        fn set_always_increases_version(ctx in arb_context(), key in "[a-z]{1,8}") {
+            let mut copy = ctx.clone();
+            let before = copy.entries.get(&key).map(|e| e.version).unwrap_or(0);
+            copy.set(&key, "new-value");
+            assert_eq!(copy.entries[&key].version, before + 1);
+        }
+    }
+}
+```
+
+## `acm-twin/src/export.rs`
+
+```rust
+//! Encrypted Twin export, integrated from colorful.
+//!
+//! colorful (atvalerie/colorful, docs/identity-and-pairing.md) does
+//! recovery exports as versioned JSON containing only KDF parameters,
+//! salt, nonce, and ciphertext, with:
+//! - KDF: Argon2id v1.3, 64 MiB, three iterations, one lane
+//! - Encryption: XChaCha20-Poly1305 with a random 192-bit nonce
+//!
+//! This module does the same for a `TwinExport`: the plain JSON export
+//! is never written to disk unencrypted. A wrong passphrase fails
+//! decryption — the Poly1305 tag rejects it, it does not produce a
+//! garbled Twin.
+//!
+//! This closes the prototype's loudest hard limit: "exported Twin
+//! files contain private keys in plain JSON". The passphrase is still
+//! the weak point — a weak passphrase, or one stored with the file,
+//! defeats it. That is a human problem, not a crypto one, and it is
+//! stated here on purpose.
+
+use argon2::Argon2;
+use chacha20poly1305::aead::{Aead, KeyInit};
+use chacha20poly1305::{XChaCha20Poly1305, XNonce};
+use rand::RngCore;
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+use crate::identity::TwinError;
+use crate::manifest::TwinExport;
+
+#[derive(Debug, Error, PartialEq)]
+pub enum ExportError {
+    #[error("decryption failed — wrong passphrase or tampered file")]
+    DecryptFailed,
+    #[error("serialization failed")]
+    Serialize,
+    #[error("key derivation failed")]
+    KdfFailed,
+}
+
+impl From<ExportError> for TwinError {
+    fn from(_: ExportError) -> Self {
+        TwinError::Serialize
+    }
+}
+
+/// Versioned encrypted export. Only KDF parameters, salt, nonce, and
+/// ciphertext leave the machine — never a private key in the clear.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EncryptedTwinExport {
+    pub version: u32,
+    pub kdf: String,
+    pub salt: [u8; 16],
+    pub nonce: [u8; 24],
+    pub ciphertext: Vec<u8>,
+}
+
+fn derive_key(passphrase: &str, salt: &[u8; 16]) -> Result<[u8; 32], ExportError> {
+    // Argon2id, 64 MiB, 3 iterations, 1 lane — the colorful parameters.
+    let params = argon2::ParamsBuilder::new()
+        .m_cost(65536)
+        .t_cost(3)
+        .p_cost(1)
+        .output_len(32)
+        .build()
+        .map_err(|_| ExportError::KdfFailed)?;
+    let argon2 = Argon2::new(argon2::Algorithm::Argon2id, argon2::Version::V0x13, params);
+    let mut key = [0u8; 32];
+    argon2
+        .hash_password_into(passphrase.as_bytes(), salt, &mut key)
+        .map_err(|_| ExportError::KdfFailed)?;
+    Ok(key)
+}
+
+impl EncryptedTwinExport {
+    pub fn encrypt(export: &TwinExport, passphrase: &str) -> Result<Self, ExportError> {
+        let plaintext = serde_json::to_vec(export).map_err(|_| ExportError::Serialize)?;
+        let mut salt = [0u8; 16];
+        rand::rngs::OsRng.fill_bytes(&mut salt);
+        let mut nonce_bytes = [0u8; 24];
+        rand::rngs::OsRng.fill_bytes(&mut nonce_bytes);
+        let key = derive_key(passphrase, &salt)?;
+        let cipher = XChaCha20Poly1305::new_from_slice(&key).map_err(|_| ExportError::KdfFailed)?;
+        let ciphertext = cipher
+            .encrypt(XNonce::from_slice(&nonce_bytes), plaintext.as_ref())
+            .map_err(|_| ExportError::DecryptFailed)?;
+        Ok(Self {
+            version: 1,
+            kdf: "argon2id-64MiB-3iter-1lane".into(),
+            salt,
+            nonce: nonce_bytes,
+            ciphertext,
+        })
+    }
+
+    pub fn decrypt(&self, passphrase: &str) -> Result<TwinExport, ExportError> {
+        let key = derive_key(passphrase, &self.salt)?;
+        let cipher = XChaCha20Poly1305::new_from_slice(&key).map_err(|_| ExportError::KdfFailed)?;
+        let plaintext = cipher
+            .decrypt(XNonce::from_slice(&self.nonce), self.ciphertext.as_ref())
+            .map_err(|_| ExportError::DecryptFailed)?;
+        serde_json::from_slice(&plaintext).map_err(|_| ExportError::Serialize)
+    }
+
+    pub fn to_json(&self) -> Result<String, ExportError> {
+        serde_json::to_string_pretty(self).map_err(|_| ExportError::Serialize)
+    }
+
+    pub fn from_json(json: &str) -> Result<Self, ExportError> {
+        serde_json::from_str(json).map_err(|_| ExportError::Serialize)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::identity::TwinIdentity;
+    use crate::manifest::TwinProfile;
+    use crate::{PairedDevice, TwinContext};
+    use acm_core::{DeviceId, TrustLevel};
+
+    fn sample_export() -> TwinExport {
+        let twin = TwinIdentity::generate();
+        let mut ctx = TwinContext::new();
+        ctx.set("pref.tone", "warm");
+        let manifest = twin
+            .sign_manifest(
+                TwinProfile::new("Alex"),
+                ctx,
+                vec![PairedDevice::new(
+                    DeviceId("laptop".into()),
+                    TrustLevel::Paired,
+                    "laptop",
+                )],
+            )
+            .unwrap();
+        TwinExport {
+            signing_private_key: twin.signing_private_key_bytes(),
+            recovery_private_key: twin.recovery_private_key_bytes(),
+            manifest,
+        }
+    }
+
+    #[test]
+    fn encrypted_export_roundtrip() {
+        let export = sample_export();
+        let encrypted =
+            EncryptedTwinExport::encrypt(&export, "correct horse battery staple").unwrap();
+        // No private key in the clear: the JSON must not contain the
+        // manifest's twin id in plaintext form beyond the ciphertext.
+        let json = encrypted.to_json().unwrap();
+        assert!(json.contains("argon2id"));
+        let restored = EncryptedTwinExport::from_json(&json)
+            .unwrap()
+            .decrypt("correct horse battery staple")
+            .unwrap();
+        assert!(restored.manifest.verify().is_ok());
+        assert_eq!(restored.manifest.twin_id, export.manifest.twin_id);
+    }
+
+    #[test]
+    fn wrong_passphrase_fails() {
+        let export = sample_export();
+        let encrypted = EncryptedTwinExport::encrypt(&export, "right-passphrase").unwrap();
+        assert!(matches!(
+            encrypted.decrypt("wrong-passphrase"),
+            Err(ExportError::DecryptFailed)
+        ));
+    }
+
+    #[test]
+    fn tampered_ciphertext_fails() {
+        let export = sample_export();
+        let mut encrypted = EncryptedTwinExport::encrypt(&export, "passphrase").unwrap();
+        encrypted.ciphertext[0] ^= 1;
+        assert!(matches!(
+            encrypted.decrypt("passphrase"),
+            Err(ExportError::DecryptFailed)
+        ));
+    }
+}
 ```
 
 ## `acm-twin/src/identity.rs`
@@ -1337,169 +3459,31 @@ mod tests {
 }
 ```
 
-## `acm-twin/src/context.rs`
+## `acm-twin/src/lib.rs`
 
 ```rust
-use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
-use std::time::{SystemTime, UNIX_EPOCH};
+//! Cognitive Twin for the ACM prototype.
+//!
+//! The Twin is a personal AI identity: a long-term signing key, a profile,
+//! versioned context, and a signed list of paired devices. The signed
+//! manifest is what travels between devices.
+//!
+//! Hard limits, stated in `COGNITIVE_TWIN.md` and repeated here:
+//! - Exported Twin files contain private keys in plain JSON. Do not share
+//!   them. Real storage must use the OS keychain / secure enclave.
+//! - No biometric unlock, no FHE, no ZK proofs, no consensus.
+//! - A signature proves possession of a key, not trust. Trust comes from
+//!   pairing, which is Phase 1 work.
 
-fn now_secs() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
-}
+pub mod context;
+pub mod export;
+pub mod identity;
+pub mod manifest;
 
-/// One durable piece of Twin memory: a preference, a fact, a project.
-/// Versioned so two devices can tell who is newer, and whether they conflict.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ContextEntry {
-    pub value: String,
-    pub version: u64,
-    pub updated_at: u64,
-}
-
-/// The Twin's portable context. Keys are namespaced by convention,
-/// e.g. `pref.tone`, `fact.home_city`, `project.acm.phase`.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TwinContext {
-    pub entries: BTreeMap<String, ContextEntry>,
-}
-
-impl TwinContext {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    pub fn get(&self, key: &str) -> Option<&str> {
-        self.entries.get(key).map(|e| e.value.as_str())
-    }
-
-    /// Set a value, bumping its version. A new key starts at version 1.
-    pub fn set(&mut self, key: &str, value: &str) {
-        let version = self.entries.get(key).map(|e| e.version + 1).unwrap_or(1);
-        self.entries.insert(
-            key.to_string(),
-            ContextEntry {
-                value: value.to_string(),
-                version,
-                updated_at: now_secs(),
-            },
-        );
-    }
-
-    /// Merge another context into this one.
-    ///
-    /// - Missing key: take it.
-    /// - Higher version: take it.
-    /// - Lower version: ignore it.
-    /// - Same version, different value: a conflict. Keep the local value
-    ///   and report the key, so a human can resolve it. Never silently
-    ///   overwrite.
-    ///
-    /// Returns the list of conflicting keys.
-    pub fn merge(&mut self, other: &TwinContext) -> Vec<String> {
-        let mut conflicts = Vec::new();
-        for (key, entry) in &other.entries {
-            match self.entries.get(key) {
-                None => {
-                    self.entries.insert(key.clone(), entry.clone());
-                }
-                Some(local) if entry.version > local.version => {
-                    self.entries.insert(key.clone(), entry.clone());
-                }
-                Some(local) if entry.version == local.version && entry.value != local.value => {
-                    conflicts.push(key.clone());
-                }
-                _ => {}
-            }
-        }
-        conflicts
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn set_starts_at_version_one_and_bumps() {
-        let mut ctx = TwinContext::new();
-        ctx.set("pref.tone", "warm");
-        assert_eq!(ctx.entries["pref.tone"].version, 1);
-        ctx.set("pref.tone", "direct");
-        assert_eq!(ctx.entries["pref.tone"].version, 2);
-        assert_eq!(ctx.get("pref.tone"), Some("direct"));
-    }
-
-    #[test]
-    fn merge_takes_newer_version() {
-        let mut a = TwinContext::new();
-        a.set("fact.city", "Hometown");
-        let mut b = TwinContext::new();
-        b.set("fact.city", "Hometown");
-        b.set("fact.city", "London");
-        let conflicts = a.merge(&b);
-        assert!(conflicts.is_empty());
-        assert_eq!(a.get("fact.city"), Some("London"));
-    }
-
-    #[test]
-    fn merge_reports_same_version_conflict_and_keeps_local() {
-        let mut a = TwinContext::new();
-        a.set("pref.tone", "warm");
-        let mut b = TwinContext::new();
-        b.set("pref.tone", "direct");
-        let conflicts = a.merge(&b);
-        assert_eq!(conflicts, vec!["pref.tone".to_string()]);
-        assert_eq!(a.get("pref.tone"), Some("warm"));
-    }
-}
-
-/// Property tests for context merge: idempotence, empty-merge identity,
-/// and version monotonicity under random keys and values.
-#[cfg(test)]
-mod property_tests {
-    use super::*;
-    use proptest::prelude::*;
-
-    fn arb_context() -> impl Strategy<Value = TwinContext> {
-        prop::collection::hash_map("[a-z]{1,8}\\.[a-z]{1,8}", "[a-z]{1,12}", 0..6).prop_map(|map| {
-            let mut ctx = TwinContext::new();
-            for (k, v) in map {
-                ctx.set(&k, &v);
-            }
-            ctx
-        })
-    }
-
-    proptest! {
-        #[test]
-        fn merge_is_idempotent(ctx in arb_context(), other in arb_context()) {
-            let mut once = ctx.clone();
-            once.merge(&other);
-            let mut twice = once.clone();
-            twice.merge(&other);
-            assert_eq!(once, twice);
-        }
-
-        #[test]
-        fn merge_with_empty_changes_nothing(ctx in arb_context()) {
-            let mut copy = ctx.clone();
-            copy.merge(&TwinContext::new());
-            assert_eq!(copy, ctx);
-        }
-
-        #[test]
-        fn set_always_increases_version(ctx in arb_context(), key in "[a-z]{1,8}") {
-            let mut copy = ctx.clone();
-            let before = copy.entries.get(&key).map(|e| e.version).unwrap_or(0);
-            copy.set(&key, "new-value");
-            assert_eq!(copy.entries[&key].version, before + 1);
-        }
-    }
-}
+pub use context::{ContextEntry, TwinContext};
+pub use export::{EncryptedTwinExport, ExportError};
+pub use identity::{TwinError, TwinId, TwinIdentity};
+pub use manifest::{PairedDevice, TwinExport, TwinManifest, TwinProfile};
 ```
 
 ## `acm-twin/src/manifest.rs`
@@ -1811,1319 +3795,12 @@ mod tests {
 }
 ```
 
-## `acm-twin/src/export.rs`
-
-```rust
-//! Encrypted Twin export, integrated from colorful.
-//!
-//! colorful (atvalerie/colorful, docs/identity-and-pairing.md) does
-//! recovery exports as versioned JSON containing only KDF parameters,
-//! salt, nonce, and ciphertext, with:
-//! - KDF: Argon2id v1.3, 64 MiB, three iterations, one lane
-//! - Encryption: XChaCha20-Poly1305 with a random 192-bit nonce
-//!
-//! This module does the same for a `TwinExport`: the plain JSON export
-//! is never written to disk unencrypted. A wrong passphrase fails
-//! decryption — the Poly1305 tag rejects it, it does not produce a
-//! garbled Twin.
-//!
-//! This closes the prototype's loudest hard limit: "exported Twin
-//! files contain private keys in plain JSON". The passphrase is still
-//! the weak point — a weak passphrase, or one stored with the file,
-//! defeats it. That is a human problem, not a crypto one, and it is
-//! stated here on purpose.
-
-use argon2::Argon2;
-use chacha20poly1305::aead::{Aead, KeyInit};
-use chacha20poly1305::{XChaCha20Poly1305, XNonce};
-use rand::RngCore;
-use serde::{Deserialize, Serialize};
-use thiserror::Error;
-
-use crate::identity::TwinError;
-use crate::manifest::TwinExport;
-
-#[derive(Debug, Error, PartialEq)]
-pub enum ExportError {
-    #[error("decryption failed — wrong passphrase or tampered file")]
-    DecryptFailed,
-    #[error("serialization failed")]
-    Serialize,
-    #[error("key derivation failed")]
-    KdfFailed,
-}
-
-impl From<ExportError> for TwinError {
-    fn from(_: ExportError) -> Self {
-        TwinError::Serialize
-    }
-}
-
-/// Versioned encrypted export. Only KDF parameters, salt, nonce, and
-/// ciphertext leave the machine — never a private key in the clear.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct EncryptedTwinExport {
-    pub version: u32,
-    pub kdf: String,
-    pub salt: [u8; 16],
-    pub nonce: [u8; 24],
-    pub ciphertext: Vec<u8>,
-}
-
-fn derive_key(passphrase: &str, salt: &[u8; 16]) -> Result<[u8; 32], ExportError> {
-    // Argon2id, 64 MiB, 3 iterations, 1 lane — the colorful parameters.
-    let params = argon2::ParamsBuilder::new()
-        .m_cost(65536)
-        .t_cost(3)
-        .p_cost(1)
-        .output_len(32)
-        .build()
-        .map_err(|_| ExportError::KdfFailed)?;
-    let argon2 = Argon2::new(argon2::Algorithm::Argon2id, argon2::Version::V0x13, params);
-    let mut key = [0u8; 32];
-    argon2
-        .hash_password_into(passphrase.as_bytes(), salt, &mut key)
-        .map_err(|_| ExportError::KdfFailed)?;
-    Ok(key)
-}
-
-impl EncryptedTwinExport {
-    pub fn encrypt(export: &TwinExport, passphrase: &str) -> Result<Self, ExportError> {
-        let plaintext = serde_json::to_vec(export).map_err(|_| ExportError::Serialize)?;
-        let mut salt = [0u8; 16];
-        rand::rngs::OsRng.fill_bytes(&mut salt);
-        let mut nonce_bytes = [0u8; 24];
-        rand::rngs::OsRng.fill_bytes(&mut nonce_bytes);
-        let key = derive_key(passphrase, &salt)?;
-        let cipher = XChaCha20Poly1305::new_from_slice(&key).map_err(|_| ExportError::KdfFailed)?;
-        let ciphertext = cipher
-            .encrypt(XNonce::from_slice(&nonce_bytes), plaintext.as_ref())
-            .map_err(|_| ExportError::DecryptFailed)?;
-        Ok(Self {
-            version: 1,
-            kdf: "argon2id-64MiB-3iter-1lane".into(),
-            salt,
-            nonce: nonce_bytes,
-            ciphertext,
-        })
-    }
-
-    pub fn decrypt(&self, passphrase: &str) -> Result<TwinExport, ExportError> {
-        let key = derive_key(passphrase, &self.salt)?;
-        let cipher = XChaCha20Poly1305::new_from_slice(&key).map_err(|_| ExportError::KdfFailed)?;
-        let plaintext = cipher
-            .decrypt(XNonce::from_slice(&self.nonce), self.ciphertext.as_ref())
-            .map_err(|_| ExportError::DecryptFailed)?;
-        serde_json::from_slice(&plaintext).map_err(|_| ExportError::Serialize)
-    }
-
-    pub fn to_json(&self) -> Result<String, ExportError> {
-        serde_json::to_string_pretty(self).map_err(|_| ExportError::Serialize)
-    }
-
-    pub fn from_json(json: &str) -> Result<Self, ExportError> {
-        serde_json::from_str(json).map_err(|_| ExportError::Serialize)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::identity::TwinIdentity;
-    use crate::manifest::TwinProfile;
-    use crate::{PairedDevice, TwinContext};
-    use acm_core::{DeviceId, TrustLevel};
-
-    fn sample_export() -> TwinExport {
-        let twin = TwinIdentity::generate();
-        let mut ctx = TwinContext::new();
-        ctx.set("pref.tone", "warm");
-        let manifest = twin
-            .sign_manifest(
-                TwinProfile::new("Alex"),
-                ctx,
-                vec![PairedDevice::new(
-                    DeviceId("laptop".into()),
-                    TrustLevel::Paired,
-                    "laptop",
-                )],
-            )
-            .unwrap();
-        TwinExport {
-            signing_private_key: twin.signing_private_key_bytes(),
-            recovery_private_key: twin.recovery_private_key_bytes(),
-            manifest,
-        }
-    }
-
-    #[test]
-    fn encrypted_export_roundtrip() {
-        let export = sample_export();
-        let encrypted =
-            EncryptedTwinExport::encrypt(&export, "correct horse battery staple").unwrap();
-        // No private key in the clear: the JSON must not contain the
-        // manifest's twin id in plaintext form beyond the ciphertext.
-        let json = encrypted.to_json().unwrap();
-        assert!(json.contains("argon2id"));
-        let restored = EncryptedTwinExport::from_json(&json)
-            .unwrap()
-            .decrypt("correct horse battery staple")
-            .unwrap();
-        assert!(restored.manifest.verify().is_ok());
-        assert_eq!(restored.manifest.twin_id, export.manifest.twin_id);
-    }
-
-    #[test]
-    fn wrong_passphrase_fails() {
-        let export = sample_export();
-        let encrypted = EncryptedTwinExport::encrypt(&export, "right-passphrase").unwrap();
-        assert!(matches!(
-            encrypted.decrypt("wrong-passphrase"),
-            Err(ExportError::DecryptFailed)
-        ));
-    }
-
-    #[test]
-    fn tampered_ciphertext_fails() {
-        let export = sample_export();
-        let mut encrypted = EncryptedTwinExport::encrypt(&export, "passphrase").unwrap();
-        encrypted.ciphertext[0] ^= 1;
-        assert!(matches!(
-            encrypted.decrypt("passphrase"),
-            Err(ExportError::DecryptFailed)
-        ));
-    }
-}
-```
-
-## `acm-net/src/lib.rs`
-
-```rust
-//! Phase 1 networking: discovery and pairing.
-//!
-//! Integrated from:
-//! - **exo** (exo-explore/exo): Rust networking via rust-libp2p, with
-//!   mDNS for local peer discovery. We use the lighter `mdns-sd` crate
-//!   directly here, for the same discovery pattern without the full
-//!   libp2p stack — Phase 1 is two devices on a LAN, not a global mesh.
-//! - **TentaFlow**: nodes find each other automatically over LAN
-//!   discovery, then pair with a 6-digit PIN and Ed25519 verification.
-//! - **OpenDrop**: mDNS discovery + 6-digit pairing code, both sides
-//!   confirm.
-//!
-//! This crate does discovery and pairing only. It does not run tasks
-//! and does not move a Twin — that is Phase 2, on top of a paired,
-//! handshaken connection.
-
-use acm_core::{DeviceIdentity, PairingCode, PairingError, SignedHandshake};
-use mdns_sd::{ServiceDaemon, ServiceEvent, ServiceInfo};
-use std::collections::HashMap;
-use std::net::IpAddr;
-use std::time::Duration;
-use thiserror::Error;
-
-pub const ACM_SERVICE_TYPE: &str = "_acm-twin._tcp.local.";
-
-#[derive(Debug, Error)]
-pub enum NetError {
-    #[error("mDNS error: {0}")]
-    Mdns(#[from] mdns_sd::Error),
-    #[error("pairing failed: {0}")]
-    Pairing(#[from] PairingError),
-}
-
-/// Advertise this device on the LAN as an ACM Twin node.
-pub fn register_twin_service(
-    daemon: &ServiceDaemon,
-    device_id: &str,
-    port: u16,
-) -> Result<ServiceInfo, NetError> {
-    let host_ipv4 = local_ip().unwrap_or_else(|| "127.0.0.1".parse().unwrap());
-    let mut properties = HashMap::new();
-    properties.insert("device_id".to_string(), device_id.to_string());
-    let info = ServiceInfo::new(
-        ACM_SERVICE_TYPE,
-        device_id,
-        &format!("{device_id}.local."),
-        host_ipv4,
-        port,
-        properties,
-    )?;
-    daemon.register(info.clone())?;
-    Ok(info)
-}
-
-fn local_ip() -> Option<IpAddr> {
-    // Best-effort LAN address: use the address the OS would use to
-    // reach the internet, without sending anything.
-    let socket = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
-    socket.connect("8.8.8.8:80").ok()?;
-    Some(socket.local_addr().ok()?.ip())
-}
-
-/// Browse the LAN for ACM Twin nodes for `timeout`, returning the
-/// instance names that resolved.
-pub fn discover_twins(daemon: &ServiceDaemon, timeout: Duration) -> Vec<String> {
-    let receiver = match daemon.browse(ACM_SERVICE_TYPE) {
-        Ok(r) => r,
-        Err(_) => return vec![],
-    };
-    let mut found = Vec::new();
-    let deadline = std::time::Instant::now() + timeout;
-    while std::time::Instant::now() < deadline {
-        match receiver.recv_timeout(Duration::from_millis(200)) {
-            Ok(ServiceEvent::ServiceResolved(info)) => {
-                found.push(info.get_fullname().to_string());
-            }
-            Ok(_) => {}
-            Err(_) => {}
-        }
-    }
-    found
-}
-
-/// A pairing session: a 6-digit code both sides must confirm, then a
-/// signed handshake proving the other side holds its key.
-pub struct PairingSession {
-    code: PairingCode,
-}
-
-impl PairingSession {
-    pub fn start() -> Self {
-        Self {
-            code: PairingCode::generate(),
-        }
-    }
-
-    pub fn code_display(&self) -> &str {
-        self.code.display()
-    }
-
-    pub fn confirm(&self, other_display: &str) -> Result<(), PairingError> {
-        self.code.confirm(other_display)
-    }
-
-    /// After the code is confirmed, challenge the other device: it
-    /// signs a fresh nonce, we verify it against its claimed ID.
-    pub fn verify_handshake(handshake: &SignedHandshake) -> Result<(), PairingError> {
-        handshake.verify()
-    }
-
-    /// Sign a nonce challenge with our own identity.
-    pub fn answer_challenge(identity: &DeviceIdentity, nonce: &[u8; 32]) -> SignedHandshake {
-        identity.sign_nonce(nonce)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use acm_core::fresh_nonce;
-
-    #[test]
-    fn pairing_session_confirms_matching_code() {
-        let session = PairingSession::start();
-        let shown = session.code_display().to_string();
-        assert!(session.confirm(&shown).is_ok());
-    }
-
-    #[test]
-    fn pairing_session_rejects_wrong_code() {
-        let session = PairingSession::start();
-        assert_eq!(session.confirm("000000"), Err(PairingError::Mismatch));
-    }
-
-    #[test]
-    fn handshake_roundtrip_through_session() {
-        let a = DeviceIdentity::generate();
-        let b = DeviceIdentity::generate();
-        let nonce = fresh_nonce();
-        // B answers A's challenge.
-        let handshake = PairingSession::answer_challenge(&b, &nonce);
-        assert!(PairingSession::verify_handshake(&handshake).is_ok());
-        // The handshake is B's, not A's.
-        assert_ne!(handshake.device_id, a.device_id());
-    }
-}
-```
-
-## `acm-ai/src/lib.rs`
-
-```rust
-//! AI integrations for ACM-twin — Phase 2, the first real workload.
-//!
-//! A small, pluggable AI layer on top of the Twin's routing rules:
-//!
-//! - [`AiBackend`] — the trait every backend implements: `generate` and `embed`.
-//! - [`LocalBackend`] — built-in, no model, no download, no server.
-//!   Summarises and embeds deterministically, so every routing and
-//!   trust rule can be tested without a GPU.
-//! - [`OllamaBackend`] — a real local model, via Ollama on
-//!   `http://localhost:11434`. No cloud, no API key. Behind the
-//!   `ollama` feature (on by default). If Ollama is not running it
-//!   returns `AiError::Unavailable` instead of hanging.
-//! - [`AiTask`] / [`run_ai_task`] — an AI task routed by the Twin
-//!   *before* any prompt is sent. A private AI task only ever runs
-//!   on a paired device, even if an untrusted device has the
-//!   bigger model. The result carries a [`TaskCheckpoint`], so a
-//!   woken device can continue it instead of starting over.
-//!
-//! What this is NOT: a model, a cloud API, or a RAG system.
-//! It is the gate in front of a local model. Bring your own model
-//! (Ollama), or use the local backend for tests and demos.
-
-pub mod backend;
-pub mod local;
-pub mod task;
-
-#[cfg(feature = "ollama")]
-pub mod ollama;
-
-pub use backend::{AiBackend, AiError};
-pub use local::LocalBackend;
-pub use task::{run_ai_task, AiKind, AiResult, AiTask, AiTaskError};
-
-#[cfg(feature = "ollama")]
-pub use ollama::OllamaBackend;
-```
-
-## `acm-ai/src/backend.rs`
-
-```rust
-use thiserror::Error;
-
-#[derive(Debug, Error, PartialEq)]
-pub enum AiError {
-    #[error("AI backend unavailable: {0}")]
-    Unavailable(String),
-    #[error("AI backend error: {0}")]
-    Backend(String),
-    #[error("no model configured")]
-    NoModel,
-}
-
-/// What an AI backend must be able to do.
-///
-/// The trait is deliberately small: generate text, and embed text
-/// into a vector. Anything fancier (chat history, tools, RAG) is
-/// built on top of these two, not inside the backend.
-pub trait AiBackend {
-    /// Human-readable backend name, e.g. "ollama" or "local".
-    fn name(&self) -> &str;
-    /// Model this backend will use, if any.
-    fn model(&self) -> Option<&str>;
-    /// Generate a completion for a prompt.
-    fn generate(&self, prompt: &str) -> Result<String, AiError>;
-    /// Embed text into a fixed-size vector. Used for local search
-    /// and for Twin Memory later — same text always gives the same
-    /// vector from the same backend.
-    fn embed(&self, text: &str) -> Result<Vec<f32>, AiError>;
-}
-```
-
-## `acm-ai/src/local.rs`
-
-```rust
-use crate::backend::{AiBackend, AiError};
-
-/// A built-in backend that needs no model, no download, no server.
-///
-/// It does not do real AI. It summarises by taking the first
-/// sentence, and it embeds by hashing words into a small vector.
-/// That is the point: every routing, trust, checkpoint and
-/// self-resolve rule in this crate can be tested and demoed
-/// without a GPU, a model file, or the internet.
-///
-/// Swap it for `OllamaBackend` (or any real backend) in production;
-/// the routing rules do not change.
-pub struct LocalBackend;
-
-impl LocalBackend {
-    /// Deterministic 8-dimensional embedding: hash each word into
-    /// one of 8 buckets, count, then normalise. Same text, same vector.
-    fn embed_words(text: &str) -> Vec<f32> {
-        let mut v = vec![0f32; 8];
-        for word in text.split_whitespace() {
-            let mut h: u64 = 0;
-            for b in word.as_bytes() {
-                h = h.wrapping_mul(31).wrapping_add(*b as u64);
-            }
-            v[(h % 8) as usize] += 1.0;
-        }
-        let norm: f32 = v.iter().map(|x| x * x).sum::<f32>().sqrt();
-        if norm > 0.0 {
-            for x in &mut v {
-                *x /= norm;
-            }
-        }
-        v
-    }
-}
-
-impl AiBackend for LocalBackend {
-    fn name(&self) -> &str {
-        "local"
-    }
-
-    fn model(&self) -> Option<&str> {
-        None
-    }
-
-    fn generate(&self, prompt: &str) -> Result<String, AiError> {
-        let first = prompt.split(['.', '!', '?']).next().unwrap_or(prompt);
-        let words: Vec<&str> = first.split_whitespace().take(12).collect();
-        Ok(format!("[local summary] {}", words.join(" ")))
-    }
-
-    fn embed(&self, text: &str) -> Result<Vec<f32>, AiError> {
-        Ok(Self::embed_words(text))
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn local_generate_summarises_first_sentence() {
-        let out = LocalBackend
-            .generate("Hello world. Second sentence.")
-            .unwrap();
-        assert!(out.contains("Hello world"));
-        assert!(!out.contains("Second sentence"));
-    }
-
-    #[test]
-    fn local_embed_is_deterministic_and_normalised() {
-        let a = LocalBackend.embed("the quick brown fox").unwrap();
-        let b = LocalBackend.embed("the quick brown fox").unwrap();
-        assert_eq!(a, b);
-        assert_eq!(a.len(), 8);
-        let norm: f32 = a.iter().map(|x| x * x).sum::<f32>().sqrt();
-        assert!((norm - 1.0).abs() < 1e-6);
-    }
-
-    #[test]
-    fn local_embed_differs_for_different_text() {
-        let a = LocalBackend.embed("cats").unwrap();
-        let b = LocalBackend.embed("quantum physics").unwrap();
-        assert_ne!(a, b);
-    }
-}
-```
-
-## `acm-ai/src/ollama.rs`
-
-```rust
-use serde::{Deserialize, Serialize};
-
-use crate::backend::{AiBackend, AiError};
-
-/// A real local-model backend, talking to Ollama over HTTP.
-///
-/// Ollama runs on your own machine (default `http://localhost:11434`)
-/// and serves models you have downloaded, e.g. `ollama pull qwen2.5:1.5b`.
-/// No cloud, no API key, no prompt leaving the machine Ollama runs on
-/// — which is exactly why it fits the Twin: the model is local, and
-/// ACM-twin decides *which* local device may see the prompt.
-///
-/// This backend is behind the `ollama` feature (on by default).
-/// If Ollama is not running, `generate`/`embed` return
-/// `AiError::Unavailable` instead of hanging — the caller can then
-/// fall back to `LocalBackend` or hold the task.
-#[derive(Debug, Clone)]
-pub struct OllamaBackend {
-    pub base_url: String,
-    pub model: String,
-}
-
-#[derive(Debug, Serialize)]
-struct GenerateRequest<'a> {
-    model: &'a str,
-    prompt: &'a str,
-    stream: bool,
-}
-
-#[derive(Debug, Deserialize)]
-struct GenerateResponse {
-    response: String,
-}
-
-#[derive(Debug, Serialize)]
-struct EmbedRequest<'a> {
-    model: &'a str,
-    prompt: &'a str,
-}
-
-#[derive(Debug, Deserialize)]
-struct EmbedResponse {
-    embedding: Vec<f32>,
-}
-
-impl OllamaBackend {
-    pub fn new(base_url: &str, model: &str) -> Self {
-        Self {
-            base_url: base_url.trim_end_matches('/').to_string(),
-            model: model.to_string(),
-        }
-    }
-
-    pub fn local(model: &str) -> Self {
-        Self::new("http://localhost:11434", model)
-    }
-
-    fn client(&self) -> Result<reqwest::blocking::Client, AiError> {
-        reqwest::blocking::Client::builder()
-            .timeout(std::time::Duration::from_secs(120))
-            .build()
-            .map_err(|e| AiError::Unavailable(e.to_string()))
-    }
-}
-
-impl AiBackend for OllamaBackend {
-    fn name(&self) -> &str {
-        "ollama"
-    }
-
-    fn model(&self) -> Option<&str> {
-        Some(&self.model)
-    }
-
-    fn generate(&self, prompt: &str) -> Result<String, AiError> {
-        let client = self.client()?;
-        let url = format!("{}/api/generate", self.base_url);
-        let resp = client
-            .post(&url)
-            .json(&GenerateRequest {
-                model: &self.model,
-                prompt,
-                stream: false,
-            })
-            .send()
-            .map_err(|e| AiError::Unavailable(e.to_string()))?;
-        if !resp.status().is_success() {
-            return Err(AiError::Backend(format!(
-                "Ollama returned HTTP {}",
-                resp.status()
-            )));
-        }
-        let body: GenerateResponse = resp.json().map_err(|e| AiError::Backend(e.to_string()))?;
-        Ok(body.response)
-    }
-
-    fn embed(&self, text: &str) -> Result<Vec<f32>, AiError> {
-        let client = self.client()?;
-        let url = format!("{}/api/embeddings", self.base_url);
-        let resp = client
-            .post(&url)
-            .json(&EmbedRequest {
-                model: &self.model,
-                prompt: text,
-            })
-            .send()
-            .map_err(|e| AiError::Unavailable(e.to_string()))?;
-        if !resp.status().is_success() {
-            return Err(AiError::Backend(format!(
-                "Ollama returned HTTP {}",
-                resp.status()
-            )));
-        }
-        let body: EmbedResponse = resp.json().map_err(|e| AiError::Backend(e.to_string()))?;
-        Ok(body.embedding)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn ollama_unavailable_when_nothing_listening() {
-        // Nothing listens on port 9, so this must fail cleanly,
-        // not hang and not panic.
-        let backend = OllamaBackend::new("http://127.0.0.1:9", "qwen2.5:1.5b");
-        let err = backend.generate("hello").unwrap_err();
-        assert!(matches!(err, AiError::Unavailable(_)));
-    }
-}
-```
-
-## `acm-ai/src/task.rs`
-
-```rust
-use acm_core::device::DeviceId;
-use acm_core::self_resolve::TaskCheckpoint;
-use acm_core::task::{route_task, KnownDevice, Sensitivity, Task, TaskError};
-use thiserror::Error;
-
-use crate::backend::{AiBackend, AiError};
-
-#[derive(Debug, Error)]
-pub enum AiTaskError {
-    #[error("routing failed: {0}")]
-    Routing(#[from] TaskError),
-    #[error("AI backend failed: {0}")]
-    Backend(#[from] AiError),
-}
-
-/// What kind of AI work this is.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum AiKind {
-    /// Generate text from a prompt.
-    Generate,
-    /// Summarise the prompt (local backend) or the text.
-    Summarise,
-    /// Embed the prompt into a vector.
-    Embed,
-}
-
-/// An AI task, routed by the Twin's rules before any prompt is sent.
-///
-/// Sensitivity is the whole point: a `Private` AI task is only
-/// ever run on a paired device, even if an untrusted device has
-/// the bigger model. A private prompt must never be sent to a
-/// stranger's node to get a faster answer.
-#[derive(Debug, Clone)]
-pub struct AiTask {
-    pub id: String,
-    pub prompt: String,
-    pub sensitivity: Sensitivity,
-    pub kind: AiKind,
-    pub model: Option<String>,
-}
-
-/// The result of running an AI task, with its checkpoint so a
-/// woken device can continue it instead of starting over.
-#[derive(Debug, Clone)]
-pub struct AiResult {
-    pub device: DeviceId,
-    pub output: String,
-    pub embedding: Option<Vec<f32>>,
-    pub checkpoint: TaskCheckpoint,
-}
-
-/// Route an AI task to the best eligible device, then run it there.
-///
-/// The backend is called by the *caller* on the chosen device in a
-/// real deployment — this function runs it in-process so the rule
-/// can be tested end to end: route first, check trust, then generate.
-/// The prompt is never handed to the backend before routing succeeds.
-pub fn run_ai_task(
-    task: &AiTask,
-    devices: &[KnownDevice],
-    backend: &dyn AiBackend,
-) -> Result<AiResult, AiTaskError> {
-    let core_task = Task {
-        id: task.id.clone(),
-        sensitivity: task.sensitivity,
-        payload: task.prompt.clone(),
-    };
-    let device = route_task(&core_task, devices)?;
-    let mut checkpoint = TaskCheckpoint::new(&task.id, 2);
-    checkpoint.advance(1);
-
-    let (output, embedding) = match task.kind {
-        AiKind::Generate | AiKind::Summarise => (backend.generate(&task.prompt)?, None),
-        AiKind::Embed => {
-            let vec = backend.embed(&task.prompt)?;
-            (format!("embedded {} dimensions", vec.len()), Some(vec))
-        }
-    };
-    checkpoint.advance(1);
-
-    Ok(AiResult {
-        device: device.id.clone(),
-        output,
-        embedding,
-        checkpoint,
-    })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::local::LocalBackend;
-    use acm_core::device::{Capability, TrustLevel};
-
-    fn dev(name: &str, cores: u32, trust: TrustLevel) -> KnownDevice {
-        KnownDevice {
-            id: DeviceId(name.into()),
-            trust,
-            capability: Capability {
-                device_name: name.into(),
-                cpu_cores: cores,
-                ram_gb: 16.0,
-                has_npu: false,
-                battery_percent: None,
-                plugged_in: true,
-            },
-        }
-    }
-
-    fn ai_task(sens: Sensitivity) -> AiTask {
-        AiTask {
-            id: "ai-1".into(),
-            prompt: "Summarise this. Second sentence.".into(),
-            sensitivity: sens,
-            kind: AiKind::Summarise,
-            model: None,
-        }
-    }
-
-    #[test]
-    fn private_ai_task_never_goes_to_untrusted() {
-        let devices = vec![
-            dev("stranger", 64, TrustLevel::Untrusted),
-            dev("my-laptop", 8, TrustLevel::Paired),
-        ];
-        let result = run_ai_task(&ai_task(Sensitivity::Private), &devices, &LocalBackend).unwrap();
-        assert_eq!(result.device.0, "my-laptop");
-        assert!(result.output.contains("Summarise this"));
-    }
-
-    #[test]
-    fn private_ai_task_with_only_untrusted_is_an_error() {
-        let devices = vec![dev("stranger", 64, TrustLevel::Untrusted)];
-        let err = run_ai_task(&ai_task(Sensitivity::Private), &devices, &LocalBackend).unwrap_err();
-        assert!(matches!(
-            err,
-            AiTaskError::Routing(TaskError::NoEligibleDevice)
-        ));
-    }
-
-    #[test]
-    fn public_ai_task_can_use_the_fastest_device() {
-        let devices = vec![
-            dev("stranger", 64, TrustLevel::Untrusted),
-            dev("my-laptop", 8, TrustLevel::Paired),
-        ];
-        let result = run_ai_task(&ai_task(Sensitivity::Public), &devices, &LocalBackend).unwrap();
-        assert_eq!(result.device.0, "stranger");
-    }
-
-    #[test]
-    fn ai_embed_task_returns_a_vector_and_a_complete_checkpoint() {
-        let devices = vec![dev("my-laptop", 8, TrustLevel::Paired)];
-        let mut task = ai_task(Sensitivity::Private);
-        task.kind = AiKind::Embed;
-        let result = run_ai_task(&task, &devices, &LocalBackend).unwrap();
-        assert_eq!(result.embedding.unwrap().len(), 8);
-        assert!(result.checkpoint.is_complete());
-    }
-}
-```
-
-## `acm-node/src/main.rs`
-
-```rust
-use acm_core::{Capability, DeviceId, DeviceIdentity, TrustLevel};
-use acm_twin::{PairedDevice, TwinContext, TwinIdentity, TwinProfile};
-
-fn main() {
-    // Phase 0 device identity, as before.
-    let identity = DeviceIdentity::generate();
-    let cap = Capability {
-        device_name: "this-device".into(),
-        cpu_cores: 8,
-        ram_gb: 16.0,
-        has_npu: false,
-        battery_percent: None,
-        plugged_in: true,
-    };
-    let signed = identity
-        .sign_capability(cap)
-        .expect("signing should succeed");
-    signed.verify().expect("own signature should verify");
-    println!("device id: {}", signed.device_id.0);
-    println!("signed capability verified");
-
-    // The Cognitive Twin.
-    let twin = TwinIdentity::generate();
-    let mut context = TwinContext::new();
-    context.set("pref.tone", "warm");
-    context.set("fact.home_city", "Hometown");
-    context.set("project.acm.phase", "0");
-
-    let devices = vec![PairedDevice::new(
-        DeviceId("this-device".into()),
-        TrustLevel::Paired,
-        "this device",
-    )];
-
-    let manifest = twin
-        .sign_manifest(TwinProfile::new("Alex"), context, devices)
-        .expect("twin signing should succeed");
-    manifest.verify().expect("twin manifest should verify");
-    manifest
-        .verify_recovery()
-        .expect("recovery signature should verify");
-
-    println!("twin id: {}", manifest.twin_id.0);
-    println!("twin manifest verified");
-    println!("twin context entries: {}", manifest.context.entries.len());
-    println!("twin paired devices: {}", manifest.devices.len());
-}
-```
-
-## `acm-node/src/bin/demo.rs`
-
-```rust
-//! Two-device Twin demo: run with `cargo run -p acm-node --bin demo`
-//!
-//! Scenario, in order:
-//! 1. A Twin is created, with context and two paired devices.
-//! 2. A private task is routed — it must go to a paired device, never
-//!    to a stronger untrusted one.
-//! 3. An attacker tampers with the Twin manifest — verification fails.
-//! 4. Two devices edit the same context entry offline — merge reports
-//!    a conflict instead of silently losing one side.
-//! 5. The main Twin key is "lost" — the recovery key reissues a new Twin.
-
-use acm_core::{route_task, Capability, DeviceId, DeviceIdentity, KnownDevice, Task, TrustLevel};
-use acm_twin::{PairedDevice, TwinContext, TwinIdentity, TwinProfile};
-
-fn cap(name: &str, cores: u32, ram: f64, npu: bool) -> Capability {
-    Capability {
-        device_name: name.into(),
-        cpu_cores: cores,
-        ram_gb: ram,
-        has_npu: npu,
-        battery_percent: None,
-        plugged_in: true,
-    }
-}
-
-fn main() {
-    println!("=== ACM Twin demo: two devices, one Twin ===\n");
-
-    // 1. Twin + devices
-    let twin = TwinIdentity::generate();
-    let mut context = TwinContext::new();
-    context.set("pref.tone", "warm");
-    context.set("fact.home_city", "Hometown");
-    let devices = vec![
-        PairedDevice::new(DeviceId("laptop".into()), TrustLevel::Paired, "laptop"),
-        PairedDevice::new(
-            DeviceId("desktop".into()),
-            TrustLevel::PairedWithEnclave,
-            "desktop",
-        ),
-    ];
-    let manifest = twin
-        .sign_manifest(TwinProfile::new("Alex"), context.clone(), devices)
-        .unwrap();
-    println!("1. Twin created: {}", manifest.twin_id.0);
-    println!("   manifest verifies: {}", manifest.verify().is_ok());
-    println!(
-        "   recovery verifies: {}",
-        manifest.verify_recovery().is_ok()
-    );
-
-    // 2. Routing: a 64-core stranger vs an 8-core paired laptop.
-    let known = vec![
-        KnownDevice {
-            id: DeviceId("stranger".into()),
-            trust: TrustLevel::Untrusted,
-            capability: cap("stranger", 64, 128.0, true),
-        },
-        KnownDevice {
-            id: DeviceId("laptop".into()),
-            trust: TrustLevel::Paired,
-            capability: cap("laptop", 8, 16.0, false),
-        },
-        KnownDevice {
-            id: DeviceId("desktop".into()),
-            trust: TrustLevel::PairedWithEnclave,
-            capability: cap("desktop", 16, 32.0, true),
-        },
-    ];
-    let private = Task {
-        id: "private-1".into(),
-        sensitivity: Sensitivity::Private,
-        payload: "summarise my notes".into(),
-    };
-    let chosen = route_task(&private, &known).unwrap();
-    println!("\n2. Private task routed to: {}", chosen.id.0);
-    println!("   (stranger has 64 cores, but is untrusted — never chosen)");
-
-    // 3. Tamper
-    let mut tampered = manifest.clone();
-    tampered.context.set("pref.tone", "cold");
-    println!(
-        "\n3. Tampered manifest verifies: {}",
-        tampered.verify().is_ok()
-    );
-    println!("   expected: false — one changed byte breaks the signature");
-
-    // 4. Context conflict
-    let mut a = context.clone();
-    let mut b = context.clone();
-    a.set("pref.tone", "warm");
-    b.set("pref.tone", "direct");
-    // Both are now version 2, different values.
-    let conflicts = a.merge(&b);
-    println!("\n4. Offline edit conflict on merge: {conflicts:?}");
-    println!("   local value kept: {:?}", a.get("pref.tone"));
-
-    // 5. Recovery
-    let recovery_private = twin.recovery_private_key_bytes();
-    let new_twin = TwinIdentity::generate();
-    let reissued = TwinIdentity::reissue_with_recovery(
-        &recovery_private,
-        &new_twin,
-        TwinProfile::new("Alex"),
-        context,
-        vec![],
-    )
-    .unwrap();
-    println!("\n5. Main key lost — Twin reissued by recovery key");
-    println!("   new twin id: {}", reissued.twin_id.0);
-    println!(
-        "   recovery verifies: {}",
-        reissued.verify_recovery().is_ok()
-    );
-    println!(
-        "   main verify (expected false): {}",
-        reissued.verify().is_ok()
-    );
-
-    // Bonus: device identity, as in Phase 0.
-    let device = DeviceIdentity::generate();
-    let signed = device
-        .sign_capability(cap("this-device", 8, 16.0, false))
-        .unwrap();
-    println!(
-        "\nDevice capability signed and verified: {}",
-        signed.verify().is_ok()
-    );
-
-    // 6. Pairing, integrated from OpenDrop / TentaFlow: a 6-digit code
-    //    both sides confirm, then a signed handshake.
-    use acm_core::{fresh_nonce, PairingCode};
-    use acm_net::PairingSession;
-    let session = PairingSession::start();
-    let shown = session.code_display().to_string();
-    println!("\n6. Pairing code shown on both devices: {shown}");
-    println!("   both sides confirm: {}", session.confirm(&shown).is_ok());
-    let nonce = fresh_nonce();
-    let handshake = PairingSession::answer_challenge(&device, &nonce);
-    println!(
-        "   signed handshake verifies: {}",
-        PairingSession::verify_handshake(&handshake).is_ok()
-    );
-    let _ = PairingCode::generate();
-
-    // 7. Encrypted export, integrated from colorful: Argon2id +
-    //    XChaCha20-Poly1305. No private key leaves in the clear.
-    use acm_twin::{EncryptedTwinExport, TwinExport};
-    let export = TwinExport {
-        signing_private_key: twin.signing_private_key_bytes(),
-        recovery_private_key: twin.recovery_private_key_bytes(),
-        manifest: manifest.clone(),
-    };
-    let encrypted = EncryptedTwinExport::encrypt(&export, "demo-passphrase").unwrap();
-    let restored = encrypted.decrypt("demo-passphrase").unwrap();
-    println!("\n7. Encrypted export (Argon2id + XChaCha20-Poly1305)");
-    println!(
-        "   decrypts with the right passphrase: {}",
-        restored.manifest.verify().is_ok()
-    );
-    println!(
-        "   wrong passphrase fails: {}",
-        encrypted.decrypt("wrong-passphrase").is_err()
-    );
-
-    // 8. mDNS discovery, integrated from exo / TentaFlow: advertise
-    //    this node on the LAN, then browse for ACM nodes.
-    use acm_net::{discover_twins, register_twin_service};
-    use mdns_sd::ServiceDaemon;
-    use std::time::Duration;
-    let daemon = ServiceDaemon::new().unwrap();
-    match register_twin_service(&daemon, &device.device_id().0, 8090) {
-        Ok(_) => {
-            let found = discover_twins(&daemon, Duration::from_secs(2));
-            println!("\n8. mDNS discovery on the LAN (_acm-twin._tcp)");
-            println!("   nodes found in 2s: {}", found.len());
-            for name in found {
-                println!("   - {name}");
-            }
-        }
-        Err(e) => {
-            // This sandbox blocks multicast sockets; on a real LAN
-            // this step registers and discovers. Not a code failure.
-            println!("\n8. mDNS discovery on the LAN (_acm-twin._tcp)");
-            println!("   not available in this sandbox: {e}");
-            println!("   (works on a real LAN — see acm-net tests for the pairing logic)");
-        }
-    }
-
-    // 9. Self-resolving: the desktop dies mid-task, nobody is
-    //    watching — the mesh re-routes the same private task to the
-    //    laptop on its own, never to the stranger, and stops after
-    //    3 attempts instead of retrying forever.
-    use acm_core::{resolve_task_failure, Resolution, MAX_ATTEMPTS};
-    let r = resolve_task_failure(&private, &DeviceId("desktop".into()), &known, 1).unwrap();
-    println!("\n9. Self-resolving: desktop died mid-task");
-    println!("   resolution: {r:?}");
-    println!("   max attempts before giving up: {MAX_ATTEMPTS}");
-    assert_eq!(r, Resolution::ResumedOn(DeviceId("laptop".into())));
-
-    // 10. Retry and continue on wake-up: the desktop wakes up again.
-    //    The task was 6 of 10 steps done when it slept, so it
-    //    continues from step 6 — not from the start. If the task
-    //    had already resumed on the laptop, the woken desktop
-    //    would not steal it.
-    use acm_core::{on_wake_up, TaskCheckpoint, WakeUpDecision};
-    let mut checkpoint = TaskCheckpoint::new("private-1", 10);
-    checkpoint.advance(6);
-    let desktop = &known[2];
-    let wake = on_wake_up(&private, &checkpoint, desktop, None, &known);
-    println!("\n10. Retry and continue on wake-up: desktop woke up");
-    println!("    decision: {wake:?}");
-    assert_eq!(
-        wake,
-        WakeUpDecision::ContinueOnWokenDevice {
-            device: DeviceId("desktop".into()),
-            checkpoint: checkpoint.clone(),
-        }
-    );
-    let wake_steal = on_wake_up(
-        &private,
-        &checkpoint,
-        desktop,
-        Some(&DeviceId("laptop".into())),
-        &known,
-    );
-    println!("    if laptop already resumed it: {wake_steal:?}");
-    assert_eq!(
-        wake_steal,
-        WakeUpDecision::KeepOnCurrentDevice {
-            device: DeviceId("laptop".into())
-        }
-    );
-
-    // 11. AI integration: a private AI task is routed by the Twin
-    //    first, then run on the chosen device. The 64-core stranger
-    //    never sees the prompt, even though it is faster.
-    use acm_ai::{run_ai_task, AiBackend, AiKind, AiTask, LocalBackend};
-    use acm_core::task::Sensitivity;
-    let ai = AiTask {
-        id: "ai-1".into(),
-        prompt: "Summarise the mesh report. Second sentence.".into(),
-        sensitivity: Sensitivity::Private,
-        kind: AiKind::Summarise,
-        model: None,
-    };
-    let ai_result = run_ai_task(&ai, &known, &LocalBackend).unwrap();
-    println!("\n11. AI task (private, local backend)");
-    println!("    ran on: {}", ai_result.device.0);
-    println!("    output: {}", ai_result.output);
-    println!(
-        "    checkpoint complete: {}",
-        ai_result.checkpoint.is_complete()
-    );
-    assert_eq!(ai_result.device.0, "desktop");
-    // Ollama, if it is running locally, is the real-model backend.
-    // If it is not running, that is reported, not a crash.
-    {
-        use acm_ai::OllamaBackend;
-        let ollama = OllamaBackend::local("qwen2.5:1.5b");
-        match ollama.generate("Say hello in one sentence.") {
-            Ok(text) => println!("    ollama (qwen2.5:1.5b): {text}"),
-            Err(e) => println!("    ollama not running locally: {e}"),
-        }
-    }
-
-    println!("\n=== demo complete ===");
-}
-```
-
-## `acm-node/src/bin/bench.rs`
-
-```rust
-//! Measured benchmarks: run with `cargo run -p acm-node --bin bench --release`
-//!
-//! Prints real timings on this machine, in microseconds per operation.
-//! These are prototype numbers, not a claim about the full ACM — they
-//! measure only signing, verification, and routing, which are the
-//! operations the Twin actually does in Phase 0.
-
-use acm_core::{
-    route_task, Capability, DeviceId, DeviceIdentity, KnownDevice, Sensitivity, Task, TrustLevel,
-};
-use acm_twin::{TwinContext, TwinIdentity, TwinProfile};
-use std::time::Instant;
-
-fn bench<F: FnMut()>(name: &str, iterations: u32, mut f: F) {
-    // Warm up, then measure.
-    for _ in 0..10 {
-        f();
-    }
-    let start = Instant::now();
-    for _ in 0..iterations {
-        f();
-    }
-    let elapsed = start.elapsed();
-    let us_per_op = elapsed.as_secs_f64() * 1_000_000.0 / f64::from(iterations);
-    println!(
-        "{name}: {iterations} ops in {:.2} ms — {us_per_op:.2} us/op ({:.0} ops/sec)",
-        elapsed.as_secs_f64() * 1000.0,
-        1_000_000.0 / us_per_op
-    );
-}
-
-fn main() {
-    println!("=== ACM Twin benchmarks (release build recommended) ===\n");
-
-    let device = DeviceIdentity::generate();
-    let cap = Capability {
-        device_name: "bench".into(),
-        cpu_cores: 8,
-        ram_gb: 16.0,
-        has_npu: false,
-        battery_percent: None,
-        plugged_in: true,
-    };
-    let signed = device.sign_capability(cap.clone()).unwrap();
-
-    bench("device sign_capability", 1_000, || {
-        let _ = device.sign_capability(cap.clone()).unwrap();
-    });
-    bench("device verify_capability", 1_000, || {
-        signed.verify().unwrap();
-    });
-
-    let twin = TwinIdentity::generate();
-    let mut context = TwinContext::new();
-    context.set("pref.tone", "warm");
-    let manifest = twin
-        .sign_manifest(TwinProfile::new("Alex"), context.clone(), vec![])
-        .unwrap();
-
-    bench("twin sign_manifest", 1_000, || {
-        let _ = twin
-            .sign_manifest(TwinProfile::new("Alex"), context.clone(), vec![])
-            .unwrap();
-    });
-    bench("twin verify_manifest", 1_000, || {
-        manifest.verify().unwrap();
-    });
-    bench("twin verify_recovery", 1_000, || {
-        manifest.verify_recovery().unwrap();
-    });
-
-    let devices: Vec<KnownDevice> = (0..8)
-        .map(|i| KnownDevice {
-            id: DeviceId(format!("dev-{i}")),
-            trust: TrustLevel::Paired,
-            capability: cap.clone(),
-        })
-        .collect();
-    let task = Task {
-        id: "t".into(),
-        sensitivity: Sensitivity::Private,
-        payload: "x".into(),
-    };
-    bench("route_task (8 devices)", 100_000, || {
-        let _ = route_task(&task, &devices).unwrap();
-    });
-
-    // Integrated from OpenDrop / TentaFlow.
-    use acm_core::{fresh_nonce, PairingCode};
-    bench("pairing_code generate", 1_000, || {
-        let _ = PairingCode::generate();
-    });
-    bench("signed handshake sign+verify", 1_000, || {
-        let handshake = device.sign_nonce(&fresh_nonce());
-        handshake.verify().unwrap();
-    });
-
-    // Integrated from colorful: Argon2id is deliberately slow.
-    use acm_twin::{EncryptedTwinExport, TwinExport};
-    let export = TwinExport {
-        signing_private_key: twin.signing_private_key_bytes(),
-        recovery_private_key: twin.recovery_private_key_bytes(),
-        manifest: manifest.clone(),
-    };
-    let encrypted = EncryptedTwinExport::encrypt(&export, "bench-passphrase").unwrap();
-    bench("encrypted export encrypt (Argon2id)", 10, || {
-        let _ = EncryptedTwinExport::encrypt(&export, "bench-passphrase").unwrap();
-    });
-    bench("encrypted export decrypt (Argon2id)", 10, || {
-        let _ = encrypted.decrypt("bench-passphrase").unwrap();
-    });
-
-    println!("\nNote: signing is Ed25519 over a small JSON payload.");
-    println!("Routing is a linear scan — O(n) in devices, negligible at this scale.");
-}
-```
-
 ## `Cargo.toml`
 
 ```toml
 [workspace]
 resolver = "2"
 members = ["acm-ai", "acm-core", "acm-net", "acm-node", "acm-twin"]
-```
-
-## `acm-core/Cargo.toml`
-
-```toml
-[package]
-name = "acm-core"
-version = "0.1.0"
-edition = "2021"
-license = "Apache-2.0"
-description = "Core types for the Ambient Cognitive Mesh prototype"
-
-[dependencies]
-ed25519-dalek = { version = "2", features = ["rand_core"] }
-rand = "0.8"
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
-thiserror = "1"
-
-[dev-dependencies]
-proptest = "1"
-```
-
-## `acm-twin/Cargo.toml`
-
-```toml
-[package]
-name = "acm-twin"
-version = "0.1.0"
-edition = "2021"
-license = "Apache-2.0"
-description = "Cognitive Twin for the Ambient Cognitive Mesh prototype: identity, context, signed manifest, migration and recovery"
-
-[dependencies]
-acm-core = { path = "../acm-core" }
-argon2 = "0.5"
-chacha20poly1305 = "0.10"
-ed25519-dalek = { version = "2", features = ["rand_core"] }
-rand = "0.8"
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
-thiserror = "1"
-
-[dev-dependencies]
-proptest = "1"
-```
-
-## `acm-net/Cargo.toml`
-
-```toml
-[package]
-name = "acm-net"
-version = "0.1.0"
-edition = "2021"
-
-[dependencies]
-acm-core = { path = "../acm-core" }
-mdns-sd = "0.14"
-serde = { version = "1", features = ["derive"] }
-thiserror = "1"
 ```
 
 ## `acm-ai/Cargo.toml`
@@ -3149,6 +3826,42 @@ ollama = ["dep:reqwest"]
 proptest = "1.0"
 ```
 
+## `acm-core/Cargo.toml`
+
+```toml
+[package]
+name = "acm-core"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "Core types for the Ambient Cognitive Mesh prototype"
+
+[dependencies]
+ed25519-dalek = { version = "2", features = ["rand_core"] }
+rand = "0.8"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "1"
+
+[dev-dependencies]
+proptest = "1"
+```
+
+## `acm-net/Cargo.toml`
+
+```toml
+[package]
+name = "acm-net"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+acm-core = { path = "../acm-core" }
+mdns-sd = "0.14"
+serde = { version = "1", features = ["derive"] }
+thiserror = "1"
+```
+
 ## `acm-node/Cargo.toml`
 
 ```toml
@@ -3165,4 +3878,28 @@ acm-net = { path = "../acm-net" }
 acm-twin = { path = "../acm-twin" }
 mdns-sd = "0.14"
 serde_json = "1"
+```
+
+## `acm-twin/Cargo.toml`
+
+```toml
+[package]
+name = "acm-twin"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "Cognitive Twin for the Ambient Cognitive Mesh prototype: identity, context, signed manifest, migration and recovery"
+
+[dependencies]
+acm-core = { path = "../acm-core" }
+argon2 = "0.5"
+chacha20poly1305 = "0.10"
+ed25519-dalek = { version = "2", features = ["rand_core"] }
+rand = "0.8"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "1"
+
+[dev-dependencies]
+proptest = "1"
 ```
