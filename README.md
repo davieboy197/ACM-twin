@@ -93,7 +93,9 @@ everything checkable in this repo. See `THINK_TANK.md` for five
 next projects that build on this one — Twin Memory, Mesh LLM
 Private Edition, Home Mesh Storage, a Twin Skill, and a Dormant
 Harvester — each with its problem, narrow first slice, and hard
-part. See `INTEGRATION.md` for what
+part. `FULL_CODE.md` is the whole Rust code in one copy-paste
+file — all 15 source files plus the `Cargo.toml` files, with the
+path for each one. See `INTEGRATION.md` for what
 was borrowed from other projects (OpenDrop / TentaFlow pairing,
 exo mDNS discovery, colorful encrypted export, candle-fl / Burn /
 Flower for Phase 2) and what is still original. CI runs fmt, clippy, tests,

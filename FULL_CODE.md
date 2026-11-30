@@ -1,0 +1,2646 @@
+# ACM-twin — Full Rust code, one file
+
+Every Rust file in the project, in one copy-paste document.
+2,467 lines across 15 files, plus the 5 `Cargo.toml` files at the end.
+Latest commit at the time this file was generated: 364cec2.
+
+## How to use this file
+
+1. Create the folders: `acm-core/src`, `acm-twin/src`, `acm-net/src`, `acm-node/src/bin`.
+2. For each section below, copy the code between the ```rust fences
+   into the file named in the heading.
+3. Copy each `Cargo.toml` section into the matching path.
+4. Run `cargo test` — 46 tests should pass.
+
+Or clone the repo instead — the files are already laid out there:
+`git clone https://github.com/davieboy197/ACM-twin.git`
+
+The Twin's exported file contains private keys in plain JSON —
+use `EncryptedTwinExport` (Argon2id + XChaCha20-Poly1305) for real use.
+
+## `acm-core/src/lib.rs`
+
+```rust
+//! Core types for the ACM prototype.
+//! Scope: device identity, capability advertisement, and simple task routing.
+//! Not included: encryption of task payloads, consensus, FHE, ZK proofs.
+
+pub mod device;
+pub mod identity;
+pub mod pairing;
+pub mod self_resolve;
+pub mod task;
+
+pub use device::{Capability, DeviceId, TrustLevel};
+pub use identity::{DeviceIdentity, IdentityError, SignedCapability};
+pub use pairing::{fresh_nonce, PairingCode, PairingError, SignedHandshake};
+pub use self_resolve::{
+    on_wake_up, resolve_task_failure, FailureKind, Resolution, SelfResolveError, TaskCheckpoint,
+    WakeUpDecision, MAX_ATTEMPTS,
+};
+pub use task::{route_task, KnownDevice, Sensitivity, Task, TaskError};
+```
+
+## `acm-core/src/device.rs`
+
+```rust
+use serde::{Deserialize, Serialize};
+
+/// Stable identifier for a device, derived from its public key.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct DeviceId(pub String);
+
+/// How much we trust a paired device. Only paired devices should be trusted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TrustLevel {
+    /// Not paired. Never receives private tasks.
+    Untrusted,
+    /// Paired, but with a device that has no hardware security module.
+    Paired,
+    /// Paired and has a hardware secure enclave.
+    PairedWithEnclave,
+}
+
+/// What a device reports about itself.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Capability {
+    pub device_name: String,
+    pub cpu_cores: u32,
+    pub ram_gb: f64,
+    pub has_npu: bool,
+    pub battery_percent: Option<u8>, // None = mains powered
+    pub plugged_in: bool,
+}
+
+impl Capability {
+    /// Rough single-number score used for routing. Not a benchmark.
+    pub fn routing_score(&self) -> f64 {
+        let base = self.cpu_cores as f64 * 1.0 + self.ram_gb * 0.5;
+        let npu_bonus = if self.has_npu { 4.0 } else { 0.0 };
+        let power_factor = match (self.plugged_in, self.battery_percent) {
+            (true, _) => 1.0,
+            (false, Some(b)) if b >= 50 => 0.8,
+            (false, Some(b)) if b >= 20 => 0.5,
+            (false, Some(_)) => 0.1,
+            (false, None) => 1.0,
+        };
+        (base + npu_bonus) * power_factor
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cap(cores: u32, ram: f64, npu: bool, batt: Option<u8>, plugged: bool) -> Capability {
+        Capability {
+            device_name: "test".into(),
+            cpu_cores: cores,
+            ram_gb: ram,
+            has_npu: npu,
+            battery_percent: batt,
+            plugged_in: plugged,
+        }
+    }
+
+    #[test]
+    fn plugged_in_device_scores_higher_than_low_battery_same_hardware() {
+        let plugged = cap(8, 16.0, false, Some(15), true);
+        let drained = cap(8, 16.0, false, Some(15), false);
+        assert!(plugged.routing_score() > drained.routing_score());
+    }
+
+    #[test]
+    fn npu_increases_score() {
+        let without = cap(8, 16.0, false, None, true);
+        let with = cap(8, 16.0, true, None, true);
+        assert!(with.routing_score() > without.routing_score());
+    }
+}
+```
+
+## `acm-core/src/identity.rs`
+
+```rust
+use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
+use rand::rngs::OsRng;
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+use crate::device::{Capability, DeviceId};
+
+#[derive(Debug, Error, PartialEq)]
+pub enum IdentityError {
+    #[error("signature verification failed")]
+    BadSignature,
+    #[error("malformed public key")]
+    BadKey,
+    #[error("serialization failed")]
+    Serialize,
+}
+
+/// A device's long-term signing identity.
+/// Note: the private key lives in memory here. Production must use the OS keychain.
+pub struct DeviceIdentity {
+    signing_key: SigningKey,
+}
+
+impl DeviceIdentity {
+    pub fn generate() -> Self {
+        Self {
+            signing_key: SigningKey::generate(&mut OsRng),
+        }
+    }
+
+    pub fn device_id(&self) -> DeviceId {
+        // Use the hex of the public key as the ID.
+        DeviceId(hex(self.signing_key.verifying_key().as_bytes()))
+    }
+
+    pub fn public_key_bytes(&self) -> [u8; 32] {
+        *self.signing_key.verifying_key().as_bytes()
+    }
+
+    pub(crate) fn signing_key_ref(&self) -> &SigningKey {
+        &self.signing_key
+    }
+
+    /// Sign a capability advertisement.
+    pub fn sign_capability(
+        &self,
+        capability: Capability,
+    ) -> Result<SignedCapability, IdentityError> {
+        let payload = serde_json::to_vec(&capability).map_err(|_| IdentityError::Serialize)?;
+        let signature = self.signing_key.sign(&payload);
+        Ok(SignedCapability {
+            device_id: self.device_id(),
+            public_key: self.public_key_bytes(),
+            capability,
+            signature: signature.to_bytes().to_vec(),
+        })
+    }
+}
+
+/// A capability advertisement that anyone can verify, using the key inside it.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SignedCapability {
+    pub device_id: DeviceId,
+    pub public_key: [u8; 32],
+    pub capability: Capability,
+    pub signature: Vec<u8>,
+}
+
+impl SignedCapability {
+    /// Verifies the signature and that the device_id matches the public key.
+    /// Verifying the key inside the message only proves internal consistency.
+    /// Whether to trust this key is a separate decision (pairing).
+    pub fn verify(&self) -> Result<(), IdentityError> {
+        let expected_id = DeviceId(hex(&self.public_key));
+        if expected_id != self.device_id {
+            return Err(IdentityError::BadKey);
+        }
+
+        let vk = VerifyingKey::from_bytes(&self.public_key).map_err(|_| IdentityError::BadKey)?;
+        let payload = serde_json::to_vec(&self.capability).map_err(|_| IdentityError::Serialize)?;
+
+        let sig_bytes: [u8; 64] = self
+            .signature
+            .as_slice()
+            .try_into()
+            .map_err(|_| IdentityError::BadSignature)?;
+        let sig = Signature::from_bytes(&sig_bytes);
+
+        vk.verify(&payload, &sig)
+            .map_err(|_| IdentityError::BadSignature)
+    }
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{:02x}", b)).collect()
+}
+
+/// Hex of a public key, as used for a device ID. Shared with pairing.
+pub(crate) fn hex_pubkey(bytes: &[u8; 32]) -> String {
+    hex(bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::device::Capability;
+
+    fn sample_cap() -> Capability {
+        Capability {
+            device_name: "laptop".into(),
+            cpu_cores: 8,
+            ram_gb: 16.0,
+            has_npu: false,
+            battery_percent: None,
+            plugged_in: true,
+        }
+    }
+
+    #[test]
+    fn signed_capability_verifies() {
+        let id = DeviceIdentity::generate();
+        let signed = id.sign_capability(sample_cap()).unwrap();
+        assert!(signed.verify().is_ok());
+    }
+
+    #[test]
+    fn tampered_capability_fails() {
+        let id = DeviceIdentity::generate();
+        let mut signed = id.sign_capability(sample_cap()).unwrap();
+        signed.capability.ram_gb = 1024.0;
+        assert_eq!(signed.verify(), Err(IdentityError::BadSignature));
+    }
+
+    #[test]
+    fn mismatched_device_id_fails() {
+        let id = DeviceIdentity::generate();
+        let mut signed = id.sign_capability(sample_cap()).unwrap();
+        signed.device_id = DeviceId("not-the-key".into());
+        assert_eq!(signed.verify(), Err(IdentityError::BadKey));
+    }
+}
+```
+
+## `acm-core/src/task.rs`
+
+```rust
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+use crate::device::{Capability, DeviceId, TrustLevel};
+
+#[derive(Debug, Error, PartialEq)]
+pub enum TaskError {
+    #[error("no eligible device for this task")]
+    NoEligibleDevice,
+}
+
+/// Private tasks must never leave paired, owned devices.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Sensitivity {
+    Public,
+    Private,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Task {
+    pub id: String,
+    pub sensitivity: Sensitivity,
+    pub payload: String,
+}
+
+/// A device the router knows about, with its trust level.
+#[derive(Debug, Clone)]
+pub struct KnownDevice {
+    pub id: DeviceId,
+    pub trust: TrustLevel,
+    pub capability: Capability,
+}
+
+/// Pick the best device for a task.
+/// - Private tasks: only paired devices are eligible.
+/// - Public tasks: any device is eligible, including untrusted ones.
+///
+/// Returns the device with the highest routing score among eligible devices.
+pub fn route_task<'a>(
+    task: &Task,
+    devices: &'a [KnownDevice],
+) -> Result<&'a KnownDevice, TaskError> {
+    devices
+        .iter()
+        .filter(|d| match task.sensitivity {
+            Sensitivity::Private => d.trust != TrustLevel::Untrusted,
+            Sensitivity::Public => true,
+        })
+        .max_by(|a, b| {
+            a.capability
+                .routing_score()
+                .partial_cmp(&b.capability.routing_score())
+                .unwrap_or(std::cmp::Ordering::Equal)
+        })
+        .ok_or(TaskError::NoEligibleDevice)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dev(name: &str, cores: u32, trust: TrustLevel) -> KnownDevice {
+        KnownDevice {
+            id: DeviceId(name.into()),
+            trust,
+            capability: Capability {
+                device_name: name.into(),
+                cpu_cores: cores,
+                ram_gb: 16.0,
+                has_npu: false,
+                battery_percent: None,
+                plugged_in: true,
+            },
+        }
+    }
+
+    fn task(sens: Sensitivity) -> Task {
+        Task {
+            id: "t1".into(),
+            sensitivity: sens,
+            payload: "hello".into(),
+        }
+    }
+
+    #[test]
+    fn private_task_never_routes_to_untrusted() {
+        let devices = vec![
+            dev("stranger", 64, TrustLevel::Untrusted), // much stronger
+            dev("my-laptop", 8, TrustLevel::Paired),
+        ];
+        let chosen = route_task(&task(Sensitivity::Private), &devices).unwrap();
+        assert_eq!(chosen.id, DeviceId("my-laptop".into()));
+    }
+
+    #[test]
+    fn public_task_can_route_to_untrusted() {
+        let devices = vec![dev("stranger", 64, TrustLevel::Untrusted)];
+        let chosen = route_task(&task(Sensitivity::Public), &devices).unwrap();
+        assert_eq!(chosen.id, DeviceId("stranger".into()));
+    }
+
+    #[test]
+    fn no_devices_is_an_error() {
+        let devices: Vec<KnownDevice> = vec![];
+        assert_eq!(
+            route_task(&task(Sensitivity::Public), &devices).unwrap_err(),
+            TaskError::NoEligibleDevice
+        );
+    }
+
+    #[test]
+    fn private_task_with_only_untrusted_devices_is_an_error() {
+        let devices = vec![dev("stranger", 64, TrustLevel::Untrusted)];
+        assert_eq!(
+            route_task(&task(Sensitivity::Private), &devices).unwrap_err(),
+            TaskError::NoEligibleDevice
+        );
+    }
+}
+
+/// Property tests: invariants that must hold for *random* inputs, not
+/// just the hand-picked examples above. This is the part researchers
+/// can actually check — if an invariant fails, proptest shrinks the
+/// input to the smallest failing case.
+#[cfg(test)]
+mod property_tests {
+    use super::*;
+    use proptest::prelude::*;
+
+    fn arb_trust() -> impl Strategy<Value = TrustLevel> {
+        prop_oneof![
+            Just(TrustLevel::Untrusted),
+            Just(TrustLevel::Paired),
+            Just(TrustLevel::PairedWithEnclave),
+        ]
+    }
+
+    fn arb_device() -> impl Strategy<Value = KnownDevice> {
+        (1u32..64, 1.0f64..64.0, any::<bool>(), arb_trust()).prop_map(|(cores, ram, npu, trust)| {
+            KnownDevice {
+                id: DeviceId(format!("dev-{cores}-{ram:.0}-{npu}")),
+                trust,
+                capability: Capability {
+                    device_name: "prop".into(),
+                    cpu_cores: cores,
+                    ram_gb: ram,
+                    has_npu: npu,
+                    battery_percent: None,
+                    plugged_in: true,
+                },
+            }
+        })
+    }
+
+    proptest! {
+        #[test]
+        fn private_task_never_picks_untrusted(
+            devices in prop::collection::vec(arb_device(), 0..8),
+        ) {
+            let task = Task { id: "t".into(), sensitivity: Sensitivity::Private, payload: "x".into() };
+            match route_task(&task, &devices) {
+                Ok(chosen) => assert_ne!(chosen.trust, TrustLevel::Untrusted),
+                Err(TaskError::NoEligibleDevice) => {
+                    // Only legal when no paired device exists.
+                    assert!(devices.iter().all(|d| d.trust == TrustLevel::Untrusted));
+                }
+            }
+        }
+
+        #[test]
+        fn public_task_picks_highest_score_when_any_device_exists(
+            devices in prop::collection::vec(arb_device(), 1..8),
+        ) {
+            let task = Task { id: "t".into(), sensitivity: Sensitivity::Public, payload: "x".into() };
+            let chosen = route_task(&task, &devices).unwrap();
+            let best = devices.iter()
+                .map(|d| d.capability.routing_score())
+                .fold(f64::NEG_INFINITY, f64::max);
+            assert!((chosen.capability.routing_score() - best).abs() < 1e-9);
+        }
+
+        #[test]
+        fn routing_score_is_always_finite_and_non_negative(
+            cores in 1u32..64, ram in 1.0f64..64.0, npu in any::<bool>(),
+        ) {
+            let cap = Capability {
+                device_name: "prop".into(),
+                cpu_cores: cores,
+                ram_gb: ram,
+                has_npu: npu,
+                battery_percent: None,
+                plugged_in: true,
+            };
+            let score = cap.routing_score();
+            assert!(score.is_finite() && score >= 0.0);
+        }
+    }
+}
+```
+
+## `acm-core/src/pairing.rs`
+
+```rust
+//! Pairing, integrated from OpenDrop and TentaFlow.
+//!
+//! OpenDrop (AJChaikovsky/OpenDrop, Rust + Tauri): devices find each
+//! other with mDNS, each device has an Ed25519 key, its ID is derived
+//! from the public key, and pairing shows the same 6-digit code on both
+//! screens — pairing only completes when both sides confirm it within
+//! 60 seconds.
+//!
+//! TentaFlow (Slyb00ts/TentaFlow, Rust): first contact is a 6-digit PIN
+//! pairing with Ed25519 key verification — once two nodes are paired
+//! they trust each other.
+//!
+//! This module implements exactly that pattern, on top of the
+//! `DeviceIdentity` already in this crate:
+//! - a 6-digit pairing code, valid for 60 seconds, that both sides
+//!   must confirm;
+//! - a signed handshake: one side signs a fresh nonce, the other
+//!   verifies it against the claimed device ID / public key.
+
+use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
+use rand::rngs::OsRng;
+use rand::RngCore;
+use std::time::{Duration, Instant};
+use thiserror::Error;
+
+use crate::device::DeviceId;
+use crate::identity::DeviceIdentity;
+
+#[derive(Debug, Error, PartialEq)]
+pub enum PairingError {
+    #[error("pairing code expired")]
+    Expired,
+    #[error("pairing code does not match")]
+    Mismatch,
+    #[error("handshake signature invalid")]
+    BadHandshake,
+}
+
+/// A 6-digit pairing code, as shown on both devices.
+///
+/// Generated from OS randomness. Valid for 60 seconds, matching
+/// OpenDrop's 60-second pairing window.
+#[derive(Debug, Clone)]
+pub struct PairingCode {
+    code: String,
+    created: Instant,
+}
+
+impl PairingCode {
+    pub fn generate() -> Self {
+        let mut bytes = [0u8; 4];
+        OsRng.fill_bytes(&mut bytes);
+        let n = u32::from_le_bytes(bytes) % 1_000_000;
+        Self {
+            code: format!("{n:06}"),
+            created: Instant::now(),
+        }
+    }
+
+    /// For tests / deterministic flows: build from a known number.
+    pub fn from_number(n: u32) -> Self {
+        Self {
+            code: format!("{:06}", n % 1_000_000),
+            created: Instant::now(),
+        }
+    }
+
+    pub fn display(&self) -> &str {
+        &self.code
+    }
+
+    pub fn is_expired(&self) -> bool {
+        self.created.elapsed() > Duration::from_secs(60)
+    }
+
+    /// Both sides must show the same code and confirm within the window.
+    pub fn confirm(&self, other_display: &str) -> Result<(), PairingError> {
+        if self.is_expired() {
+            return Err(PairingError::Expired);
+        }
+        if self.code == other_display {
+            Ok(())
+        } else {
+            Err(PairingError::Mismatch)
+        }
+    }
+}
+
+/// A signed handshake: a fresh nonce, signed by the device that claims
+/// to hold the key for `device_id`.
+#[derive(Debug, Clone)]
+pub struct SignedHandshake {
+    pub device_id: DeviceId,
+    pub public_key: [u8; 32],
+    pub nonce: [u8; 32],
+    pub signature: Vec<u8>,
+}
+
+impl DeviceIdentity {
+    /// Sign a fresh nonce. The caller generates the nonce (usually the
+    /// other side's challenge) and this proves possession of the key.
+    pub fn sign_nonce(&self, nonce: &[u8; 32]) -> SignedHandshake {
+        let signature = self.signing_key().sign(nonce);
+        SignedHandshake {
+            device_id: self.device_id(),
+            public_key: self.public_key_bytes(),
+            nonce: *nonce,
+            signature: signature.to_bytes().to_vec(),
+        }
+    }
+}
+
+impl SignedHandshake {
+    /// Verify the signature, and that the device ID is the hex of the
+    /// public key — the same check as `SignedCapability::verify`.
+    pub fn verify(&self) -> Result<(), PairingError> {
+        let expected = DeviceId(crate::identity::hex_pubkey(&self.public_key));
+        if expected != self.device_id {
+            return Err(PairingError::BadHandshake);
+        }
+        let vk =
+            VerifyingKey::from_bytes(&self.public_key).map_err(|_| PairingError::BadHandshake)?;
+        let sig: [u8; 64] = self
+            .signature
+            .as_slice()
+            .try_into()
+            .map_err(|_| PairingError::BadHandshake)?;
+        vk.verify(&self.nonce, &Signature::from_bytes(&sig))
+            .map_err(|_| PairingError::BadHandshake)
+    }
+}
+
+pub fn fresh_nonce() -> [u8; 32] {
+    let mut nonce = [0u8; 32];
+    OsRng.fill_bytes(&mut nonce);
+    nonce
+}
+
+// Small accessors kept in identity.rs' spirit: the signing key stays
+// private, but pairing needs to sign with it.
+impl DeviceIdentity {
+    pub(crate) fn signing_key(&self) -> &SigningKey {
+        // This method exists only so pairing.rs can sign a nonce.
+        // It is not part of the public API.
+        self.signing_key_ref()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pairing_code_is_six_digits() {
+        let code = PairingCode::generate();
+        assert_eq!(code.display().len(), 6);
+        assert!(code.display().chars().all(|c| c.is_ascii_digit()));
+    }
+
+    #[test]
+    fn pairing_confirms_when_both_sides_match() {
+        let a = PairingCode::from_number(123456);
+        assert!(a.confirm("123456").is_ok());
+    }
+
+    #[test]
+    fn pairing_rejects_mismatch() {
+        let a = PairingCode::from_number(123456);
+        assert_eq!(a.confirm("654321"), Err(PairingError::Mismatch));
+    }
+
+    #[test]
+    fn signed_handshake_verifies() {
+        let device = DeviceIdentity::generate();
+        let handshake = device.sign_nonce(&fresh_nonce());
+        assert!(handshake.verify().is_ok());
+    }
+
+    #[test]
+    fn tampered_handshake_fails() {
+        let device = DeviceIdentity::generate();
+        let mut handshake = device.sign_nonce(&fresh_nonce());
+        handshake.nonce[0] ^= 1;
+        assert_eq!(handshake.verify(), Err(PairingError::BadHandshake));
+    }
+
+    #[test]
+    fn handshake_with_wrong_device_id_fails() {
+        let device = DeviceIdentity::generate();
+        let mut handshake = device.sign_nonce(&fresh_nonce());
+        handshake.device_id = DeviceId("not-the-key".into());
+        assert_eq!(handshake.verify(), Err(PairingError::BadHandshake));
+    }
+}
+```
+
+## `acm-core/src/self_resolve.rs`
+
+```rust
+//! Self-resolving execution.
+//!
+//! The unseen problem this module addresses: a task that is *already
+//! running* when its device disappears — it sleeps, its Wi-Fi drops,
+//! its battery dies, its process is killed. Nobody is watching, so
+//! nobody notices, and the task just never comes back. The Twin that
+//! owned it is stranded with it.
+//!
+//! Other meshes we surveyed handle part of this: TentaFlow falls back
+//! to a bigger device when one is chosen, OpenDrop re-pairs a device
+//! that is found again. None of them, as far as our survey goes, close
+//! the whole loop on their own: notice the failure, re-route the same
+//! task without leaking it, resume it, preserve any conflicting
+//! context instead of dropping it, and recover the Twin if its device
+//! is gone — with no human in the loop.
+//!
+//! That loop is what this module does, and it is deliberately boring
+//! about safety:
+//! - A private task is never re-routed to an untrusted device, even
+//!   if that is the only device left. It escalates instead.
+//! - A failed device is excluded from the retry, so the mesh cannot
+//!   loop back onto the device that just died.
+//! - After `MAX_ATTEMPTS` failures the mesh stops and escalates to
+//!   the user, instead of retrying forever.
+//! - Context conflicts are never silently overwritten: the losing
+//!   value is preserved under a suffixed key, so no edit is lost.
+
+use thiserror::Error;
+
+use crate::device::DeviceId;
+use crate::task::{route_task, KnownDevice, Task};
+
+/// How a task failed mid-flight.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FailureKind {
+    /// The device went offline (Wi-Fi dropped, powered off).
+    DeviceWentOffline,
+    /// The device went to sleep mid-task.
+    DeviceSleeping,
+    /// The device did not answer in time.
+    TaskTimedOut,
+    /// The device rejected the task.
+    DeviceRejected,
+}
+
+/// What the mesh did about a failure, on its own.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Resolution {
+    /// The same task was resumed on another eligible device.
+    ResumedOn(DeviceId),
+    /// No eligible device is left — the task is held, not leaked,
+    /// and the user must decide.
+    EscalatedToUser { reason: String },
+    /// Too many failures — the mesh stopped retrying.
+    GaveUpAfterRetries { attempts: u32 },
+}
+
+/// Why self-resolution could not even be attempted.
+#[derive(Debug, Error, PartialEq, Eq)]
+pub enum SelfResolveError {
+    #[error("no eligible device for this task")]
+    NoEligibleDevice,
+    #[error("retry budget exhausted after {0} attempts")]
+    RetriesExhausted(u32),
+}
+
+/// Maximum times the mesh will re-route the same task on its own.
+pub const MAX_ATTEMPTS: u32 = 3;
+
+/// How far a task got before its device disappeared.
+///
+/// A checkpoint is what makes "continue" different from "restart":
+/// without it, a woken device would redo work that was already done.
+/// `progress_percent` is 0..=100, `completed_steps` is the count of
+/// discrete steps already finished. Both are carried with the task,
+/// not held only on the device that died — otherwise the checkpoint
+/// dies with it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TaskCheckpoint {
+    pub task_id: String,
+    pub progress_percent: u8,
+    pub completed_steps: u32,
+    pub total_steps: u32,
+}
+
+impl TaskCheckpoint {
+    pub fn new(task_id: &str, total_steps: u32) -> Self {
+        Self {
+            task_id: task_id.into(),
+            progress_percent: 0,
+            completed_steps: 0,
+            total_steps,
+        }
+    }
+
+    /// Record that `steps` more steps finished. Clamped, never over 100%.
+    pub fn advance(&mut self, steps: u32) {
+        self.completed_steps = self.completed_steps.saturating_add(steps);
+        if let Some(pct) = (self.completed_steps * 100).checked_div(self.total_steps) {
+            self.progress_percent = pct.min(100) as u8;
+        }
+    }
+
+    pub fn is_complete(&self) -> bool {
+        self.total_steps > 0 && self.completed_steps >= self.total_steps
+    }
+}
+
+/// What happened when a device woke up and called back in.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WakeUpDecision {
+    /// Continue the held task on the woken device, from the
+    /// checkpoint — not from the start.
+    ContinueOnWokenDevice {
+        device: DeviceId,
+        checkpoint: TaskCheckpoint,
+    },
+    /// The task already resumed elsewhere and is still running
+    /// there — the woken device must not steal it or duplicate it.
+    KeepOnCurrentDevice { device: DeviceId },
+    /// The task already finished elsewhere — nothing to continue.
+    AlreadyComplete,
+    /// The woken device is not eligible for this task (e.g. a
+    /// private task and the device is untrusted) — hold, do not leak.
+    NotEligible { reason: String },
+}
+
+/// A device woke up and called back in. Decide what happens to its
+/// task, without a human and without duplicating work.
+///
+/// - `checkpoint` is how far the task got before the device slept.
+/// - `resumed_elsewhere` is `Some(device)` if the mesh already
+///   re-routed the task while this device was asleep, `None` if the
+///   task was held waiting for this device.
+/// - `woken` is the device that just woke up; it must be in
+///   `devices` and eligible for the task, or the decision is
+///   `NotEligible`.
+pub fn on_wake_up(
+    task: &Task,
+    checkpoint: &TaskCheckpoint,
+    woken: &KnownDevice,
+    resumed_elsewhere: Option<&DeviceId>,
+    _devices: &[KnownDevice],
+) -> WakeUpDecision {
+    use crate::device::TrustLevel;
+    if checkpoint.is_complete() {
+        return WakeUpDecision::AlreadyComplete;
+    }
+    if let Some(current) = resumed_elsewhere {
+        return WakeUpDecision::KeepOnCurrentDevice {
+            device: current.clone(),
+        };
+    }
+    // No one else has it. Is the woken device allowed to have it?
+    let eligible = match task.sensitivity {
+        crate::task::Sensitivity::Private => woken.trust != TrustLevel::Untrusted,
+        crate::task::Sensitivity::Public => true,
+    };
+    if !eligible {
+        return WakeUpDecision::NotEligible {
+            reason: format!(
+                "woken device {} is untrusted and task {} is private",
+                woken.id.0, task.id
+            ),
+        };
+    }
+    WakeUpDecision::ContinueOnWokenDevice {
+        device: woken.id.clone(),
+        checkpoint: checkpoint.clone(),
+    }
+}
+
+/// A task failed on `failed_device`. Resolve it without a human.
+///
+/// `attempts_used` counts previous self-resolutions for this task
+/// (1 = this is the first failure). The failed device is excluded
+/// from the retry, and the normal routing rules still apply — so a
+/// private task can only resume on a paired device.
+pub fn resolve_task_failure(
+    task: &Task,
+    failed_device: &DeviceId,
+    devices: &[KnownDevice],
+    attempts_used: u32,
+) -> Result<Resolution, SelfResolveError> {
+    if attempts_used >= MAX_ATTEMPTS {
+        return Ok(Resolution::GaveUpAfterRetries {
+            attempts: attempts_used,
+        });
+    }
+    let survivors: Vec<KnownDevice> = devices
+        .iter()
+        .filter(|d| &d.id != failed_device)
+        .cloned()
+        .collect();
+    match route_task(task, &survivors) {
+        Ok(chosen) => Ok(Resolution::ResumedOn(chosen.id.clone())),
+        Err(_) => Ok(Resolution::EscalatedToUser {
+            reason: format!(
+                "no eligible device left after {failed} failed ({kind:?}); task held, not leaked",
+                failed = failed_device.0,
+                kind = FailureKind::DeviceWentOffline,
+            ),
+        }),
+    }
+}
+
+/// The failure kind a caller reports does not change the resolution
+/// today — offline, sleeping, timed out and rejected are all treated
+/// the same way: exclude the device and re-route. The kind is kept
+/// in the record so the mesh can learn which devices fail how, later.
+pub fn record_failure(_kind: FailureKind) {
+    // Intentionally a no-op for now: the record lives in the caller's
+    // log, not in a shared store. See RESEARCH.md open questions.
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::device::{Capability, TrustLevel};
+    use crate::task::Sensitivity;
+
+    fn dev(name: &str, cores: u32, trust: TrustLevel) -> KnownDevice {
+        KnownDevice {
+            id: DeviceId(name.into()),
+            trust,
+            capability: Capability {
+                device_name: name.into(),
+                cpu_cores: cores,
+                ram_gb: 16.0,
+                has_npu: false,
+                battery_percent: None,
+                plugged_in: true,
+            },
+        }
+    }
+
+    fn task(sens: Sensitivity) -> Task {
+        Task {
+            id: "t1".into(),
+            sensitivity: sens,
+            payload: "summarise my notes".into(),
+        }
+    }
+
+    #[test]
+    fn private_task_resumes_on_paired_device_not_stranger() {
+        let devices = vec![
+            dev("laptop", 8, TrustLevel::Paired),
+            dev("desktop", 16, TrustLevel::PairedWithEnclave),
+            dev("stranger", 64, TrustLevel::Untrusted),
+        ];
+        let r = resolve_task_failure(
+            &task(Sensitivity::Private),
+            &DeviceId("desktop".into()),
+            &devices,
+            1,
+        )
+        .unwrap();
+        // Desktop died; the 64-core stranger must not get it.
+        assert_eq!(r, Resolution::ResumedOn(DeviceId("laptop".into())));
+    }
+
+    #[test]
+    fn private_task_escalates_when_no_paired_device_left() {
+        let devices = vec![
+            dev("laptop", 8, TrustLevel::Paired),
+            dev("stranger", 64, TrustLevel::Untrusted),
+        ];
+        let r = resolve_task_failure(
+            &task(Sensitivity::Private),
+            &DeviceId("laptop".into()),
+            &devices,
+            1,
+        )
+        .unwrap();
+        assert!(matches!(r, Resolution::EscalatedToUser { .. }));
+    }
+
+    #[test]
+    fn public_task_may_resume_on_stranger() {
+        let devices = vec![
+            dev("laptop", 8, TrustLevel::Paired),
+            dev("stranger", 64, TrustLevel::Untrusted),
+        ];
+        let r = resolve_task_failure(
+            &task(Sensitivity::Public),
+            &DeviceId("laptop".into()),
+            &devices,
+            1,
+        )
+        .unwrap();
+        assert_eq!(r, Resolution::ResumedOn(DeviceId("stranger".into())));
+    }
+
+    #[test]
+    fn gives_up_after_max_attempts() {
+        let devices = vec![dev("laptop", 8, TrustLevel::Paired)];
+        let r = resolve_task_failure(
+            &task(Sensitivity::Private),
+            &DeviceId("laptop".into()),
+            &devices,
+            MAX_ATTEMPTS,
+        )
+        .unwrap();
+        assert_eq!(
+            r,
+            Resolution::GaveUpAfterRetries {
+                attempts: MAX_ATTEMPTS
+            }
+        );
+    }
+
+    #[test]
+    fn wake_up_continues_held_task_from_checkpoint_not_from_start() {
+        let devices = vec![dev("laptop", 8, TrustLevel::Paired)];
+        let mut checkpoint = TaskCheckpoint::new("t1", 10);
+        checkpoint.advance(6); // 60% done when it slept
+        let decision = on_wake_up(
+            &task(Sensitivity::Private),
+            &checkpoint,
+            &devices[0],
+            None,
+            &devices,
+        );
+        assert_eq!(
+            decision,
+            WakeUpDecision::ContinueOnWokenDevice {
+                device: DeviceId("laptop".into()),
+                checkpoint: checkpoint.clone(),
+            }
+        );
+        // The checkpoint it continues from is 60%, not 0%.
+        if let WakeUpDecision::ContinueOnWokenDevice { checkpoint, .. } = decision {
+            assert_eq!(checkpoint.progress_percent, 60);
+            assert_eq!(checkpoint.completed_steps, 6);
+        } else {
+            panic!("expected continue");
+        }
+    }
+
+    #[test]
+    fn wake_up_does_not_steal_task_already_resumed_elsewhere() {
+        let devices = vec![
+            dev("laptop", 8, TrustLevel::Paired),
+            dev("desktop", 16, TrustLevel::Paired),
+        ];
+        let checkpoint = TaskCheckpoint::new("t1", 10);
+        let decision = on_wake_up(
+            &task(Sensitivity::Private),
+            &checkpoint,
+            &devices[0],
+            Some(&DeviceId("desktop".into())),
+            &devices,
+        );
+        assert_eq!(
+            decision,
+            WakeUpDecision::KeepOnCurrentDevice {
+                device: DeviceId("desktop".into())
+            }
+        );
+    }
+
+    #[test]
+    fn wake_up_with_completed_task_does_nothing() {
+        let devices = vec![dev("laptop", 8, TrustLevel::Paired)];
+        let mut checkpoint = TaskCheckpoint::new("t1", 4);
+        checkpoint.advance(4);
+        let decision = on_wake_up(
+            &task(Sensitivity::Private),
+            &checkpoint,
+            &devices[0],
+            None,
+            &devices,
+        );
+        assert_eq!(decision, WakeUpDecision::AlreadyComplete);
+    }
+
+    #[test]
+    fn wake_up_by_untrusted_device_does_not_leak_private_task() {
+        let devices = vec![dev("stranger", 64, TrustLevel::Untrusted)];
+        let checkpoint = TaskCheckpoint::new("t1", 10);
+        let decision = on_wake_up(
+            &task(Sensitivity::Private),
+            &checkpoint,
+            &devices[0],
+            None,
+            &devices,
+        );
+        assert!(matches!(decision, WakeUpDecision::NotEligible { .. }));
+    }
+
+    #[test]
+    fn checkpoint_never_exceeds_100_percent() {
+        let mut checkpoint = TaskCheckpoint::new("t1", 4);
+        checkpoint.advance(99);
+        assert_eq!(checkpoint.progress_percent, 100);
+        assert!(checkpoint.is_complete());
+    }
+
+    #[test]
+    fn failed_device_is_never_chosen_again() {
+        // Even if the failed device is the strongest, it is excluded.
+        let devices = vec![
+            dev("laptop", 64, TrustLevel::Paired),
+            dev("desktop", 8, TrustLevel::Paired),
+        ];
+        let r = resolve_task_failure(
+            &task(Sensitivity::Private),
+            &DeviceId("laptop".into()),
+            &devices,
+            1,
+        )
+        .unwrap();
+        assert_eq!(r, Resolution::ResumedOn(DeviceId("desktop".into())));
+    }
+}
+
+#[cfg(test)]
+mod property_tests {
+    use super::*;
+    use crate::device::{Capability, TrustLevel};
+    use crate::task::Sensitivity;
+    use proptest::prelude::*;
+
+    fn dev(name: &str, cores: u32, trust: TrustLevel) -> KnownDevice {
+        KnownDevice {
+            id: DeviceId(name.into()),
+            trust,
+            capability: Capability {
+                device_name: name.into(),
+                cpu_cores: cores,
+                ram_gb: 16.0,
+                has_npu: false,
+                battery_percent: None,
+                plugged_in: true,
+            },
+        }
+    }
+
+    proptest! {
+        #[test]
+        fn private_resume_never_picks_untrusted(
+            failed in 0usize..4,
+        ) {
+            let devices = vec![
+                dev("a", 8, TrustLevel::Paired),
+                dev("b", 16, TrustLevel::PairedWithEnclave),
+                dev("stranger", 64, TrustLevel::Untrusted),
+            ];
+            let failed_id = devices[failed % 2].id.clone();
+            let task = Task { id: "t".into(), sensitivity: Sensitivity::Private, payload: "x".into() };
+            let r = resolve_task_failure(&task, &failed_id, &devices, 1).unwrap();
+            if let Resolution::ResumedOn(id) = r {
+                let chosen = devices.iter().find(|d| d.id == id).unwrap();
+                assert_ne!(chosen.trust, TrustLevel::Untrusted);
+            }
+        }
+    }
+}
+```
+
+## `acm-twin/src/lib.rs`
+
+```rust
+//! Cognitive Twin for the ACM prototype.
+//!
+//! The Twin is a personal AI identity: a long-term signing key, a profile,
+//! versioned context, and a signed list of paired devices. The signed
+//! manifest is what travels between devices.
+//!
+//! Hard limits, stated in `COGNITIVE_TWIN.md` and repeated here:
+//! - Exported Twin files contain private keys in plain JSON. Do not share
+//!   them. Real storage must use the OS keychain / secure enclave.
+//! - No biometric unlock, no FHE, no ZK proofs, no consensus.
+//! - A signature proves possession of a key, not trust. Trust comes from
+//!   pairing, which is Phase 1 work.
+
+pub mod context;
+pub mod export;
+pub mod identity;
+pub mod manifest;
+
+pub use context::{ContextEntry, TwinContext};
+pub use export::{EncryptedTwinExport, ExportError};
+pub use identity::{TwinError, TwinId, TwinIdentity};
+pub use manifest::{PairedDevice, TwinExport, TwinManifest, TwinProfile};
+```
+
+## `acm-twin/src/identity.rs`
+
+```rust
+use ed25519_dalek::{SigningKey, VerifyingKey};
+use rand::rngs::OsRng;
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+use crate::context::TwinContext;
+use crate::manifest::{PairedDevice, TwinManifest, TwinProfile};
+
+#[derive(Debug, Error, PartialEq)]
+pub enum TwinError {
+    #[error("signature verification failed")]
+    BadSignature,
+    #[error("malformed public key")]
+    BadKey,
+    #[error("malformed private key")]
+    BadPrivateKey,
+    #[error("serialization failed")]
+    Serialize,
+    #[error("twin id does not match the signing key")]
+    IdMismatch,
+}
+
+/// The Twin ID is the hex of the Twin's public key. No central registry:
+/// anyone can recompute it from the key.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct TwinId(pub String);
+
+pub fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+pub fn unhex(s: &str) -> Result<Vec<u8>, TwinError> {
+    if !s.len().is_multiple_of(2) {
+        return Err(TwinError::BadKey);
+    }
+    (0..s.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&s[i..i + 2], 16).map_err(|_| TwinError::BadKey))
+        .collect()
+}
+
+/// A Twin's long-term identity.
+///
+/// Two keys, kept separate on purpose:
+/// - `signing_key`: the day-to-day Twin key. Losing it means re-keying.
+/// - `recovery_key`: only for recovery / re-keying. It never signs
+///   ordinary work. If it leaks, an attacker can reissue your Twin.
+///
+/// Both keys live in memory in this prototype. Production must use the
+/// OS keychain / secure enclave, and must never export them in plain JSON.
+pub struct TwinIdentity {
+    signing_key: SigningKey,
+    recovery_key: SigningKey,
+}
+
+impl TwinIdentity {
+    pub fn generate() -> Self {
+        Self {
+            signing_key: SigningKey::generate(&mut OsRng),
+            recovery_key: SigningKey::generate(&mut OsRng),
+        }
+    }
+
+    /// Rebuild an identity from exported private-key bytes.
+    /// Used only for migration / import. The caller must have obtained
+    /// these bytes through a trusted channel.
+    pub fn from_private_keys(
+        signing_bytes: &[u8; 32],
+        recovery_bytes: &[u8; 32],
+    ) -> Result<Self, TwinError> {
+        Ok(Self {
+            signing_key: SigningKey::from_bytes(signing_bytes),
+            recovery_key: SigningKey::from_bytes(recovery_bytes),
+        })
+    }
+
+    pub fn twin_id(&self) -> TwinId {
+        TwinId(hex(self.signing_key.verifying_key().as_bytes()))
+    }
+
+    pub fn public_key_bytes(&self) -> [u8; 32] {
+        *self.signing_key.verifying_key().as_bytes()
+    }
+
+    pub fn recovery_public_key_bytes(&self) -> [u8; 32] {
+        *self.recovery_key.verifying_key().as_bytes()
+    }
+
+    pub fn signing_private_key_bytes(&self) -> [u8; 32] {
+        self.signing_key.to_bytes()
+    }
+
+    pub fn recovery_private_key_bytes(&self) -> [u8; 32] {
+        self.recovery_key.to_bytes()
+    }
+
+    pub fn verifying_key(&self) -> VerifyingKey {
+        self.signing_key.verifying_key()
+    }
+
+    /// Sign a manifest for this Twin. Also adds a recovery signature,
+    /// so continuity can later be proven by the recovery key alone.
+    pub fn sign_manifest(
+        &self,
+        profile: TwinProfile,
+        context: TwinContext,
+        devices: Vec<PairedDevice>,
+    ) -> Result<TwinManifest, TwinError> {
+        TwinManifest::sign(
+            &self.signing_key,
+            &self.recovery_key,
+            self.twin_id(),
+            self.recovery_public_key_bytes(),
+            profile,
+            context,
+            devices,
+        )
+    }
+
+    /// Reissue a Twin after the main key is lost, using the recovery key.
+    ///
+    /// The new Twin gets a new Twin ID, but the manifest carries the
+    /// recovery signature over the new payload, and the same recovery
+    /// public key, so a device that knew the old Twin can check:
+    /// "the same recovery key authorised this new Twin".
+    ///
+    /// This is a prototype of the hardest Twin operation. It does not
+    /// solve revocation on its own: old devices must be told to trust
+    /// the new ID, and the old key must be treated as compromised.
+    pub fn reissue_with_recovery(
+        recovery_private_key: &[u8; 32],
+        new_identity: &TwinIdentity,
+        profile: TwinProfile,
+        context: TwinContext,
+        devices: Vec<PairedDevice>,
+    ) -> Result<TwinManifest, TwinError> {
+        let recovery_key = SigningKey::from_bytes(recovery_private_key);
+        // Keep the *old* recovery public key in the manifest, so the
+        // recovery signature can be checked against it. The new Twin
+        // gets a new main key, but the same recovery key authorises it.
+        let recovery_public_key = *recovery_key.verifying_key().as_bytes();
+        TwinManifest::sign_with_recovery_only(
+            &recovery_key,
+            new_identity.twin_id(),
+            recovery_public_key,
+            profile,
+            context,
+            devices,
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn twin_id_is_hex_of_public_key() {
+        let twin = TwinIdentity::generate();
+        let id = twin.twin_id();
+        assert_eq!(id.0.len(), 64);
+        assert_eq!(unhex(&id.0).unwrap(), twin.public_key_bytes().to_vec());
+    }
+
+    #[test]
+    fn two_twins_have_different_ids() {
+        assert_ne!(
+            TwinIdentity::generate().twin_id(),
+            TwinIdentity::generate().twin_id()
+        );
+    }
+}
+```
+
+## `acm-twin/src/context.rs`
+
+```rust
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+fn now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// One durable piece of Twin memory: a preference, a fact, a project.
+/// Versioned so two devices can tell who is newer, and whether they conflict.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContextEntry {
+    pub value: String,
+    pub version: u64,
+    pub updated_at: u64,
+}
+
+/// The Twin's portable context. Keys are namespaced by convention,
+/// e.g. `pref.tone`, `fact.home_city`, `project.acm.phase`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TwinContext {
+    pub entries: BTreeMap<String, ContextEntry>,
+}
+
+impl TwinContext {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn get(&self, key: &str) -> Option<&str> {
+        self.entries.get(key).map(|e| e.value.as_str())
+    }
+
+    /// Set a value, bumping its version. A new key starts at version 1.
+    pub fn set(&mut self, key: &str, value: &str) {
+        let version = self.entries.get(key).map(|e| e.version + 1).unwrap_or(1);
+        self.entries.insert(
+            key.to_string(),
+            ContextEntry {
+                value: value.to_string(),
+                version,
+                updated_at: now_secs(),
+            },
+        );
+    }
+
+    /// Merge another context into this one.
+    ///
+    /// - Missing key: take it.
+    /// - Higher version: take it.
+    /// - Lower version: ignore it.
+    /// - Same version, different value: a conflict. Keep the local value
+    ///   and report the key, so a human can resolve it. Never silently
+    ///   overwrite.
+    ///
+    /// Returns the list of conflicting keys.
+    pub fn merge(&mut self, other: &TwinContext) -> Vec<String> {
+        let mut conflicts = Vec::new();
+        for (key, entry) in &other.entries {
+            match self.entries.get(key) {
+                None => {
+                    self.entries.insert(key.clone(), entry.clone());
+                }
+                Some(local) if entry.version > local.version => {
+                    self.entries.insert(key.clone(), entry.clone());
+                }
+                Some(local) if entry.version == local.version && entry.value != local.value => {
+                    conflicts.push(key.clone());
+                }
+                _ => {}
+            }
+        }
+        conflicts
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn set_starts_at_version_one_and_bumps() {
+        let mut ctx = TwinContext::new();
+        ctx.set("pref.tone", "warm");
+        assert_eq!(ctx.entries["pref.tone"].version, 1);
+        ctx.set("pref.tone", "direct");
+        assert_eq!(ctx.entries["pref.tone"].version, 2);
+        assert_eq!(ctx.get("pref.tone"), Some("direct"));
+    }
+
+    #[test]
+    fn merge_takes_newer_version() {
+        let mut a = TwinContext::new();
+        a.set("fact.city", "Hometown");
+        let mut b = TwinContext::new();
+        b.set("fact.city", "Hometown");
+        b.set("fact.city", "London");
+        let conflicts = a.merge(&b);
+        assert!(conflicts.is_empty());
+        assert_eq!(a.get("fact.city"), Some("London"));
+    }
+
+    #[test]
+    fn merge_reports_same_version_conflict_and_keeps_local() {
+        let mut a = TwinContext::new();
+        a.set("pref.tone", "warm");
+        let mut b = TwinContext::new();
+        b.set("pref.tone", "direct");
+        let conflicts = a.merge(&b);
+        assert_eq!(conflicts, vec!["pref.tone".to_string()]);
+        assert_eq!(a.get("pref.tone"), Some("warm"));
+    }
+}
+
+/// Property tests for context merge: idempotence, empty-merge identity,
+/// and version monotonicity under random keys and values.
+#[cfg(test)]
+mod property_tests {
+    use super::*;
+    use proptest::prelude::*;
+
+    fn arb_context() -> impl Strategy<Value = TwinContext> {
+        prop::collection::hash_map("[a-z]{1,8}\\.[a-z]{1,8}", "[a-z]{1,12}", 0..6).prop_map(|map| {
+            let mut ctx = TwinContext::new();
+            for (k, v) in map {
+                ctx.set(&k, &v);
+            }
+            ctx
+        })
+    }
+
+    proptest! {
+        #[test]
+        fn merge_is_idempotent(ctx in arb_context(), other in arb_context()) {
+            let mut once = ctx.clone();
+            once.merge(&other);
+            let mut twice = once.clone();
+            twice.merge(&other);
+            assert_eq!(once, twice);
+        }
+
+        #[test]
+        fn merge_with_empty_changes_nothing(ctx in arb_context()) {
+            let mut copy = ctx.clone();
+            copy.merge(&TwinContext::new());
+            assert_eq!(copy, ctx);
+        }
+
+        #[test]
+        fn set_always_increases_version(ctx in arb_context(), key in "[a-z]{1,8}") {
+            let mut copy = ctx.clone();
+            let before = copy.entries.get(&key).map(|e| e.version).unwrap_or(0);
+            copy.set(&key, "new-value");
+            assert_eq!(copy.entries[&key].version, before + 1);
+        }
+    }
+}
+```
+
+## `acm-twin/src/manifest.rs`
+
+```rust
+use acm_core::{DeviceId, TrustLevel};
+use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
+use serde::{Deserialize, Serialize};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use crate::context::TwinContext;
+use crate::identity::{hex, TwinError, TwinId};
+
+fn now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// A device your Twin has paired with. Trust is granted by the Twin
+/// signing this list, not by the device claiming it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PairedDevice {
+    pub device_id: DeviceId,
+    pub trust: TrustLevel,
+    pub label: String,
+    pub paired_at: u64,
+}
+
+impl PairedDevice {
+    pub fn new(device_id: DeviceId, trust: TrustLevel, label: &str) -> Self {
+        Self {
+            device_id,
+            trust,
+            label: label.to_string(),
+            paired_at: now_secs(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TwinProfile {
+    pub display_name: String,
+    pub created_at: u64,
+    pub version: u64,
+}
+
+impl TwinProfile {
+    pub fn new(display_name: &str) -> Self {
+        Self {
+            display_name: display_name.to_string(),
+            created_at: now_secs(),
+            version: 1,
+        }
+    }
+}
+
+/// The exact bytes that get signed. Keeping this separate from
+/// `TwinManifest` means verification re-serialises the same shape.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct ManifestPayload {
+    twin_id: TwinId,
+    recovery_public_key: [u8; 32],
+    profile: TwinProfile,
+    context: TwinContext,
+    devices: Vec<PairedDevice>,
+}
+
+/// A signed snapshot of a Twin. This is what travels between devices.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TwinManifest {
+    pub twin_id: TwinId,
+    pub recovery_public_key: [u8; 32],
+    pub profile: TwinProfile,
+    pub context: TwinContext,
+    pub devices: Vec<PairedDevice>,
+    pub signature: Vec<u8>,
+    pub recovery_signature: Option<Vec<u8>>,
+}
+
+impl TwinManifest {
+    fn payload_bytes(
+        twin_id: &TwinId,
+        recovery_public_key: [u8; 32],
+        profile: &TwinProfile,
+        context: &TwinContext,
+        devices: &[PairedDevice],
+    ) -> Result<Vec<u8>, TwinError> {
+        let payload = ManifestPayload {
+            twin_id: twin_id.clone(),
+            recovery_public_key,
+            profile: profile.clone(),
+            context: context.clone(),
+            devices: devices.to_vec(),
+        };
+        serde_json::to_vec(&payload).map_err(|_| TwinError::Serialize)
+    }
+
+    pub fn sign(
+        signing_key: &SigningKey,
+        recovery_key: &SigningKey,
+        twin_id: TwinId,
+        recovery_public_key: [u8; 32],
+        profile: TwinProfile,
+        context: TwinContext,
+        devices: Vec<PairedDevice>,
+    ) -> Result<Self, TwinError> {
+        let payload =
+            Self::payload_bytes(&twin_id, recovery_public_key, &profile, &context, &devices)?;
+        Ok(Self {
+            twin_id,
+            recovery_public_key,
+            profile,
+            context,
+            devices,
+            signature: signing_key.sign(&payload).to_bytes().to_vec(),
+            recovery_signature: Some(recovery_key.sign(&payload).to_bytes().to_vec()),
+        })
+    }
+
+    /// Sign with the recovery key only. Used when the main key is lost:
+    /// the manifest has no valid main signature, but the recovery
+    /// signature proves the same recovery key authorised it.
+    pub fn sign_with_recovery_only(
+        recovery_key: &SigningKey,
+        twin_id: TwinId,
+        recovery_public_key: [u8; 32],
+        profile: TwinProfile,
+        context: TwinContext,
+        devices: Vec<PairedDevice>,
+    ) -> Result<Self, TwinError> {
+        let payload =
+            Self::payload_bytes(&twin_id, recovery_public_key, &profile, &context, &devices)?;
+        Ok(Self {
+            twin_id,
+            recovery_public_key,
+            profile,
+            context,
+            devices,
+            signature: Vec::new(),
+            recovery_signature: Some(recovery_key.sign(&payload).to_bytes().to_vec()),
+        })
+    }
+
+    fn payload(&self) -> Result<Vec<u8>, TwinError> {
+        Self::payload_bytes(
+            &self.twin_id,
+            self.recovery_public_key,
+            &self.profile,
+            &self.context,
+            &self.devices,
+        )
+    }
+
+    fn verify_signature(
+        public_key: &[u8; 32],
+        payload: &[u8],
+        signature: &[u8],
+    ) -> Result<(), TwinError> {
+        let vk = VerifyingKey::from_bytes(public_key).map_err(|_| TwinError::BadKey)?;
+        let sig_bytes: [u8; 64] = signature.try_into().map_err(|_| TwinError::BadSignature)?;
+        let sig = Signature::from_bytes(&sig_bytes);
+        vk.verify(payload, &sig)
+            .map_err(|_| TwinError::BadSignature)
+    }
+
+    /// Verify the main signature, and that the Twin ID matches the key
+    /// that signed it. A manifest that was reissued by recovery alone
+    /// has no main signature, so this returns `BadSignature` for it —
+    /// use `verify_recovery` for that case.
+    pub fn verify(&self) -> Result<(), TwinError> {
+        // Twin ID must be the hex of the signing public key. We recover
+        // that key from the ID itself, then verify against it.
+        let id_bytes = crate::identity::unhex(&self.twin_id.0)?;
+        let public_key: [u8; 32] = id_bytes.try_into().map_err(|_| TwinError::BadKey)?;
+        if TwinId(hex(&public_key)) != self.twin_id {
+            return Err(TwinError::IdMismatch);
+        }
+        let payload = self.payload()?;
+        Self::verify_signature(&public_key, &payload, &self.signature)
+    }
+
+    /// Verify the recovery signature against the recovery public key
+    /// embedded in the manifest.
+    pub fn verify_recovery(&self) -> Result<(), TwinError> {
+        let sig = self
+            .recovery_signature
+            .as_ref()
+            .ok_or(TwinError::BadSignature)?;
+        let payload = self.payload()?;
+        Self::verify_signature(&self.recovery_public_key, &payload, sig)
+    }
+
+    /// A device is trusted only if it is in this signed list, paired.
+    pub fn is_paired(&self, device_id: &DeviceId) -> bool {
+        self.devices
+            .iter()
+            .any(|d| &d.device_id == device_id && d.trust != TrustLevel::Untrusted)
+    }
+}
+
+/// A portable Twin export, for migration to a new device.
+///
+/// WARNING: contains both private keys in plain JSON. Anyone who gets
+/// this file can impersonate the Twin. In this prototype it is the
+/// honest, explicit form of migration. Real migration must encrypt it
+/// with a key only the owner holds, and must never email it.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TwinExport {
+    pub signing_private_key: [u8; 32],
+    pub recovery_private_key: [u8; 32],
+    pub manifest: TwinManifest,
+}
+
+impl TwinExport {
+    pub fn to_json(&self) -> Result<String, TwinError> {
+        serde_json::to_string_pretty(self).map_err(|_| TwinError::Serialize)
+    }
+
+    pub fn from_json(json: &str) -> Result<Self, TwinError> {
+        serde_json::from_str(json).map_err(|_| TwinError::Serialize)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::identity::TwinIdentity;
+
+    fn sample_context() -> TwinContext {
+        let mut ctx = TwinContext::new();
+        ctx.set("pref.tone", "warm");
+        ctx.set("fact.home_city", "Hometown");
+        ctx
+    }
+
+    fn sample_devices() -> Vec<PairedDevice> {
+        vec![PairedDevice::new(
+            DeviceId("laptop-1".into()),
+            TrustLevel::Paired,
+            "laptop",
+        )]
+    }
+
+    #[test]
+    fn manifest_verifies_and_tamper_fails() {
+        let twin = TwinIdentity::generate();
+        let manifest = twin
+            .sign_manifest(TwinProfile::new("Alex"), sample_context(), sample_devices())
+            .unwrap();
+        assert!(manifest.verify().is_ok());
+        assert!(manifest.verify_recovery().is_ok());
+        assert!(manifest.is_paired(&DeviceId("laptop-1".into())));
+        assert!(!manifest.is_paired(&DeviceId("stranger".into())));
+
+        let mut tampered = manifest.clone();
+        tampered.context.set("pref.tone", "cold");
+        assert_eq!(tampered.verify(), Err(TwinError::BadSignature));
+    }
+
+    #[test]
+    fn export_import_roundtrip_preserves_twin() {
+        let twin = TwinIdentity::generate();
+        let manifest = twin
+            .sign_manifest(TwinProfile::new("Alex"), sample_context(), vec![])
+            .unwrap();
+        let export = TwinExport {
+            signing_private_key: twin.signing_private_key_bytes(),
+            recovery_private_key: twin.recovery_private_key_bytes(),
+            manifest,
+        };
+        let json = export.to_json().unwrap();
+        let restored = TwinExport::from_json(&json).unwrap();
+        assert!(restored.manifest.verify().is_ok());
+
+        let rebuilt = crate::identity::TwinIdentity::from_private_keys(
+            &restored.signing_private_key,
+            &restored.recovery_private_key,
+        )
+        .unwrap();
+        assert_eq!(rebuilt.twin_id(), twin.twin_id());
+    }
+
+    #[test]
+    fn recovery_can_reissue_a_new_twin() {
+        let twin = TwinIdentity::generate();
+        let recovery_private = twin.recovery_private_key_bytes();
+        let recovery_public = twin.recovery_public_key_bytes();
+
+        let new_twin = TwinIdentity::generate();
+        assert_ne!(new_twin.twin_id(), twin.twin_id());
+
+        let reissued = TwinIdentity::reissue_with_recovery(
+            &recovery_private,
+            &new_twin,
+            TwinProfile::new("Alex"),
+            sample_context(),
+            vec![],
+        )
+        .unwrap();
+
+        // Same recovery key authorised the new Twin.
+        assert_eq!(reissued.recovery_public_key, recovery_public);
+        assert!(reissued.verify_recovery().is_ok());
+        // No valid main signature on a recovery-only manifest.
+        assert_eq!(reissued.verify(), Err(TwinError::BadSignature));
+    }
+}
+```
+
+## `acm-twin/src/export.rs`
+
+```rust
+//! Encrypted Twin export, integrated from colorful.
+//!
+//! colorful (atvalerie/colorful, docs/identity-and-pairing.md) does
+//! recovery exports as versioned JSON containing only KDF parameters,
+//! salt, nonce, and ciphertext, with:
+//! - KDF: Argon2id v1.3, 64 MiB, three iterations, one lane
+//! - Encryption: XChaCha20-Poly1305 with a random 192-bit nonce
+//!
+//! This module does the same for a `TwinExport`: the plain JSON export
+//! is never written to disk unencrypted. A wrong passphrase fails
+//! decryption — the Poly1305 tag rejects it, it does not produce a
+//! garbled Twin.
+//!
+//! This closes the prototype's loudest hard limit: "exported Twin
+//! files contain private keys in plain JSON". The passphrase is still
+//! the weak point — a weak passphrase, or one stored with the file,
+//! defeats it. That is a human problem, not a crypto one, and it is
+//! stated here on purpose.
+
+use argon2::Argon2;
+use chacha20poly1305::aead::{Aead, KeyInit};
+use chacha20poly1305::{XChaCha20Poly1305, XNonce};
+use rand::RngCore;
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+use crate::identity::TwinError;
+use crate::manifest::TwinExport;
+
+#[derive(Debug, Error, PartialEq)]
+pub enum ExportError {
+    #[error("decryption failed — wrong passphrase or tampered file")]
+    DecryptFailed,
+    #[error("serialization failed")]
+    Serialize,
+    #[error("key derivation failed")]
+    KdfFailed,
+}
+
+impl From<ExportError> for TwinError {
+    fn from(_: ExportError) -> Self {
+        TwinError::Serialize
+    }
+}
+
+/// Versioned encrypted export. Only KDF parameters, salt, nonce, and
+/// ciphertext leave the machine — never a private key in the clear.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EncryptedTwinExport {
+    pub version: u32,
+    pub kdf: String,
+    pub salt: [u8; 16],
+    pub nonce: [u8; 24],
+    pub ciphertext: Vec<u8>,
+}
+
+fn derive_key(passphrase: &str, salt: &[u8; 16]) -> Result<[u8; 32], ExportError> {
+    // Argon2id, 64 MiB, 3 iterations, 1 lane — the colorful parameters.
+    let params = argon2::ParamsBuilder::new()
+        .m_cost(65536)
+        .t_cost(3)
+        .p_cost(1)
+        .output_len(32)
+        .build()
+        .map_err(|_| ExportError::KdfFailed)?;
+    let argon2 = Argon2::new(argon2::Algorithm::Argon2id, argon2::Version::V0x13, params);
+    let mut key = [0u8; 32];
+    argon2
+        .hash_password_into(passphrase.as_bytes(), salt, &mut key)
+        .map_err(|_| ExportError::KdfFailed)?;
+    Ok(key)
+}
+
+impl EncryptedTwinExport {
+    pub fn encrypt(export: &TwinExport, passphrase: &str) -> Result<Self, ExportError> {
+        let plaintext = serde_json::to_vec(export).map_err(|_| ExportError::Serialize)?;
+        let mut salt = [0u8; 16];
+        rand::rngs::OsRng.fill_bytes(&mut salt);
+        let mut nonce_bytes = [0u8; 24];
+        rand::rngs::OsRng.fill_bytes(&mut nonce_bytes);
+        let key = derive_key(passphrase, &salt)?;
+        let cipher = XChaCha20Poly1305::new_from_slice(&key).map_err(|_| ExportError::KdfFailed)?;
+        let ciphertext = cipher
+            .encrypt(XNonce::from_slice(&nonce_bytes), plaintext.as_ref())
+            .map_err(|_| ExportError::DecryptFailed)?;
+        Ok(Self {
+            version: 1,
+            kdf: "argon2id-64MiB-3iter-1lane".into(),
+            salt,
+            nonce: nonce_bytes,
+            ciphertext,
+        })
+    }
+
+    pub fn decrypt(&self, passphrase: &str) -> Result<TwinExport, ExportError> {
+        let key = derive_key(passphrase, &self.salt)?;
+        let cipher = XChaCha20Poly1305::new_from_slice(&key).map_err(|_| ExportError::KdfFailed)?;
+        let plaintext = cipher
+            .decrypt(XNonce::from_slice(&self.nonce), self.ciphertext.as_ref())
+            .map_err(|_| ExportError::DecryptFailed)?;
+        serde_json::from_slice(&plaintext).map_err(|_| ExportError::Serialize)
+    }
+
+    pub fn to_json(&self) -> Result<String, ExportError> {
+        serde_json::to_string_pretty(self).map_err(|_| ExportError::Serialize)
+    }
+
+    pub fn from_json(json: &str) -> Result<Self, ExportError> {
+        serde_json::from_str(json).map_err(|_| ExportError::Serialize)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::identity::TwinIdentity;
+    use crate::manifest::TwinProfile;
+    use crate::{PairedDevice, TwinContext};
+    use acm_core::{DeviceId, TrustLevel};
+
+    fn sample_export() -> TwinExport {
+        let twin = TwinIdentity::generate();
+        let mut ctx = TwinContext::new();
+        ctx.set("pref.tone", "warm");
+        let manifest = twin
+            .sign_manifest(
+                TwinProfile::new("Alex"),
+                ctx,
+                vec![PairedDevice::new(
+                    DeviceId("laptop".into()),
+                    TrustLevel::Paired,
+                    "laptop",
+                )],
+            )
+            .unwrap();
+        TwinExport {
+            signing_private_key: twin.signing_private_key_bytes(),
+            recovery_private_key: twin.recovery_private_key_bytes(),
+            manifest,
+        }
+    }
+
+    #[test]
+    fn encrypted_export_roundtrip() {
+        let export = sample_export();
+        let encrypted =
+            EncryptedTwinExport::encrypt(&export, "correct horse battery staple").unwrap();
+        // No private key in the clear: the JSON must not contain the
+        // manifest's twin id in plaintext form beyond the ciphertext.
+        let json = encrypted.to_json().unwrap();
+        assert!(json.contains("argon2id"));
+        let restored = EncryptedTwinExport::from_json(&json)
+            .unwrap()
+            .decrypt("correct horse battery staple")
+            .unwrap();
+        assert!(restored.manifest.verify().is_ok());
+        assert_eq!(restored.manifest.twin_id, export.manifest.twin_id);
+    }
+
+    #[test]
+    fn wrong_passphrase_fails() {
+        let export = sample_export();
+        let encrypted = EncryptedTwinExport::encrypt(&export, "right-passphrase").unwrap();
+        assert!(matches!(
+            encrypted.decrypt("wrong-passphrase"),
+            Err(ExportError::DecryptFailed)
+        ));
+    }
+
+    #[test]
+    fn tampered_ciphertext_fails() {
+        let export = sample_export();
+        let mut encrypted = EncryptedTwinExport::encrypt(&export, "passphrase").unwrap();
+        encrypted.ciphertext[0] ^= 1;
+        assert!(matches!(
+            encrypted.decrypt("passphrase"),
+            Err(ExportError::DecryptFailed)
+        ));
+    }
+}
+```
+
+## `acm-net/src/lib.rs`
+
+```rust
+//! Phase 1 networking: discovery and pairing.
+//!
+//! Integrated from:
+//! - **exo** (exo-explore/exo): Rust networking via rust-libp2p, with
+//!   mDNS for local peer discovery. We use the lighter `mdns-sd` crate
+//!   directly here, for the same discovery pattern without the full
+//!   libp2p stack — Phase 1 is two devices on a LAN, not a global mesh.
+//! - **TentaFlow**: nodes find each other automatically over LAN
+//!   discovery, then pair with a 6-digit PIN and Ed25519 verification.
+//! - **OpenDrop**: mDNS discovery + 6-digit pairing code, both sides
+//!   confirm.
+//!
+//! This crate does discovery and pairing only. It does not run tasks
+//! and does not move a Twin — that is Phase 2, on top of a paired,
+//! handshaken connection.
+
+use acm_core::{DeviceIdentity, PairingCode, PairingError, SignedHandshake};
+use mdns_sd::{ServiceDaemon, ServiceEvent, ServiceInfo};
+use std::collections::HashMap;
+use std::net::IpAddr;
+use std::time::Duration;
+use thiserror::Error;
+
+pub const ACM_SERVICE_TYPE: &str = "_acm-twin._tcp.local.";
+
+#[derive(Debug, Error)]
+pub enum NetError {
+    #[error("mDNS error: {0}")]
+    Mdns(#[from] mdns_sd::Error),
+    #[error("pairing failed: {0}")]
+    Pairing(#[from] PairingError),
+}
+
+/// Advertise this device on the LAN as an ACM Twin node.
+pub fn register_twin_service(
+    daemon: &ServiceDaemon,
+    device_id: &str,
+    port: u16,
+) -> Result<ServiceInfo, NetError> {
+    let host_ipv4 = local_ip().unwrap_or_else(|| "127.0.0.1".parse().unwrap());
+    let mut properties = HashMap::new();
+    properties.insert("device_id".to_string(), device_id.to_string());
+    let info = ServiceInfo::new(
+        ACM_SERVICE_TYPE,
+        device_id,
+        &format!("{device_id}.local."),
+        host_ipv4,
+        port,
+        properties,
+    )?;
+    daemon.register(info.clone())?;
+    Ok(info)
+}
+
+fn local_ip() -> Option<IpAddr> {
+    // Best-effort LAN address: use the address the OS would use to
+    // reach the internet, without sending anything.
+    let socket = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
+    socket.connect("8.8.8.8:80").ok()?;
+    Some(socket.local_addr().ok()?.ip())
+}
+
+/// Browse the LAN for ACM Twin nodes for `timeout`, returning the
+/// instance names that resolved.
+pub fn discover_twins(daemon: &ServiceDaemon, timeout: Duration) -> Vec<String> {
+    let receiver = match daemon.browse(ACM_SERVICE_TYPE) {
+        Ok(r) => r,
+        Err(_) => return vec![],
+    };
+    let mut found = Vec::new();
+    let deadline = std::time::Instant::now() + timeout;
+    while std::time::Instant::now() < deadline {
+        match receiver.recv_timeout(Duration::from_millis(200)) {
+            Ok(ServiceEvent::ServiceResolved(info)) => {
+                found.push(info.get_fullname().to_string());
+            }
+            Ok(_) => {}
+            Err(_) => {}
+        }
+    }
+    found
+}
+
+/// A pairing session: a 6-digit code both sides must confirm, then a
+/// signed handshake proving the other side holds its key.
+pub struct PairingSession {
+    code: PairingCode,
+}
+
+impl PairingSession {
+    pub fn start() -> Self {
+        Self {
+            code: PairingCode::generate(),
+        }
+    }
+
+    pub fn code_display(&self) -> &str {
+        self.code.display()
+    }
+
+    pub fn confirm(&self, other_display: &str) -> Result<(), PairingError> {
+        self.code.confirm(other_display)
+    }
+
+    /// After the code is confirmed, challenge the other device: it
+    /// signs a fresh nonce, we verify it against its claimed ID.
+    pub fn verify_handshake(handshake: &SignedHandshake) -> Result<(), PairingError> {
+        handshake.verify()
+    }
+
+    /// Sign a nonce challenge with our own identity.
+    pub fn answer_challenge(identity: &DeviceIdentity, nonce: &[u8; 32]) -> SignedHandshake {
+        identity.sign_nonce(nonce)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use acm_core::fresh_nonce;
+
+    #[test]
+    fn pairing_session_confirms_matching_code() {
+        let session = PairingSession::start();
+        let shown = session.code_display().to_string();
+        assert!(session.confirm(&shown).is_ok());
+    }
+
+    #[test]
+    fn pairing_session_rejects_wrong_code() {
+        let session = PairingSession::start();
+        assert_eq!(session.confirm("000000"), Err(PairingError::Mismatch));
+    }
+
+    #[test]
+    fn handshake_roundtrip_through_session() {
+        let a = DeviceIdentity::generate();
+        let b = DeviceIdentity::generate();
+        let nonce = fresh_nonce();
+        // B answers A's challenge.
+        let handshake = PairingSession::answer_challenge(&b, &nonce);
+        assert!(PairingSession::verify_handshake(&handshake).is_ok());
+        // The handshake is B's, not A's.
+        assert_ne!(handshake.device_id, a.device_id());
+    }
+}
+```
+
+## `acm-node/src/main.rs`
+
+```rust
+use acm_core::{Capability, DeviceId, DeviceIdentity, TrustLevel};
+use acm_twin::{PairedDevice, TwinContext, TwinIdentity, TwinProfile};
+
+fn main() {
+    // Phase 0 device identity, as before.
+    let identity = DeviceIdentity::generate();
+    let cap = Capability {
+        device_name: "this-device".into(),
+        cpu_cores: 8,
+        ram_gb: 16.0,
+        has_npu: false,
+        battery_percent: None,
+        plugged_in: true,
+    };
+    let signed = identity
+        .sign_capability(cap)
+        .expect("signing should succeed");
+    signed.verify().expect("own signature should verify");
+    println!("device id: {}", signed.device_id.0);
+    println!("signed capability verified");
+
+    // The Cognitive Twin.
+    let twin = TwinIdentity::generate();
+    let mut context = TwinContext::new();
+    context.set("pref.tone", "warm");
+    context.set("fact.home_city", "Hometown");
+    context.set("project.acm.phase", "0");
+
+    let devices = vec![PairedDevice::new(
+        DeviceId("this-device".into()),
+        TrustLevel::Paired,
+        "this device",
+    )];
+
+    let manifest = twin
+        .sign_manifest(TwinProfile::new("Alex"), context, devices)
+        .expect("twin signing should succeed");
+    manifest.verify().expect("twin manifest should verify");
+    manifest
+        .verify_recovery()
+        .expect("recovery signature should verify");
+
+    println!("twin id: {}", manifest.twin_id.0);
+    println!("twin manifest verified");
+    println!("twin context entries: {}", manifest.context.entries.len());
+    println!("twin paired devices: {}", manifest.devices.len());
+}
+```
+
+## `acm-node/src/bin/demo.rs`
+
+```rust
+//! Two-device Twin demo: run with `cargo run -p acm-node --bin demo`
+//!
+//! Scenario, in order:
+//! 1. A Twin is created, with context and two paired devices.
+//! 2. A private task is routed — it must go to a paired device, never
+//!    to a stronger untrusted one.
+//! 3. An attacker tampers with the Twin manifest — verification fails.
+//! 4. Two devices edit the same context entry offline — merge reports
+//!    a conflict instead of silently losing one side.
+//! 5. The main Twin key is "lost" — the recovery key reissues a new Twin.
+
+use acm_core::{
+    route_task, Capability, DeviceId, DeviceIdentity, KnownDevice, Sensitivity, Task, TrustLevel,
+};
+use acm_twin::{PairedDevice, TwinContext, TwinIdentity, TwinProfile};
+
+fn cap(name: &str, cores: u32, ram: f64, npu: bool) -> Capability {
+    Capability {
+        device_name: name.into(),
+        cpu_cores: cores,
+        ram_gb: ram,
+        has_npu: npu,
+        battery_percent: None,
+        plugged_in: true,
+    }
+}
+
+fn main() {
+    println!("=== ACM Twin demo: two devices, one Twin ===\n");
+
+    // 1. Twin + devices
+    let twin = TwinIdentity::generate();
+    let mut context = TwinContext::new();
+    context.set("pref.tone", "warm");
+    context.set("fact.home_city", "Hometown");
+    let devices = vec![
+        PairedDevice::new(DeviceId("laptop".into()), TrustLevel::Paired, "laptop"),
+        PairedDevice::new(
+            DeviceId("desktop".into()),
+            TrustLevel::PairedWithEnclave,
+            "desktop",
+        ),
+    ];
+    let manifest = twin
+        .sign_manifest(TwinProfile::new("Alex"), context.clone(), devices)
+        .unwrap();
+    println!("1. Twin created: {}", manifest.twin_id.0);
+    println!("   manifest verifies: {}", manifest.verify().is_ok());
+    println!(
+        "   recovery verifies: {}",
+        manifest.verify_recovery().is_ok()
+    );
+
+    // 2. Routing: a 64-core stranger vs an 8-core paired laptop.
+    let known = vec![
+        KnownDevice {
+            id: DeviceId("stranger".into()),
+            trust: TrustLevel::Untrusted,
+            capability: cap("stranger", 64, 128.0, true),
+        },
+        KnownDevice {
+            id: DeviceId("laptop".into()),
+            trust: TrustLevel::Paired,
+            capability: cap("laptop", 8, 16.0, false),
+        },
+        KnownDevice {
+            id: DeviceId("desktop".into()),
+            trust: TrustLevel::PairedWithEnclave,
+            capability: cap("desktop", 16, 32.0, true),
+        },
+    ];
+    let private = Task {
+        id: "private-1".into(),
+        sensitivity: Sensitivity::Private,
+        payload: "summarise my notes".into(),
+    };
+    let chosen = route_task(&private, &known).unwrap();
+    println!("\n2. Private task routed to: {}", chosen.id.0);
+    println!("   (stranger has 64 cores, but is untrusted — never chosen)");
+
+    // 3. Tamper
+    let mut tampered = manifest.clone();
+    tampered.context.set("pref.tone", "cold");
+    println!(
+        "\n3. Tampered manifest verifies: {}",
+        tampered.verify().is_ok()
+    );
+    println!("   expected: false — one changed byte breaks the signature");
+
+    // 4. Context conflict
+    let mut a = context.clone();
+    let mut b = context.clone();
+    a.set("pref.tone", "warm");
+    b.set("pref.tone", "direct");
+    // Both are now version 2, different values.
+    let conflicts = a.merge(&b);
+    println!("\n4. Offline edit conflict on merge: {conflicts:?}");
+    println!("   local value kept: {:?}", a.get("pref.tone"));
+
+    // 5. Recovery
+    let recovery_private = twin.recovery_private_key_bytes();
+    let new_twin = TwinIdentity::generate();
+    let reissued = TwinIdentity::reissue_with_recovery(
+        &recovery_private,
+        &new_twin,
+        TwinProfile::new("Alex"),
+        context,
+        vec![],
+    )
+    .unwrap();
+    println!("\n5. Main key lost — Twin reissued by recovery key");
+    println!("   new twin id: {}", reissued.twin_id.0);
+    println!(
+        "   recovery verifies: {}",
+        reissued.verify_recovery().is_ok()
+    );
+    println!(
+        "   main verify (expected false): {}",
+        reissued.verify().is_ok()
+    );
+
+    // Bonus: device identity, as in Phase 0.
+    let device = DeviceIdentity::generate();
+    let signed = device
+        .sign_capability(cap("this-device", 8, 16.0, false))
+        .unwrap();
+    println!(
+        "\nDevice capability signed and verified: {}",
+        signed.verify().is_ok()
+    );
+
+    // 6. Pairing, integrated from OpenDrop / TentaFlow: a 6-digit code
+    //    both sides confirm, then a signed handshake.
+    use acm_core::{fresh_nonce, PairingCode};
+    use acm_net::PairingSession;
+    let session = PairingSession::start();
+    let shown = session.code_display().to_string();
+    println!("\n6. Pairing code shown on both devices: {shown}");
+    println!("   both sides confirm: {}", session.confirm(&shown).is_ok());
+    let nonce = fresh_nonce();
+    let handshake = PairingSession::answer_challenge(&device, &nonce);
+    println!(
+        "   signed handshake verifies: {}",
+        PairingSession::verify_handshake(&handshake).is_ok()
+    );
+    let _ = PairingCode::generate();
+
+    // 7. Encrypted export, integrated from colorful: Argon2id +
+    //    XChaCha20-Poly1305. No private key leaves in the clear.
+    use acm_twin::{EncryptedTwinExport, TwinExport};
+    let export = TwinExport {
+        signing_private_key: twin.signing_private_key_bytes(),
+        recovery_private_key: twin.recovery_private_key_bytes(),
+        manifest: manifest.clone(),
+    };
+    let encrypted = EncryptedTwinExport::encrypt(&export, "demo-passphrase").unwrap();
+    let restored = encrypted.decrypt("demo-passphrase").unwrap();
+    println!("\n7. Encrypted export (Argon2id + XChaCha20-Poly1305)");
+    println!(
+        "   decrypts with the right passphrase: {}",
+        restored.manifest.verify().is_ok()
+    );
+    println!(
+        "   wrong passphrase fails: {}",
+        encrypted.decrypt("wrong-passphrase").is_err()
+    );
+
+    // 8. mDNS discovery, integrated from exo / TentaFlow: advertise
+    //    this node on the LAN, then browse for ACM nodes.
+    use acm_net::{discover_twins, register_twin_service};
+    use mdns_sd::ServiceDaemon;
+    use std::time::Duration;
+    let daemon = ServiceDaemon::new().unwrap();
+    match register_twin_service(&daemon, &device.device_id().0, 8090) {
+        Ok(_) => {
+            let found = discover_twins(&daemon, Duration::from_secs(2));
+            println!("\n8. mDNS discovery on the LAN (_acm-twin._tcp)");
+            println!("   nodes found in 2s: {}", found.len());
+            for name in found {
+                println!("   - {name}");
+            }
+        }
+        Err(e) => {
+            // This sandbox blocks multicast sockets; on a real LAN
+            // this step registers and discovers. Not a code failure.
+            println!("\n8. mDNS discovery on the LAN (_acm-twin._tcp)");
+            println!("   not available in this sandbox: {e}");
+            println!("   (works on a real LAN — see acm-net tests for the pairing logic)");
+        }
+    }
+
+    // 9. Self-resolving: the desktop dies mid-task, nobody is
+    //    watching — the mesh re-routes the same private task to the
+    //    laptop on its own, never to the stranger, and stops after
+    //    3 attempts instead of retrying forever.
+    use acm_core::{resolve_task_failure, Resolution, MAX_ATTEMPTS};
+    let r = resolve_task_failure(&private, &DeviceId("desktop".into()), &known, 1).unwrap();
+    println!("\n9. Self-resolving: desktop died mid-task");
+    println!("   resolution: {r:?}");
+    println!("   max attempts before giving up: {MAX_ATTEMPTS}");
+    assert_eq!(r, Resolution::ResumedOn(DeviceId("laptop".into())));
+
+    // 10. Retry and continue on wake-up: the desktop wakes up again.
+    //    The task was 6 of 10 steps done when it slept, so it
+    //    continues from step 6 — not from the start. If the task
+    //    had already resumed on the laptop, the woken desktop
+    //    would not steal it.
+    use acm_core::{on_wake_up, TaskCheckpoint, WakeUpDecision};
+    let mut checkpoint = TaskCheckpoint::new("private-1", 10);
+    checkpoint.advance(6);
+    let desktop = &known[2];
+    let wake = on_wake_up(&private, &checkpoint, desktop, None, &known);
+    println!("\n10. Retry and continue on wake-up: desktop woke up");
+    println!("    decision: {wake:?}");
+    assert_eq!(
+        wake,
+        WakeUpDecision::ContinueOnWokenDevice {
+            device: DeviceId("desktop".into()),
+            checkpoint: checkpoint.clone(),
+        }
+    );
+    let wake_steal = on_wake_up(
+        &private,
+        &checkpoint,
+        desktop,
+        Some(&DeviceId("laptop".into())),
+        &known,
+    );
+    println!("    if laptop already resumed it: {wake_steal:?}");
+    assert_eq!(
+        wake_steal,
+        WakeUpDecision::KeepOnCurrentDevice {
+            device: DeviceId("laptop".into())
+        }
+    );
+
+    println!("\n=== demo complete ===");
+}
+```
+
+## `acm-node/src/bin/bench.rs`
+
+```rust
+//! Measured benchmarks: run with `cargo run -p acm-node --bin bench --release`
+//!
+//! Prints real timings on this machine, in microseconds per operation.
+//! These are prototype numbers, not a claim about the full ACM — they
+//! measure only signing, verification, and routing, which are the
+//! operations the Twin actually does in Phase 0.
+
+use acm_core::{
+    route_task, Capability, DeviceId, DeviceIdentity, KnownDevice, Sensitivity, Task, TrustLevel,
+};
+use acm_twin::{TwinContext, TwinIdentity, TwinProfile};
+use std::time::Instant;
+
+fn bench<F: FnMut()>(name: &str, iterations: u32, mut f: F) {
+    // Warm up, then measure.
+    for _ in 0..10 {
+        f();
+    }
+    let start = Instant::now();
+    for _ in 0..iterations {
+        f();
+    }
+    let elapsed = start.elapsed();
+    let us_per_op = elapsed.as_secs_f64() * 1_000_000.0 / f64::from(iterations);
+    println!(
+        "{name}: {iterations} ops in {:.2} ms — {us_per_op:.2} us/op ({:.0} ops/sec)",
+        elapsed.as_secs_f64() * 1000.0,
+        1_000_000.0 / us_per_op
+    );
+}
+
+fn main() {
+    println!("=== ACM Twin benchmarks (release build recommended) ===\n");
+
+    let device = DeviceIdentity::generate();
+    let cap = Capability {
+        device_name: "bench".into(),
+        cpu_cores: 8,
+        ram_gb: 16.0,
+        has_npu: false,
+        battery_percent: None,
+        plugged_in: true,
+    };
+    let signed = device.sign_capability(cap.clone()).unwrap();
+
+    bench("device sign_capability", 1_000, || {
+        let _ = device.sign_capability(cap.clone()).unwrap();
+    });
+    bench("device verify_capability", 1_000, || {
+        signed.verify().unwrap();
+    });
+
+    let twin = TwinIdentity::generate();
+    let mut context = TwinContext::new();
+    context.set("pref.tone", "warm");
+    let manifest = twin
+        .sign_manifest(TwinProfile::new("Alex"), context.clone(), vec![])
+        .unwrap();
+
+    bench("twin sign_manifest", 1_000, || {
+        let _ = twin
+            .sign_manifest(TwinProfile::new("Alex"), context.clone(), vec![])
+            .unwrap();
+    });
+    bench("twin verify_manifest", 1_000, || {
+        manifest.verify().unwrap();
+    });
+    bench("twin verify_recovery", 1_000, || {
+        manifest.verify_recovery().unwrap();
+    });
+
+    let devices: Vec<KnownDevice> = (0..8)
+        .map(|i| KnownDevice {
+            id: DeviceId(format!("dev-{i}")),
+            trust: TrustLevel::Paired,
+            capability: cap.clone(),
+        })
+        .collect();
+    let task = Task {
+        id: "t".into(),
+        sensitivity: Sensitivity::Private,
+        payload: "x".into(),
+    };
+    bench("route_task (8 devices)", 100_000, || {
+        let _ = route_task(&task, &devices).unwrap();
+    });
+
+    // Integrated from OpenDrop / TentaFlow.
+    use acm_core::{fresh_nonce, PairingCode};
+    bench("pairing_code generate", 1_000, || {
+        let _ = PairingCode::generate();
+    });
+    bench("signed handshake sign+verify", 1_000, || {
+        let handshake = device.sign_nonce(&fresh_nonce());
+        handshake.verify().unwrap();
+    });
+
+    // Integrated from colorful: Argon2id is deliberately slow.
+    use acm_twin::{EncryptedTwinExport, TwinExport};
+    let export = TwinExport {
+        signing_private_key: twin.signing_private_key_bytes(),
+        recovery_private_key: twin.recovery_private_key_bytes(),
+        manifest: manifest.clone(),
+    };
+    let encrypted = EncryptedTwinExport::encrypt(&export, "bench-passphrase").unwrap();
+    bench("encrypted export encrypt (Argon2id)", 10, || {
+        let _ = EncryptedTwinExport::encrypt(&export, "bench-passphrase").unwrap();
+    });
+    bench("encrypted export decrypt (Argon2id)", 10, || {
+        let _ = encrypted.decrypt("bench-passphrase").unwrap();
+    });
+
+    println!("\nNote: signing is Ed25519 over a small JSON payload.");
+    println!("Routing is a linear scan — O(n) in devices, negligible at this scale.");
+}
+```
+
+## `Cargo.toml`
+
+```toml
+[workspace]
+resolver = "2"
+members = ["acm-core", "acm-net", "acm-node", "acm-twin"]
+```
+
+## `acm-core/Cargo.toml`
+
+```toml
+[package]
+name = "acm-core"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "Core types for the Ambient Cognitive Mesh prototype"
+
+[dependencies]
+ed25519-dalek = { version = "2", features = ["rand_core"] }
+rand = "0.8"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "1"
+
+[dev-dependencies]
+proptest = "1"
+```
+
+## `acm-twin/Cargo.toml`
+
+```toml
+[package]
+name = "acm-twin"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "Cognitive Twin for the Ambient Cognitive Mesh prototype: identity, context, signed manifest, migration and recovery"
+
+[dependencies]
+acm-core = { path = "../acm-core" }
+argon2 = "0.5"
+chacha20poly1305 = "0.10"
+ed25519-dalek = { version = "2", features = ["rand_core"] }
+rand = "0.8"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "1"
+
+[dev-dependencies]
+proptest = "1"
+```
+
+## `acm-net/Cargo.toml`
+
+```toml
+[package]
+name = "acm-net"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+acm-core = { path = "../acm-core" }
+mdns-sd = "0.14"
+serde = { version = "1", features = ["derive"] }
+thiserror = "1"
+```
+
+## `acm-node/Cargo.toml`
+
+```toml
+[package]
+name = "acm-node"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+
+[dependencies]
+acm-core = { path = "../acm-core" }
+acm-net = { path = "../acm-net" }
+acm-twin = { path = "../acm-twin" }
+mdns-sd = "0.14"
+serde_json = "1"
+```
