@@ -43,11 +43,11 @@ steal the pieces that work.
 - **acm-node — the runner:** the program you actually run. It puts
   the other three together — `cargo run` for the node, `demo` for
   the full two-device story, `bench` for the timings.
-- **People:** David Llewellyn (davieboy197) owns the idea and the
-  repo. The code was built with Guy, his AI assistant. Ideas were
-  borrowed, with credit in `INTEGRATION.md`, from OpenDrop,
-  TentaFlow, exo, colorful, candle-fl, Burn and Flower — they do
-  not work on this project, their patterns fed into it.
+- **People:** davieboy197 owns the idea and the repo. The code was
+  built with Guy, an AI assistant. Ideas were borrowed, with credit
+  in `INTEGRATION.md`, from OpenDrop, TentaFlow, exo, colorful,
+  candle-fl, Burn and Flower — they do not work on this project,
+  their patterns fed into it.
 
 ## What it does NOT do
 
