@@ -10,6 +10,12 @@ A narrow, working slice of the Ambient Cognitive Mesh. Not the full
 ACM spec. A seed, not a product: take it, run it, argue with it,
 steal the pieces that work.
 
+**One project now:** this repo is also home to AURA (Python —
+your DNA and memory, in `aura/`) and WillCraft Global (Flutter —
+your will, in `willcraft/`). The Twin is who you are, AURA is
+what you know, WillCraft is what your family can access when
+you depart. See `ONE_PROJECT.md` for the full story.
+
 ## What it does
 
 - Device identity with Ed25519 keys
@@ -20,7 +26,7 @@ steal the pieces that work.
   conflict reporting on merge, signed paired-device list, signed
   manifest, JSON export/import for migration, and recovery-key
   reissue of a new Twin after the main key is lost
-- A passing test suite (`cargo test`) — 35 tests
+- A passing test suite (`cargo test`) — 54 tests
 - **Pairing, integrated from OpenDrop / TentaFlow:** a 6-digit code
   both sides confirm within 60 seconds, then a signed handshake
   proving the other device holds its key

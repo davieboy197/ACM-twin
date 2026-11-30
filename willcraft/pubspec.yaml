@@ -1,0 +1,33 @@
+name: willcraft_global
+description: "WillCraft Global - an all-in-one will builder starter kit."
+publish_to: 'none'
+version: 0.1.0+1
+
+environment:
+  sdk: '>=3.0.0 <4.0.0'
+
+dependencies:
+  flutter:
+    sdk: flutter
+  cupertino_icons: ^1.0.2
+
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+  flutter_lints: ^3.0.0
+
+flutter:
+  uses-material-design: true
+
+  # NOTE: lib/main.dart sets fontFamily: 'Poppins' in the app theme,
+  # but no Poppins font files are bundled in this project. Either add
+  # the Poppins font files under assets/ and declare them here, e.g.:
+  #
+  #   fonts:
+  #     - family: Poppins
+  #       fonts:
+  #         - asset: assets/fonts/Poppins-Regular.ttf
+  #         - asset: assets/fonts/Poppins-Bold.ttf
+  #           weight: 700
+  #
+  # ...or remove the fontFamily line from main.dart to use the default font.

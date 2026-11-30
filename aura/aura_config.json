@@ -1,0 +1,13 @@
+{
+  "allow_social_hub": false,
+  "allowed_sources": [
+    "phone",
+    "pc"
+  ],
+  "auto_delete_after_years": 5,
+  "first_run": true,
+  "location_precision": "geofence_only",
+  "memorial_phrase": "",
+  "name": "You",
+  "voice_enabled": true
+}

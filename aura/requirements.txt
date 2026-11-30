@@ -1,0 +1,9 @@
+flask==3.0.0
+flask-cors==4.0.0
+flask-socketio==5.3.6
+websockets==12.0
+ollama==0.1.8
+chromadb==0.4.24
+sentence-transformers==2.2.2
+torch==2.2.0
+transformers==4.38.0

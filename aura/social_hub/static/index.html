@@ -1,0 +1,58 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <title>AURA Social Hub</title>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/three@0.128.0/examples/js/loaders/GLTFLoader.js"></script>
+  <script src="/socket.io/socket.io.js"></script>
+  <style>
+    body { margin: 0; overflow: hidden; }
+    #hub { width: 100vw; height: 100vh; }
+    #chat { position: absolute; bottom: 20px; width: 100%; text-align: center; color: white; font-family: sans-serif; }
+  </style>
+</head>
+<body>
+  <div id="hub"></div>
+  <div id="chat">💬 AURA Social Hub — Connecting ethically</div>
+
+  <script>
+    const scene = new THREE.Scene();
+    scene.background = new THREE.Color(0x1a1a2e);
+    const camera = new THREE.PerspectiveCamera(75, window.innerWidth/window.innerHeight, 0.1, 1000);
+    const renderer = new THREE.WebGLRenderer({ antialias: true });
+    renderer.setSize(window.innerWidth, window.innerHeight);
+    document.getElementById('hub').appendChild(renderer.domElement);
+
+    const light = new THREE.DirectionalLight(0xffffff, 1);
+    light.position.set(5, 5, 5).normalize();
+    scene.add(light);
+
+    let yourAvatar;
+    const loader = new THREE.GLTFLoader();
+    
+    const twins = {};
+    const socket = io();
+
+    socket.on('new_twin', (data) => {
+      const geometry = new THREE.SphereGeometry(1, 32, 32);
+      const material = new THREE.MeshStandardMaterial({ color: 0x00ff88, transparent: true, opacity: 0.7 });
+      const twin = new THREE.Mesh(geometry, material);
+      twin.position.set(Math.random()*10-5, 0, Math.random()*10-5);
+      scene.add(twin);
+      twins[data.id] = twin;
+    });
+
+    function animate() {
+      requestAnimationFrame(animate);
+      renderer.render(scene, camera);
+    }
+    animate();
+
+    window.addEventListener('resize', () => {
+      camera.aspect = window.innerWidth / window.innerHeight;
+      camera.updateProjectionMatrix();
+      renderer.setSize(window.innerWidth, window.innerHeight);
+    });
+  </script>
+</body>
+</html>
