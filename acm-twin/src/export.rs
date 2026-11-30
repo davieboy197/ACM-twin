@@ -124,7 +124,7 @@ mod tests {
         ctx.set("pref.tone", "warm");
         let manifest = twin
             .sign_manifest(
-                TwinProfile::new("David"),
+                TwinProfile::new("Alex"),
                 ctx,
                 vec![PairedDevice::new(
                     DeviceId("laptop".into()),

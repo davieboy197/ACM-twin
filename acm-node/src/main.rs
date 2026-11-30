@@ -23,7 +23,7 @@ fn main() {
     let twin = TwinIdentity::generate();
     let mut context = TwinContext::new();
     context.set("pref.tone", "warm");
-    context.set("fact.home_city", "Harlow");
+    context.set("fact.home_city", "Hometown");
     context.set("project.acm.phase", "0");
 
     let devices = vec![PairedDevice::new(
@@ -33,7 +33,7 @@ fn main() {
     )];
 
     let manifest = twin
-        .sign_manifest(TwinProfile::new("David"), context, devices)
+        .sign_manifest(TwinProfile::new("Alex"), context, devices)
         .expect("twin signing should succeed");
     manifest.verify().expect("twin manifest should verify");
     manifest

@@ -32,7 +32,7 @@ fn main() {
     let twin = TwinIdentity::generate();
     let mut context = TwinContext::new();
     context.set("pref.tone", "warm");
-    context.set("fact.home_city", "Harlow");
+    context.set("fact.home_city", "Hometown");
     let devices = vec![
         PairedDevice::new(DeviceId("laptop".into()), TrustLevel::Paired, "laptop"),
         PairedDevice::new(
@@ -42,7 +42,7 @@ fn main() {
         ),
     ];
     let manifest = twin
-        .sign_manifest(TwinProfile::new("David"), context.clone(), devices)
+        .sign_manifest(TwinProfile::new("Alex"), context.clone(), devices)
         .unwrap();
     println!("1. Twin created: {}", manifest.twin_id.0);
     println!("   manifest verifies: {}", manifest.verify().is_ok());
@@ -103,7 +103,7 @@ fn main() {
     let reissued = TwinIdentity::reissue_with_recovery(
         &recovery_private,
         &new_twin,
-        TwinProfile::new("David"),
+        TwinProfile::new("Alex"),
         context,
         vec![],
     )

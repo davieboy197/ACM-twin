@@ -94,9 +94,9 @@ mod tests {
     #[test]
     fn merge_takes_newer_version() {
         let mut a = TwinContext::new();
-        a.set("fact.city", "Harlow");
+        a.set("fact.city", "Hometown");
         let mut b = TwinContext::new();
-        b.set("fact.city", "Harlow");
+        b.set("fact.city", "Hometown");
         b.set("fact.city", "London");
         let conflicts = a.merge(&b);
         assert!(conflicts.is_empty());

@@ -54,12 +54,12 @@ fn main() {
     let mut context = TwinContext::new();
     context.set("pref.tone", "warm");
     let manifest = twin
-        .sign_manifest(TwinProfile::new("David"), context.clone(), vec![])
+        .sign_manifest(TwinProfile::new("Alex"), context.clone(), vec![])
         .unwrap();
 
     bench("twin sign_manifest", 1_000, || {
         let _ = twin
-            .sign_manifest(TwinProfile::new("David"), context.clone(), vec![])
+            .sign_manifest(TwinProfile::new("Alex"), context.clone(), vec![])
             .unwrap();
     });
     bench("twin verify_manifest", 1_000, || {

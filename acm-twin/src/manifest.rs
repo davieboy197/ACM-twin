@@ -226,7 +226,7 @@ mod tests {
     fn sample_context() -> TwinContext {
         let mut ctx = TwinContext::new();
         ctx.set("pref.tone", "warm");
-        ctx.set("fact.home_city", "Harlow");
+        ctx.set("fact.home_city", "Hometown");
         ctx
     }
 
@@ -243,7 +243,7 @@ mod tests {
         let twin = TwinIdentity::generate();
         let manifest = twin
             .sign_manifest(
-                TwinProfile::new("David"),
+                TwinProfile::new("Alex"),
                 sample_context(),
                 sample_devices(),
             )
@@ -262,7 +262,7 @@ mod tests {
     fn export_import_roundtrip_preserves_twin() {
         let twin = TwinIdentity::generate();
         let manifest = twin
-            .sign_manifest(TwinProfile::new("David"), sample_context(), vec![])
+            .sign_manifest(TwinProfile::new("Alex"), sample_context(), vec![])
             .unwrap();
         let export = TwinExport {
             signing_private_key: twin.signing_private_key_bytes(),
@@ -293,7 +293,7 @@ mod tests {
         let reissued = TwinIdentity::reissue_with_recovery(
             &recovery_private,
             &new_twin,
-            TwinProfile::new("David"),
+            TwinProfile::new("Alex"),
             sample_context(),
             vec![],
         )
