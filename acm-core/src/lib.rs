@@ -12,6 +12,7 @@ pub use device::{Capability, DeviceId, TrustLevel};
 pub use identity::{DeviceIdentity, IdentityError, SignedCapability};
 pub use pairing::{fresh_nonce, PairingCode, PairingError, SignedHandshake};
 pub use self_resolve::{
-    resolve_task_failure, FailureKind, Resolution, SelfResolveError, MAX_ATTEMPTS,
+    on_wake_up, resolve_task_failure, FailureKind, Resolution, SelfResolveError, TaskCheckpoint,
+    WakeUpDecision, MAX_ATTEMPTS,
 };
 pub use task::{route_task, KnownDevice, Sensitivity, Task, TaskError};

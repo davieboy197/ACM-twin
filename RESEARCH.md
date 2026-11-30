@@ -63,6 +63,11 @@ These are not assertions in a spec. They are tests in the code.
     escalated, not leaked** to an untrusted device.
 15. **Self-resolution stops after 3 attempts** and gives up, instead
     of retrying forever.
+16. **A woken device continues a held task from its checkpoint,
+    not from the start** — 6 of 10 steps done means step 7.
+17. **A woken device never steals a task already resumed
+    elsewhere**, and never duplicates a task that already finished.
+18. **A woken untrusted device cannot continue a private task.**
 
 Property tests use `proptest`. If an invariant fails, proptest shrinks
 the input to the smallest failing case — that is the point: a

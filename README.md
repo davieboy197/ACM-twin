@@ -39,6 +39,15 @@ steal the pieces that work.
   to a bigger device at routing time, OpenDrop re-pairs a device
   that is found again — neither resumes a stranded task, preserves
   its context, and recovers its Twin without a human.
+- **Retry and continue on wake-up:** every task carries a
+  checkpoint (steps done, percent complete) that lives with the
+  task, not only on the device that died. When that device wakes
+  up and calls back in, it continues from the checkpoint — 6 of
+  10 steps done means step 7, not step 1. If the task already
+  resumed elsewhere, the woken device does not steal it or
+  duplicate it; if it already finished, nothing happens; if the
+  woken device is untrusted and the task is private, it is not
+  eligible.
 
 ## Who does what inside this project
 

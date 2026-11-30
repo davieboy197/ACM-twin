@@ -200,5 +200,39 @@ fn main() {
     println!("   max attempts before giving up: {MAX_ATTEMPTS}");
     assert_eq!(r, Resolution::ResumedOn(DeviceId("laptop".into())));
 
+    // 10. Retry and continue on wake-up: the desktop wakes up again.
+    //    The task was 6 of 10 steps done when it slept, so it
+    //    continues from step 6 — not from the start. If the task
+    //    had already resumed on the laptop, the woken desktop
+    //    would not steal it.
+    use acm_core::{on_wake_up, TaskCheckpoint, WakeUpDecision};
+    let mut checkpoint = TaskCheckpoint::new("private-1", 10);
+    checkpoint.advance(6);
+    let desktop = &known[2];
+    let wake = on_wake_up(&private, &checkpoint, desktop, None, &known);
+    println!("\n10. Retry and continue on wake-up: desktop woke up");
+    println!("    decision: {wake:?}");
+    assert_eq!(
+        wake,
+        WakeUpDecision::ContinueOnWokenDevice {
+            device: DeviceId("desktop".into()),
+            checkpoint: checkpoint.clone(),
+        }
+    );
+    let wake_steal = on_wake_up(
+        &private,
+        &checkpoint,
+        desktop,
+        Some(&DeviceId("laptop".into())),
+        &known,
+    );
+    println!("    if laptop already resumed it: {wake_steal:?}");
+    assert_eq!(
+        wake_steal,
+        WakeUpDecision::KeepOnCurrentDevice {
+            device: DeviceId("laptop".into())
+        }
+    );
+
     println!("\n=== demo complete ===");
 }
