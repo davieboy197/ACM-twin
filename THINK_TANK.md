@@ -1,6 +1,6 @@
 # Think Tank — All Five
 
-Written 30 November 2026, for David. All five ideas from the
+Written 30 November 2026. All five ideas from the
 GitHub trending check, worked through the same way ACM-twin was:
 narrow slice first, honest limits, no world-changing claims until
 a small prototype proves something.
