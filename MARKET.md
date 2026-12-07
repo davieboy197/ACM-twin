@@ -80,6 +80,19 @@ personal identity that moves between your own devices, with
 pairing, trust and private routing, as open code anyone can
 take apart.
 
+### Closest neighbour — Linger (December 2026)
+
+- **Linger** (github.com/simplexai-labs/linger, created 10 November 2026,
+  6,325 stars at 7 December 2026) is the first fast-growing open-source project
+  in this project's own space: a personal AI agent that runs fully on your own
+  PC, with local models and persistent memory.
+- It does not do the Twin/mesh half: it is single-PC only, with no cross-device
+  identity, pairing or routing between your own devices. So the gap in the table
+  above still stands — it is narrower now, because the "personal AI with memory,
+  locally" half has a real open-source entrant.
+- Caveats: GitHub lists its licence as "NOASSERTION" (unclear), and its
+  benchmark claims are self-reported.
+
 ## Honest limits
 
 - There is no proven demand for a personal mesh. No paying
