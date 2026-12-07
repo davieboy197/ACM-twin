@@ -14,8 +14,10 @@ Not "the full ACM works". The claim is narrower, and testable:
 > merges without silent loss.
 
 That is what `acm-twin` + `acm-core` implement. Everything else in
-the ACM spec (FHE, ZK, BFT, CRDTs, 6G) is explicitly out of scope
-until this loop is proven.
+the ACM spec (FHE, ZK, BFT, 6G) is explicitly out of scope
+until this loop is proven. (CRDT sync used to be in that list —
+a Loro CRDT now syncs Twin Memory, experimentally; see
+invariants 41–43.)
 
 ## Invariants, and how they are proven
 
@@ -151,6 +153,94 @@ These are not assertions in a spec. They are tests in the code.
     tampered entry fails signature verification, and an entry
     from a different Twin is rejected on merge.
 
+### Keychain storage
+
+35. **The Twin key goes to the OS keychain, or to an encrypted
+    file — never to a plain file.** `TwinKeychain::store` /
+    `load` write the signing and recovery keys as separate
+    keychain entries; where the keychain is unavailable the
+    file fallback reuses the existing `EncryptedTwinExport`
+    (Argon2id + XChaCha20-Poly1305). A `NotFound` (never stored)
+    is distinct from `Unavailable` (keychain down) — the caller
+    can tell "no key yet" from "the store is broken". Hand
+    tests in `acm-twin/src/keychain.rs`.
+36. **The biometric gate is a yes/no, never a matcher.** The
+    gate's contract is: the OS checks the owner and releases
+    the key, or refuses. The only implementation in this repo
+    is `NoBiometrics`, a stub that refuses. There is no face
+    matching, no voiceprint, no template, no embedding anywhere
+    in the code — by design, not by omission.
+
+### Revocation
+
+37. **A revoked device is pruned from the paired list and
+    refused work.** A Twin-signed revocation entry, carried as
+    a Twin Memory entry, makes `apply_revocations` drop the
+    device and `refuse_task_from` refuse its tasks. Hand tests
+    in `acm-twin/src/revocation.rs`.
+38. **Replaying an old manifest does not un-revoke.** The
+    earliest `revoked_from` per subject wins and is never
+    dropped, so an old paired list re-imported after a
+    revocation is pruned again on the next apply.
+
+### Presence attestation
+
+39. **An attestation is a signed statement, not biometric
+    data.** It says "this paired device verified its Twin
+    owner locally at this time", signed by the attesting Twin,
+    with a 10-minute validity and a 120-second freshness window
+    on the local check. Only the attestation travels; face and
+    voice data never leave the capturing device. Hand tests in
+    `acm-twin/src/attestation.rs`, including expired and
+    wrong-Twin attestations refused.
+40. **Attestations are accepted only from paired, unrevoked
+    devices.** An attestation from an unpaired device, or from
+    a device whose key has been revoked, is refused — the
+    trust comes from the paired-device list, not from the
+    attestation itself.
+
+### Twin Memory sync (Loro CRDT)
+
+41. **Sync converges across devices, with conflicts reported
+    not silently resolved.** Two `SyncedMemory` stores exchange
+    updates and end up with the same entries; a same-version
+    different-value conflict survives the exchange as a
+    reported conflict with the local value kept, never as a
+    silent last-write-wins. Hand tests in `acm-twin/src/sync.rs`.
+42. **The signed-entry trust rules survive the CRDT.** After
+    import, signatures are verified, entries from another Twin
+    are rejected, and private entries from untrusted peers are
+    dropped — the CRDT carries bytes, the Twin decides trust.
+43. **Sync is paired-only.** The `node sync-send` / `sync-listen`
+    path refuses unpaired and revoked peers before any bytes
+    move, verified by a live run of the refusal (the gate runs
+    before the transport opens). The CRDT path is experimental:
+    proven in-process, not yet over a live connection, and the
+    plain version-based merge stays the default.
+
+### Transport
+
+44. **The Twin key is the endpoint identity, and relays are
+    off.** An iroh `EndpointId` is an Ed25519 public key, so
+    the Twin ID is the endpoint id — no separate identity to
+    bind. The `Minimal` preset configures no relays, so a
+    connection is direct only. Pairing is a 6-digit code plus a
+    signed handshake bound to the TLS-authenticated endpoint
+    id. Hand tests in `acm-net/src/transport.rs` and
+    `acm-node/src/bin/node.rs`. Honest limit: the live tests are
+    gated behind `ACM_NET_LIVE=1` and have never run — this
+    sandbox blocks UDP, and iroh is QUIC-over-UDP. Relay-off is
+    proven by configuration, not by packet capture.
+
+### Mistral backend
+
+45. **The mistral.rs backend fails cleanly with no model.**
+    Like Ollama, a missing or unloadable model returns
+    `AiError::Unavailable` — never a panic, never a silent
+    cloud fallback. Hand tests in `acm-ai/src/mistral.rs`.
+    No model has been downloaded or run here; generation
+    against a real model is unproven.
+
 All seven are hand tests in `acm-ai/src/task.rs`,
 `acm-ai/src/ollama.rs`, `acm-ai/src/conversation.rs`,
 `acm-ai/src/memory.rs` and `acm-ai/src/assistant.rs`. The local
@@ -194,9 +284,20 @@ a signature proves trust.
 Known gaps, stated in `COGNITIVE_TWIN.md`:
 
 - Exported Twin files contain private keys in plain JSON.
-- No OS keychain / secure-enclave storage yet.
+  The keychain module is the storage to use; the `node`
+  key file (`twin.key`) is a prototype store that still
+  holds keys in the clear.
+- No OS keychain / secure-enclave storage yet — closed for the
+  keychain path (`acm-twin/src/keychain.rs`, keyring 4.x),
+  but the platform-store path is unproven on this machine
+  (no Secret Service here) and the biometric gate is a stub
+  (`NoBiometrics`) — no real OS-gated unlock has been proven.
 - No revocation service. Revocation is signing a new manifest
-  without the lost device.
+  without the lost device. — now partly closed: Twin-signed
+  revocation entries propagate as Twin Memory entries
+  (`acm-twin/src/revocation.rs`), but syncing them across
+  devices over the CRDT is not yet wired to the sync gate,
+  which reads the plain store.
 - No protection against a device that already holds the key and
   is compromised.
 - Recovery key is powerful by design: it can reissue the Twin.
@@ -205,7 +306,8 @@ Known gaps, stated in `COGNITIVE_TWIN.md`:
 ## How to reproduce
 
 ```bash
-cargo test          # 23 tests: unit + property tests
+cargo test          # 188 tests: unit + property tests
+cargo test -p acm-ai --features mistral   # 4 more (37 in acm-ai)
 cargo fmt --check
 cargo clippy --all-targets
 cargo run -p acm-node --bin demo    # two-device scenario, end to end
@@ -219,12 +321,20 @@ tests, and the demo on every push / pull request.
 
 1. **Key custody:** where should the Twin private key live on a
    phone, a laptop, and a Pi, and how is it unlocked without
-   becoming the weakest link?
+   becoming the weakest link? *Partial answer, 7 December 2026:*
+   in the OS keychain via keyring, gated by the OS biometric
+   prompt, with an encrypted-file fallback for headless
+   machines — but the platform-store path and the real
+   biometric gate are still unproven on hardware.
 2. **Recovery vs. betrayal:** is there a recovery design that is
    both usable after losing a device and safe if the recovery key
    leaks? What trade-off would you choose, and why?
 3. **Revocation at household scale:** how do you tell every device
    you own that a key has rotated, when some of them are offline?
+   *Partial answer, 7 December 2026:* Twin-signed revocation
+   entries carried as Twin Memory entries, honoured by paired
+   devices — but the entries still need the live sync path to
+   reach an offline device when it wakes.
 4. **Context merge beyond highest-version-wins:** what should
    happen when two devices edit the same entry at the same version
    for weeks? Is a human conflict report enough?
@@ -248,6 +358,7 @@ Steal: the Twin manifest shape, the routing invariant, the
 context-merge conflict rule, the property tests.
 
 Argue with: the routing score (a made-up formula, not a benchmark),
-the recovery design, the lack of keychain storage, and every
+the recovery design, the unproven live transport (no real
+two-machine iroh test has run), and every
 performance or cost number in the original ACM spec — none of those
 are in this prototype, on purpose.

@@ -303,5 +303,198 @@ fn main() {
     assert!(t2.answer.contains("blue"));
     assert_eq!(assistant.conversation.len(), 4);
 
+    // 13. Keychain: the Twin key now lives in the OS keychain where
+    //    one exists, else the encrypted-file fallback. This machine
+    //    has no Secret Service, so the fallback is what runs — the
+    //    same Argon2id + XChaCha20 encryption as step 7, via the
+    //    keychain module. A real store is still unproven here.
+    use acm_twin::keychain::{detect_backend, load_twin_keys_file, store_twin_keys_file};
+    let backend = detect_backend();
+    println!("\n13. Keychain storage backend: {backend:?}");
+    let key_file = std::env::temp_dir().join("acm-demo-twin-keys.json");
+    store_twin_keys_file(&key_file, "demo-passphrase", &export).unwrap();
+    let restored_export = load_twin_keys_file(&key_file, "demo-passphrase").unwrap();
+    println!(
+        "    file fallback round-trips: {}",
+        restored_export.manifest.verify().is_ok()
+    );
+    println!(
+        "    wrong passphrase fails: {}",
+        load_twin_keys_file(&key_file, "wrong-passphrase").is_err()
+    );
+    assert!(restored_export.manifest.verify().is_ok());
+    assert!(load_twin_keys_file(&key_file, "wrong-passphrase").is_err());
+    let _ = std::fs::remove_file(&key_file);
+
+    // 14. Revocation: the desktop is reported stolen. The Twin signs
+    //    a revocation into Twin Memory, the paired list is pruned,
+    //    and the router refuses the desktop from then on — even if
+    //    an old (pre-revocation) manifest is replayed.
+    use acm_twin::revocation::{
+        apply_revocations, refuse_task_from, store_revocation, RevocationList,
+    };
+    use acm_twin::TwinMemoryStore;
+    use std::time::{SystemTime, UNIX_EPOCH};
+    let now_secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let paired_devices = vec![
+        PairedDevice::new(DeviceId("laptop".into()), TrustLevel::Paired, "laptop"),
+        PairedDevice::new(
+            DeviceId("desktop".into()),
+            TrustLevel::PairedWithEnclave,
+            "desktop",
+        ),
+    ];
+    let mut mem_store = TwinMemoryStore::new(&twin);
+    store_revocation(
+        &mut mem_store,
+        &twin,
+        Some(&DeviceId("desktop".into())),
+        None,
+        now_secs,
+        "stolen",
+        &DeviceId("laptop".into()),
+    )
+    .unwrap();
+    let (rev_list, rejected) =
+        RevocationList::collect_from_store(&mem_store, &twin.verifying_key());
+    let (kept, rev_report) = apply_revocations(&paired_devices, &rev_list);
+    println!("\n14. Revocation: desktop reported stolen");
+    println!(
+        "    revocations collected: {}, rejected: {}",
+        rev_list.len(),
+        rejected.len()
+    );
+    println!(
+        "    paired devices kept: {}, dropped: {}",
+        kept.len(),
+        rev_report.dropped.len()
+    );
+    println!(
+        "    router refuses desktop: {}",
+        refuse_task_from(&rev_list, &DeviceId("desktop".into()), None).is_err()
+    );
+    assert_eq!(kept.len(), 1);
+    assert_eq!(kept[0].device_id.0, "laptop");
+    assert!(refuse_task_from(&rev_list, &DeviceId("desktop".into()), None).is_err());
+
+    // 15. Presence attestation: the laptop in the room verifies its
+    //    owner with the OS biometric and signs an attestation. The
+    //    desktop trusts it because the laptop is paired — not
+    //    because it saw a face. (The demo stands in for the OS
+    //    gate: the real gate is `keychain::BiometricGate`, and the
+    //    only implementation here is the `NoBiometrics` stub, so
+    //    the check below is the caller-supplied proof, as the
+    //    module is designed to take it.)
+    use acm_twin::attestation::{
+        issue_attestation, verify_attestation, LocalOwnerCheck, Proximity,
+    };
+    let check = LocalOwnerCheck::new("os-biometric", now_secs);
+    let proximity = Proximity::new(DeviceId("laptop".into()), &twin.twin_id().0, "iroh");
+    let att = issue_attestation(&twin, &twin.twin_id(), &check, &proximity, now_secs, 300).unwrap();
+    println!("\n15. Presence attestation (laptop vouches for its owner)");
+    println!(
+        "    verifies for a paired device: {}",
+        verify_attestation(&att, &paired_devices, &[], now_secs).is_ok()
+    );
+    let stale = issue_attestation(
+        &twin,
+        &twin.twin_id(),
+        &LocalOwnerCheck::new("os-biometric", now_secs - 200),
+        &proximity,
+        now_secs - 200,
+        60,
+    )
+    .unwrap();
+    println!(
+        "    expired attestation refused: {}",
+        verify_attestation(&stale, &paired_devices, &[], now_secs).is_err()
+    );
+    assert!(verify_attestation(&att, &paired_devices, &[], now_secs).is_ok());
+    assert!(verify_attestation(&stale, &paired_devices, &[], now_secs).is_err());
+
+    // 16. Twin Memory sync (Loro CRDT): two devices of the same Twin
+    //    exchange updates in-process and converge. A same-version
+    //    conflict is reported, not silently resolved — each side
+    //    keeps its own value until a higher version resolves it.
+    //    (In-process only: a live exchange needs UDP, which this
+    //    sandbox blocks, so the transport half is unproven here.)
+    use acm_twin::sync::SyncedMemory;
+    let mut mem_a = TwinMemoryStore::new(&twin);
+    mem_a
+        .set(
+            &twin,
+            "pref.tone",
+            "warm",
+            false,
+            &DeviceId("laptop".into()),
+        )
+        .unwrap();
+    let mut sync_a = SyncedMemory::from_store(&mem_a, &twin).unwrap();
+    let mut sync_b = SyncedMemory::new(&twin);
+    let bytes = sync_a.export_pending_updates().unwrap();
+    let report_b = sync_b
+        .apply_remote_updates(&bytes, TrustLevel::Paired)
+        .unwrap();
+    println!("\n16. Twin Memory sync (Loro CRDT, in-process exchange)");
+    println!(
+        "    device B applied {} entries from A",
+        report_b.applied.len()
+    );
+    println!(
+        "    B sees pref.tone: {:?}",
+        sync_b.get("pref.tone").map(|e| e.value.clone())
+    );
+    assert_eq!(sync_b.get("pref.tone").unwrap().value, "warm");
+    // Both edit the same key offline, same version, different values.
+    mem_a
+        .set(
+            &twin,
+            "pref.tone",
+            "direct",
+            false,
+            &DeviceId("laptop".into()),
+        )
+        .unwrap();
+    let entry_a2 = mem_a.get("pref.tone").unwrap().clone();
+    sync_a.apply_local(&entry_a2).unwrap();
+    let mut mem_b = TwinMemoryStore::new(&twin);
+    mem_b
+        .set(
+            &twin,
+            "pref.tone",
+            "warm",
+            false,
+            &DeviceId("desktop".into()),
+        )
+        .unwrap();
+    mem_b
+        .set(
+            &twin,
+            "pref.tone",
+            "cold",
+            false,
+            &DeviceId("desktop".into()),
+        )
+        .unwrap();
+    let entry_b2 = mem_b.get("pref.tone").unwrap().clone();
+    sync_b.apply_local(&entry_b2).unwrap();
+    let bytes_a = sync_a.export_pending_updates().unwrap();
+    let conflict_b = sync_b
+        .apply_remote_updates(&bytes_a, TrustLevel::Paired)
+        .unwrap();
+    println!(
+        "    same-version conflict reported on B: {:?}",
+        conflict_b.conflicts
+    );
+    println!(
+        "    B keeps its own value: {:?}",
+        sync_b.get("pref.tone").map(|e| e.value.clone())
+    );
+    assert!(!conflict_b.conflicts.is_empty());
+    assert_eq!(sync_b.get("pref.tone").unwrap().value, "cold");
+
     println!("\n=== demo complete ===");
 }

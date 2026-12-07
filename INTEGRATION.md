@@ -223,7 +223,89 @@ the honest question from THINK_TANK.md — is memory that moves
 with the Twin actually better than memory that lives in one
 app? That is answered by using it, not by this doc.
 
-## 6. What is still original
+*Update, 7 December 2026:* the synced store now exists, as a
+Loro CRDT over the iroh transport — see section 6 below. It is
+experimental: proven in-process, not yet over a live connection,
+and the version-based merge stays the default.
+
+## 6. Phase 1 transport, keychain, CRDT sync, second backend — iroh, keyring, Loro, mistral.rs
+
+- **iroh** — n0-computer/iroh, Apache-2.0
+  https://github.com/n0-computer/iroh
+  QUIC-based P2P with an Ed25519 endpoint identity. The Twin
+  ID is already the hex of an Ed25519 public key, and an iroh
+  `EndpointId` *is* an Ed25519 public key — so the Twin key
+  becomes the endpoint identity with no second identity to
+  bind. Relays are disabled via the `Minimal` preset (the `N0`
+  presets were deliberately avoided: they publish to n0's DNS
+  and configure relays). `acm-net/src/transport.rs` and
+  `acm-node/src/bin/node.rs` (`listen` / `send`) are the real
+  node program the repo honestly lacked: two machines find
+  each other and pass a task, with a 6-digit pairing code and
+  a signed handshake bound to the TLS-authenticated endpoint
+  id. Honest limit: the live tests are gated behind
+  `ACM_NET_LIVE=1` and have never run — this sandbox blocks
+  UDP, and iroh is QUIC-over-UDP. Relay-off is proven by
+  configuration, not packet capture; NAT behaviour is unproven.
+- **keyring** — open-source-cooperative/keyring-rs, Apache-2.0
+  https://github.com/open-source-cooperative/keyring-rs
+  Cross-platform OS keychain (macOS Keychain, Windows
+  Credential Manager, Linux Secret Service), umbrella `v1` API.
+  `acm-twin/src/keychain.rs` stores the Twin signing and
+  recovery keys as separate entries, with the encrypted-file
+  fallback (the existing `EncryptedTwinExport`) for headless
+  Linux with no Secret Service. The biometric gate is a trait
+  (`BiometricGate`) with a `NoBiometrics` stub only: the
+  keyring umbrella exposes no biometric API, so the real OS
+  paths (macOS `protected` + `RequireUserPresence`, Windows
+  `UserConsentVerifier` / TPM) are documented in code comments
+  only, unproven on hardware. No face matching, no templates,
+  no embeddings — by design.
+- **Loro** — loro-dev/loro, MIT
+  https://github.com/loro-dev/loro
+  Rust CRDT. `acm-twin/src/sync.rs` (`SyncedMemory`) syncs
+  Twin Memory between paired devices over the iroh transport
+  (`node sync-listen` / `sync-send`), with the signed-entry
+  trust rules re-applied after import (verify signatures,
+  reject other Twins, drop private entries from untrusted
+  peers) and same-version conflicts reported, not silently
+  resolved. The old version-based merge stays the default;
+  the CRDT path is experimental. Rejected/dropped entries stay
+  in the CRDT document (no GC yet); oversized updates are an
+  error, never chunked.
+- **mistral.rs** — EricLBuehler/mistral.rs, MIT
+  https://github.com/EricLBuehler/mistral.rs
+  Pure-Rust in-process LLM inference. `acm-ai/src/mistral.rs`
+  is a second `AiBackend` behind the `mistral` feature flag
+  (off by default, mirroring `ollama`), with the same contract:
+  no model available means `AiError::Unavailable`, never a
+  silent cloud fallback. No model was downloaded or run here;
+  generation against a real model is unproven, and `embed`
+  always returns `Unavailable` (the SDK text `Model` has no
+  embedding entry point).
+
+**Also built in this round, original to this repo:**
+- Revocation (`acm-twin/src/revocation.rs`): Twin-signed
+  revocation entries carried as Twin Memory entries; paired
+  devices prune the device and refuse its tasks.
+- Presence attestation (`acm-twin/src/attestation.rs`): a
+  paired device vouches for its own owner with a signed
+  attestation; only the attestation travels, never biometric
+  data. Attestations are accepted only from paired, unrevoked
+  devices, with expiry.
+- Glue in the `node` binary: `paired.json` persistence,
+  a pure `sync_peer_allowed` gate (paired + not revoked),
+  and demo steps 13–16 covering keychain, revocation,
+  attestation and Loro sync.
+
+**Deliberately left out:** the attestation exchange wired into
+the `node` binary (needs a real biometric gate and a live
+connection); revocation entries synced via the CRDT wired to
+the sync gate (the gate reads the plain store); `accept_from`
+paired-only accept in the task listener; mDNS wired to iroh
+addresses; any live two-machine test.
+
+## 7. What is still original
 
 - The Cognitive Twin itself: a signed manifest carrying identity,
   profile, versioned context with conflict reporting, a signed
@@ -257,8 +339,13 @@ for a human-scale pairing or task.
 
 ## Tests after integration
 
-`cargo test`: **35 passed, 0 failed**
-(18 acm-core, 3 acm-net, 14 acm-twin), fmt and clippy clean.
-New tests: pairing code match/mismatch, handshake verify/tamper/
-wrong-ID, encrypted export round-trip, wrong passphrase fails,
-tampered ciphertext fails, pairing session through acm-net.
+`cargo test`: **188 passed, 0 failed**
+(33 acm-ai, 36 acm-core, 13 acm-net, 29 acm-node, 77 acm-twin),
+fmt and clippy clean. With the mistral feature:
+`cargo test -p acm-ai --features mistral` gives 37 in acm-ai.
+New tests in this round: keychain store/load/fallback (13),
+iroh transport and node pairing gates (13 acm-net + 29 acm-node),
+revocation pruning and router refusal (15), Loro sync
+convergence and trust rules (11), mistral backend unavailability
+(4), presence attestation verify/expiry/refusal (13).
+The demo binary now runs through 16 steps.

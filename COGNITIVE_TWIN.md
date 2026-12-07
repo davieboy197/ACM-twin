@@ -80,12 +80,19 @@ It does **not** assume:
 - No encryption of the exported Twin. The export contains a private
   key in plain JSON. Anyone who gets that file *is* your Twin.
   Do not share it, email it, or store it unencrypted. Real key
-  storage must use the OS keychain / secure enclave before this is
-  relied on.
-- No biometric unlock, no hardware enclave binding.
+  storage is the OS keychain (`acm-twin/src/keychain.rs`, keyring);
+  the platform-store path is unproven on this machine and the
+  `node` key file (`twin.key`) still holds keys in the clear.
+- Biometric unlock exists only as a gate, not a matcher: the OS
+  checks the owner and releases the key, or refuses. The only
+  implementation here is a `NoBiometrics` stub — no real OS-gated
+  unlock has been proven, and no face or voice matching code
+  exists in this repo, by design. No hardware enclave binding.
 - No revocation server, no distributed revocation. Revocation here
-  is: sign a new manifest without the lost device, and re-pair the
-  devices you still own.
+  is: sign a revocation entry and carry it as a Twin Memory entry
+  (`acm-twin/src/revocation.rs`), and paired devices prune the
+  device and refuse its tasks. Syncing revocations to an offline
+  device still depends on the live sync path reaching it.
 - No FHE, ZK proofs, or consensus. The manifest is a signed
   document, not a proof about its contents.
 - No protection against a compromised device that already holds the

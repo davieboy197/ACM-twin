@@ -21,6 +21,16 @@ use std::net::IpAddr;
 use std::time::Duration;
 use thiserror::Error;
 
+pub mod transport;
+
+pub use transport::{
+    peer_addr, FramedChannel, IrohTransport, TransportError, ACM_ALPN, MAX_FRAME_BYTES,
+};
+
+/// Re-exported so binaries can name the endpoint id type without
+/// depending on iroh directly.
+pub use iroh::EndpointId;
+
 pub const ACM_SERVICE_TYPE: &str = "_acm-twin._tcp.local.";
 
 #[derive(Debug, Error)]

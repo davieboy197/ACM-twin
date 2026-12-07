@@ -2,7 +2,7 @@
 
 Every Rust file in the project, in one copy-paste document.
 
-5724 lines across 28 files, plus the 6 `Cargo.toml` files at the end.
+11524 lines across 35 files, plus the 6 `Cargo.toml` files at the end.
 
 Latest commit at the time this file was generated: see git log.
 
@@ -15,15 +15,23 @@ Latest commit at the time this file was generated: see git log.
 
 3. Copy each `Cargo.toml` section into the matching path.
 
-4. Run `cargo test` — 116 tests should pass.
+4. Run `cargo test` — 188 tests should pass
+   (`cargo test -p acm-ai --features mistral` adds 4 more).
 
 Or clone the repo instead — the files are already laid out there:
 `git clone https://github.com/davieboy197/ACM-twin.git`
 
 The Twin's exported file contains private keys in plain JSON —
-use `EncryptedTwinExport` (Argon2id + XChaCha20-Poly1305) for real use.
+use `EncryptedTwinExport` (Argon2id + XChaCha20-Poly1305) for real use,
+or the OS keychain (`acm-twin/src/keychain.rs`).
 The Ollama backend needs Ollama running locally with a model pulled
 (`ollama pull qwen2.5:1.5b`); the local backend needs nothing.
+The mistral.rs backend is behind the `mistral` feature and needs a
+model directory on disk; no model has been run through it here.
+The `node` binary is the real two-machine program (iroh, relays off);
+it needs UDP, which this sandbox blocks, so no live two-machine test
+has run here yet.
+
 
 ## `acm-ai/src/assistant.rs`
 
@@ -478,6 +486,10 @@ mod tests {
 //!   `http://localhost:11434`. No cloud, no API key. Behind the
 //!   `ollama` feature (on by default). If Ollama is not running it
 //!   returns `AiError::Unavailable` instead of hanging.
+//! - [`MistralBackend`] — a real local model, in-process via
+//!   mistral.rs (pure Rust, no server). Behind the `mistral`
+//!   feature (off by default). Needs a local model directory; if
+//!   there is none it returns `AiError::Unavailable`.
 //! - [`AiTask`] / [`run_ai_task`] — an AI task routed by the Twin
 //!   *before* any prompt is sent. A private AI task only ever runs
 //!   on a paired device, even if an untrusted device has the
@@ -512,6 +524,9 @@ pub mod memory;
 pub mod persist;
 pub mod task;
 
+#[cfg(feature = "mistral")]
+pub mod mistral;
+
 #[cfg(feature = "ollama")]
 pub mod ollama;
 
@@ -522,6 +537,9 @@ pub use local::LocalBackend;
 pub use memory::{ask_with_memory, cosine_similarity, MemoryEntry, MemoryStore, ScoredMemory};
 pub use persist::{load_assistant, save_assistant, PersistError};
 pub use task::{run_ai_task, AiKind, AiResult, AiTask, AiTaskError};
+
+#[cfg(feature = "mistral")]
+pub use mistral::MistralBackend;
 
 #[cfg(feature = "ollama")]
 pub use ollama::OllamaBackend;
@@ -890,6 +908,285 @@ mod property_tests {
                 prop_assert!((s - 1.0).abs() < 1e-5);
             }
         }
+    }
+}
+```
+
+## `acm-ai/src/mistral.rs`
+
+```rust
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+
+use crate::backend::{AiBackend, AiError};
+
+/// A real local-model backend, running in-process via mistral.rs.
+///
+/// mistral.rs is a pure-Rust inference engine (MIT). It loads a model
+/// from a local directory — laid out like a Hugging Face repository
+/// (`config.json`, `tokenizer.json`, `.safetensors` weights) — and runs
+/// it on this machine: CPU by default, no server, no API key, no
+/// prompt leaving the machine. That is exactly why it fits the Twin
+/// the same way `OllamaBackend` does, except there is no server
+/// process at all: the model lives inside this process.
+///
+/// The model is loaded lazily, on first use. Constructing the backend
+/// downloads nothing and touches no network. A model file is required
+/// and none is bundled or downloaded by this crate: bring your own
+/// model directory, for example by downloading one once with
+/// `huggingface-cli download Qwen/Qwen3-0.6B`, or with
+/// `mistralrs download -m Qwen/Qwen3-0.6B`, then pointing this backend
+/// at the directory.
+///
+/// If the directory does not exist, is not a readable model directory,
+/// or the model cannot be loaded, `generate` returns
+/// `AiError::Unavailable` — never a panic, never a silent fallback to
+/// any other backend or to the cloud. There is no cloud fallback
+/// anywhere in this crate.
+///
+/// This backend is behind the `mistral` feature (off by default):
+/// the mistral.rs engine is a very large dependency tree, and it only
+/// makes sense on a machine that actually has a local model file.
+///
+/// Embeddings are not provided: a text-generation model loaded here
+/// has no embedding entry point in the mistral.rs SDK (`Model` offers
+/// `chat`, not `embed`), so `embed` returns `AiError::Unavailable`
+/// with an explanation instead of inventing vectors. Use
+/// `LocalBackend` for deterministic test embeddings, or an embedding
+/// model through another backend.
+///
+/// Note on runtimes: mistral.rs is async, while this trait is sync,
+/// so the backend drives it with its own small tokio runtime, created
+/// lazily on first load. Call `generate` from synchronous code, not
+/// from inside another tokio runtime.
+pub struct MistralBackend {
+    /// Local model directory this backend will load from.
+    model_dir: PathBuf,
+    /// The model identifier shown by `model()`: the directory path.
+    model_id: String,
+    state: Mutex<State>,
+}
+
+/// Lazily-initialised engine state: the tokio runtime that drives
+/// mistral.rs's async API, and the loaded model once it exists.
+struct State {
+    runtime: Option<tokio::runtime::Runtime>,
+    model: Option<mistralrs::Model>,
+}
+
+impl MistralBackend {
+    /// Point at a local model directory. Nothing is loaded, read or
+    /// downloaded here — that happens lazily on first `generate`.
+    pub fn new(model_dir: impl Into<PathBuf>) -> Self {
+        let model_dir = model_dir.into();
+        let model_id = model_dir.to_string_lossy().into_owned();
+        Self {
+            model_dir,
+            model_id,
+            state: Mutex::new(State {
+                runtime: None,
+                model: None,
+            }),
+        }
+    }
+
+    /// The local model directory this backend will load from.
+    pub fn model_dir(&self) -> &Path {
+        &self.model_dir
+    }
+
+    /// Load the model if it is not loaded yet.
+    ///
+    /// Every failure mode returns `AiError::Unavailable` with a
+    /// message naming the problem: a missing directory, a runtime
+    /// that cannot start, or a directory mistral.rs cannot load as
+    /// a model. Nothing here panics.
+    fn ensure_loaded(&self) -> Result<(), AiError> {
+        let mut state = self.state.lock().map_err(|_| {
+            AiError::Unavailable("mistral backend state lock was poisoned".to_string())
+        })?;
+        if state.model.is_some() {
+            return Ok(());
+        }
+        if !self.model_dir.is_dir() {
+            return Err(AiError::Unavailable(format!(
+                "mistral.rs model directory not found: {}",
+                self.model_dir.display()
+            )));
+        }
+        if state.runtime.is_none() {
+            let runtime = tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()
+                .map_err(|e| {
+                    AiError::Unavailable(format!(
+                        "could not start tokio runtime for mistral.rs: {e}"
+                    ))
+                })?;
+            state.runtime = Some(runtime);
+        }
+        let model = {
+            let runtime = state.runtime.as_ref().expect("runtime just started");
+            // Verified mistralrs 0.8.1 API (docs.rs quick start):
+            // `ModelBuilder::new(model_id).build().await` returns a
+            // `Model`. A local directory path is accepted as the
+            // model id and read straight from disk, like `-m
+            // /path/to/model-dir` on the mistral.rs CLI.
+            runtime
+                .block_on(mistralrs::ModelBuilder::new(self.model_id.as_str()).build())
+                .map_err(|e| {
+                    AiError::Unavailable(format!(
+                        "mistral.rs could not load model from {}: {e}",
+                        self.model_dir.display()
+                    ))
+                })?
+        };
+        state.model = Some(model);
+        Ok(())
+    }
+}
+
+impl AiBackend for MistralBackend {
+    fn name(&self) -> &str {
+        "mistral"
+    }
+
+    fn model(&self) -> Option<&str> {
+        Some(&self.model_id)
+    }
+
+    fn generate(&self, prompt: &str) -> Result<String, AiError> {
+        self.ensure_loaded()?;
+        let state = self.state.lock().map_err(|_| {
+            AiError::Unavailable("mistral backend state lock was poisoned".to_string())
+        })?;
+        let (runtime, model) = match (state.runtime.as_ref(), state.model.as_ref()) {
+            (Some(runtime), Some(model)) => (runtime, model),
+            _ => {
+                return Err(AiError::Unavailable(
+                    "mistral.rs model is not loaded".to_string(),
+                ))
+            }
+        };
+        // Verified mistralrs 0.8.1 API (docs.rs quick start, and
+        // `Model::chat` in the SDK source): `model.chat(prompt).await`
+        // returns the generated text.
+        runtime
+            .block_on(model.chat(prompt))
+            .map_err(|e| AiError::Backend(format!("mistral.rs generation failed: {e}")))
+    }
+
+    fn embed(&self, _text: &str) -> Result<Vec<f32>, AiError> {
+        Err(AiError::Unavailable(
+            "mistral.rs text backend does not provide embeddings: a \
+             text-generation model has no embedding entry point in the \
+             mistral.rs SDK; use LocalBackend for deterministic test \
+             embeddings or an embedding model through another backend"
+                .to_string(),
+        ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    /// A directory that definitely does not exist, so no test can
+    /// accidentally load a real model from it.
+    fn missing_dir() -> PathBuf {
+        std::env::temp_dir().join(format!("acm-twin-mistral-missing-{}", std::process::id()))
+    }
+
+    /// A directory that exists but holds a model mistral.rs cannot
+    /// load: a `config.json` naming an architecture that does not
+    /// exist, so the loader fails on local files without ever
+    /// needing the network or a real model.
+    fn invalid_dir() -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("acm-twin-mistral-invalid-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let _ = std::fs::write(
+            dir.join("config.json"),
+            r#"{"architectures": ["NoSuchArchitecture"], "model_type": "nope"}"#,
+        );
+        dir
+    }
+
+    fn remove_dir(dir: &Path) {
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn construction_is_lazy_and_downloads_nothing() {
+        // Constructing the backend must do no I/O at all: no model
+        // load, no download, no network. If someone later makes the
+        // constructor eager, this timing guard should catch it.
+        let start = Instant::now();
+        let backend = MistralBackend::new(missing_dir());
+        assert_eq!(backend.name(), "mistral");
+        assert_eq!(backend.model(), Some(missing_dir().to_str().unwrap()));
+        assert_eq!(backend.model_dir(), missing_dir().as_path());
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "construction took {:?}, it should do no I/O",
+            start.elapsed()
+        );
+    }
+
+    #[test]
+    fn missing_model_path_returns_unavailable() {
+        let backend = MistralBackend::new(missing_dir());
+        let start = Instant::now();
+        let err = backend.generate("hello").unwrap_err();
+        // Fast: the missing directory is caught before mistral.rs is
+        // ever asked to load anything, so this cannot hang on a
+        // download attempt.
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "missing model took {:?}, it should fail fast",
+            start.elapsed()
+        );
+        match &err {
+            AiError::Unavailable(msg) => {
+                assert!(
+                    msg.contains("not found"),
+                    "message should say the directory was not found: {msg}"
+                );
+                assert!(
+                    msg.contains(&missing_dir().to_string_lossy().into_owned()),
+                    "message should name the missing directory: {msg}"
+                );
+            }
+            other => panic!("expected AiError::Unavailable, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn invalid_model_directory_returns_unavailable_not_panic() {
+        let dir = invalid_dir();
+        let backend = MistralBackend::new(&dir);
+        let result = backend.generate("hello");
+        remove_dir(&dir);
+        let err = result.unwrap_err();
+        match &err {
+            AiError::Unavailable(msg) => {
+                assert!(
+                    msg.contains("could not load"),
+                    "message should say the model could not be loaded: {msg}"
+                );
+            }
+            other => panic!("expected AiError::Unavailable, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn embed_returns_unavailable() {
+        // A text-generation model has no embedding entry point, so
+        // this is an honest Unavailable, not invented vectors.
+        let backend = MistralBackend::new(missing_dir());
+        let err = backend.embed("hello").unwrap_err();
+        assert!(matches!(err, AiError::Unavailable(_)));
     }
 }
 ```
@@ -2992,6 +3289,16 @@ use std::net::IpAddr;
 use std::time::Duration;
 use thiserror::Error;
 
+pub mod transport;
+
+pub use transport::{
+    peer_addr, FramedChannel, IrohTransport, TransportError, ACM_ALPN, MAX_FRAME_BYTES,
+};
+
+/// Re-exported so binaries can name the endpoint id type without
+/// depending on iroh directly.
+pub use iroh::EndpointId;
+
 pub const ACM_SERVICE_TYPE: &str = "_acm-twin._tcp.local.";
 
 #[derive(Debug, Error)]
@@ -3113,6 +3420,664 @@ mod tests {
         assert!(PairingSession::verify_handshake(&handshake).is_ok());
         // The handshake is B's, not A's.
         assert_ne!(handshake.device_id, a.device_id());
+    }
+}
+```
+
+## `acm-net/src/transport.rs`
+
+```rust
+//! Phase 1 transport: a real node-to-node byte channel on iroh.
+//!
+//! This is the missing piece from Phase 0/1: a program-level transport
+//! that makes two real machines find each other and pass bytes. It is
+//! deliberately small — an endpoint, a framed byte channel, and nothing
+//! else. Sync, task execution and memory live above it.
+//!
+//! Identity
+//! --------
+//! The Twin Ed25519 key IS the endpoint identity. iroh's `SecretKey`
+//! is a 32-byte Ed25519 seed and its public key is the `EndpointId`;
+//! ed25519-dalek uses the same 32-byte seed, so passing a Twin's
+//! signing seed (`TwinIdentity::signing_private_key_bytes()`) to
+//! [`IrohTransport::open`] makes the endpoint id the hex of the Twin
+//! public key — the same string as the Twin ID. No second identity,
+//! no certificate to manage: the QUIC/TLS handshake proves the peer
+//! holds the Twin key.
+//!
+//! Local-only
+//! ----------
+//! Relays are DISABLED (`RelayMode::Disabled`) and no address lookup
+//! service is configured (`Builder::empty()`). The only thing added
+//! is the [`presets::Minimal`] preset, which sets the mandatory
+//! rustls crypto provider (ring, from iroh's default features) and
+//! nothing else — note the `N0` presets are NOT used: they publish to
+//! n0's DNS server and configure relays. A connection can only be
+//! established to a peer whose socket address is already known
+//! (from mDNS discovery, a printed ticket, or the CLI). Dialling a
+//! bare endpoint id with no address fails. This is the point: in this
+//! mode no traffic can leave the local network through a relay, and
+//! no packet is ever sent to a server run by anyone else.
+//!
+//! Framing
+//! -------
+//! [`FramedChannel`] sends length-prefixed frames: a 4-byte big-endian
+//! length, then the payload, max [`MAX_FRAME_BYTES`] (1 MiB). A later
+//! agent can send any serialised payload over it — tasks, Twin Memory
+//! entries, CRDT updates — without touching this module.
+//!
+//! What this is NOT
+//! ----------------
+//! - No encryption beyond what iroh/QUIC already does (all traffic is
+//!   end-to-end encrypted and mutually authenticated by endpoint id).
+//! - No trust decision: accepting a connection only proves the peer
+//!   holds its key. Callers must check `remote_id()` against a paired
+//!   list (see [`IrohTransport::accept_from`]) or run the pairing
+//!   code / signed-handshake flow (see `acm-node/src/bin/node.rs`).
+//! - No discovery: mDNS in `lib.rs` advertises nodes; this module
+//!   only dials addresses it is given.
+//!
+//! Tests
+//! -----
+//! The tests that open a real connection need UDP (iroh is QUIC over
+//! UDP) and are gated behind `ACM_NET_LIVE=1`: some sandboxes block
+//! UDP sends entirely, and there the live tests print a note and
+//! pass without connecting. Run them on a machine where UDP works.
+//! Everything that can be checked without a network — endpoint id
+//! derivation, relay-off config, bare-id dial failure, the peer
+//! trust check — runs unconditionally.
+
+use std::net::{IpAddr, SocketAddr};
+
+use iroh::endpoint::presets::Minimal;
+use iroh::endpoint::Builder as EndpointBuilder;
+use iroh::{
+    endpoint::{Connection, RecvStream, SendStream},
+    Endpoint, EndpointAddr, EndpointId, RelayMode, SecretKey, TransportAddr,
+};
+use rand::{rngs::OsRng, RngCore};
+use thiserror::Error;
+
+/// ALPN for ACM Twin traffic. Both sides must offer it or the
+/// connection is refused during the handshake.
+pub const ACM_ALPN: &[u8] = b"acm-twin/1";
+
+/// Largest single frame [`FramedChannel`] will send or receive.
+pub const MAX_FRAME_BYTES: usize = 1 << 20; // 1 MiB
+
+/// The relay mode for every ACM endpoint. Relays are always off:
+/// local-only traffic must never be able to leave the LAN through a
+/// relay server. There is exactly one place that names the mode —
+/// this constant — and `open` both builds the endpoint from it and
+/// records it, so a test can catch any change.
+const RELAY_MODE: RelayMode = RelayMode::Disabled;
+
+const LEN_BYTES: usize = 4;
+
+#[derive(Debug, Error)]
+pub enum TransportError {
+    #[error("endpoint bind failed: {0}")]
+    Bind(#[from] iroh::endpoint::BindError),
+    #[error("bind address invalid: {0}")]
+    BindAddr(String),
+    #[error("connect failed: {0}")]
+    Connect(#[from] iroh::endpoint::ConnectError),
+    #[error("accept failed: {0}")]
+    Accept(String),
+    #[error("endpoint closed")]
+    EndpointClosed,
+    #[error("stream error: {0}")]
+    Stream(String),
+    #[error("frame too large: {0} bytes (max {MAX_FRAME_BYTES})")]
+    FrameTooLarge(usize),
+    #[error("peer closed the channel mid-frame")]
+    Closed,
+    #[error("untrusted peer: {0} (expected {1})")]
+    UntrustedPeer(EndpointId, EndpointId),
+}
+
+/// A local-only iroh endpoint bound to a Twin key.
+///
+/// Open it with [`IrohTransport::open`] (random UDP port) or
+/// [`IrohTransport::open_with_port`] (fixed port, for a stable dial
+/// address on a LAN). The endpoint id is the Twin id.
+///
+/// Cheap to clone: clones share the one endpoint.
+#[derive(Debug, Clone)]
+pub struct IrohTransport {
+    endpoint: Endpoint,
+    relay_mode: RelayMode,
+}
+
+impl IrohTransport {
+    /// Open an endpoint from a Twin signing seed (32 bytes).
+    ///
+    /// Pass `TwinIdentity::signing_private_key_bytes()`. The endpoint
+    /// id is then exactly the Twin ID (hex of the Twin public key).
+    pub async fn open(seed: &[u8; 32]) -> Result<Self, TransportError> {
+        Self::open_with_port(seed, 0).await
+    }
+
+    /// Open an endpoint from a Twin signing seed, bound to `port`
+    /// (0 = any free port). Use a fixed port when the dial address
+    /// is printed or advertised for another machine to use.
+    pub async fn open_with_port(seed: &[u8; 32], port: u16) -> Result<Self, TransportError> {
+        let secret = SecretKey::from_bytes(seed);
+        // Minimal sets only the mandatory rustls crypto provider
+        // (ring); it adds no address lookup and no relays. The N0
+        // presets must NOT be used here: they publish to n0's DNS
+        // server and configure relays.
+        let mut builder = EndpointBuilder::empty()
+            .preset(Minimal)
+            .secret_key(secret)
+            .alpns(vec![ACM_ALPN.to_vec()])
+            .relay_mode(RELAY_MODE);
+        if port != 0 {
+            let addr = SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED), port);
+            builder = builder
+                .bind_addr(addr)
+                .map_err(|e| TransportError::BindAddr(e.to_string()))?;
+        }
+        let endpoint = builder.bind().await?;
+        Ok(Self {
+            endpoint,
+            relay_mode: RELAY_MODE,
+        })
+    }
+
+    /// Open an endpoint with a fresh random key. For tests and for
+    /// one-off runs; the endpoint id changes every time.
+    pub async fn open_ephemeral() -> Result<Self, TransportError> {
+        let mut seed = [0u8; 32];
+        OsRng.fill_bytes(&mut seed);
+        Self::open(&seed).await
+    }
+
+    /// The endpoint id — the Twin public key, i.e. the Twin ID.
+    pub fn endpoint_id(&self) -> EndpointId {
+        self.endpoint.id()
+    }
+
+    /// The endpoint id as 64 lowercase hex chars — the Twin ID string.
+    pub fn endpoint_id_hex(&self) -> String {
+        self.endpoint.id().to_string()
+    }
+
+    /// The relay mode this endpoint was built with. Always
+    /// `RelayMode::Disabled` for ACM; tested, see `relays_are_disabled`.
+    pub fn relay_mode(&self) -> RelayMode {
+        self.relay_mode.clone()
+    }
+
+    /// True when this endpoint has no relay address at all. With
+    /// relays disabled this is always true; it is the observable
+    /// half of the relay test (the other half is `relay_mode()`).
+    pub fn relays_disabled(&self) -> bool {
+        self.endpoint.addr().relay_urls().next().is_none()
+    }
+
+    /// The endpoint's current dialable address: its id plus the
+    /// socket addresses it is listening on. Share this with a peer
+    /// (or its id + one socket address) to let it dial us.
+    ///
+    /// Note the addresses are the ones iroh discovered for the bound
+    /// sockets — on a machine behind NAT, or in a sandbox, that can
+    /// be an address the peer cannot route to. For dialling from the
+    /// SAME machine use [`IrohTransport::loopback_addrs`] instead.
+    pub fn local_addr(&self) -> EndpointAddr {
+        self.endpoint.addr()
+    }
+
+    /// Socket addresses this endpoint can be dialled at from THIS
+    /// machine: the bound ports on loopback. iroh reports the address
+    /// of the interface the socket is bound to (a LAN IP, or a
+    /// sandbox CGNAT address), which the same machine cannot always
+    /// route to; the port is what matters, and loopback always is.
+    /// For a peer on another machine, use the LAN address printed by
+    /// the node binary instead (see `acm-net/NODE.md`).
+    pub fn loopback_addrs(&self) -> Vec<SocketAddr> {
+        self.endpoint
+            .addr()
+            .ip_addrs()
+            .map(|a| match a.ip() {
+                IpAddr::V4(_) => {
+                    SocketAddr::new(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), a.port())
+                }
+                IpAddr::V6(_) => {
+                    SocketAddr::new(IpAddr::V6(std::net::Ipv6Addr::LOCALHOST), a.port())
+                }
+            })
+            .collect()
+    }
+
+    /// Connect to a peer at `peer`. The address must carry the
+    /// peer's id and at least one direct socket address — with
+    /// relays off and no address lookup, a bare id cannot be dialled.
+    pub async fn connect(&self, peer: EndpointAddr) -> Result<Connection, TransportError> {
+        Ok(self.endpoint.connect(peer, ACM_ALPN).await?)
+    }
+
+    /// Connect to `peer_id` at one of `addrs` (e.g. an address from
+    /// mDNS discovery or printed by the peer's `listen` command).
+    pub async fn connect_to(
+        &self,
+        peer_id: EndpointId,
+        addrs: &[SocketAddr],
+    ) -> Result<Connection, TransportError> {
+        self.connect(peer_addr(peer_id, addrs)).await
+    }
+
+    /// Accept the next incoming connection. Returns the connection;
+    /// the caller MUST check `conn.remote_id()` against its paired
+    /// list before trusting the peer — use [`IrohTransport::accept_from`]
+    /// when the expected peer is known.
+    pub async fn accept(&self) -> Result<Connection, TransportError> {
+        let incoming = self
+            .endpoint
+            .accept()
+            .await
+            .ok_or(TransportError::EndpointClosed)?;
+        incoming
+            .await
+            .map_err(|e| TransportError::Accept(e.to_string()))
+    }
+
+    /// Accept one connection, but only from `expected`. Any other
+    /// peer is closed immediately and reported as
+    /// [`TransportError::UntrustedPeer`]. Use this when reconnecting
+    /// to an already-paired device.
+    pub async fn accept_from(&self, expected: EndpointId) -> Result<Connection, TransportError> {
+        let conn = self.accept().await?;
+        let remote = conn.remote_id();
+        if let Err(e) = verify_peer(remote, expected) {
+            conn.close(0u32.into(), b"untrusted peer");
+            return Err(e);
+        }
+        Ok(conn)
+    }
+
+    /// Open a framed channel to `peer` (connect + open a bi stream).
+    pub async fn open_channel(&self, peer: EndpointAddr) -> Result<FramedChannel, TransportError> {
+        let conn = self.connect(peer).await?;
+        FramedChannel::open(conn).await
+    }
+
+    /// Accept the next incoming connection and open its first bi
+    /// stream as a framed channel. Check `channel.remote_id()`
+    /// before trusting the peer.
+    pub async fn accept_channel(&self) -> Result<FramedChannel, TransportError> {
+        let conn = self.accept().await?;
+        FramedChannel::accept(conn).await
+    }
+
+    /// Accept a framed channel, but only from `expected` (see
+    /// [`IrohTransport::accept_from`]).
+    pub async fn accept_channel_from(
+        &self,
+        expected: EndpointId,
+    ) -> Result<FramedChannel, TransportError> {
+        let conn = self.accept_from(expected).await?;
+        FramedChannel::accept(conn).await
+    }
+
+    /// Close the endpoint.
+    pub async fn close(&self) {
+        self.endpoint.close().await;
+    }
+}
+
+/// A length-prefixed byte channel over one iroh bi-directional stream.
+///
+/// Frame format: 4-byte big-endian length, then the payload
+/// (max [`MAX_FRAME_BYTES`]). Send any serialised payload — a task,
+/// a Twin Memory entry, a CRDT update — as one frame per message.
+///
+/// This is the API the later sync agent builds on: open a channel
+/// with [`IrohTransport::open_channel`] /
+/// [`IrohTransport::accept_channel`], then `send_frame` /
+/// `recv_frame` until the peer closes the stream (`recv_frame`
+/// returns `Ok(None)`).
+///
+/// The channel is request/response friendly: both sides can send and
+/// receive on the same stream, in any order, as long as both sides
+/// agree on the order (e.g. the node binary's hello → challenge →
+/// auth → task → reply sequence).
+pub struct FramedChannel {
+    send: SendStream,
+    recv: RecvStream,
+    remote: EndpointId,
+}
+
+impl FramedChannel {
+    async fn open(conn: Connection) -> Result<Self, TransportError> {
+        let remote = conn.remote_id();
+        let (send, recv) = conn
+            .open_bi()
+            .await
+            .map_err(|e| TransportError::Stream(e.to_string()))?;
+        Ok(Self { send, recv, remote })
+    }
+
+    async fn accept(conn: Connection) -> Result<Self, TransportError> {
+        let remote = conn.remote_id();
+        let (send, recv) = conn
+            .accept_bi()
+            .await
+            .map_err(|e| TransportError::Stream(e.to_string()))?;
+        Ok(Self { send, recv, remote })
+    }
+
+    /// The authenticated endpoint id of the peer on this channel
+    /// (proven by the QUIC/TLS handshake, not by anything the peer said).
+    pub fn remote_id(&self) -> EndpointId {
+        self.remote
+    }
+
+    /// Send one frame. Errors with [`TransportError::FrameTooLarge`]
+    /// without touching the network if the payload is over the limit.
+    pub async fn send_frame(&mut self, bytes: &[u8]) -> Result<(), TransportError> {
+        if bytes.len() > MAX_FRAME_BYTES {
+            return Err(TransportError::FrameTooLarge(bytes.len()));
+        }
+        let mut frame = Vec::with_capacity(LEN_BYTES + bytes.len());
+        frame.extend_from_slice(&(bytes.len() as u32).to_be_bytes());
+        frame.extend_from_slice(bytes);
+        self.send
+            .write_all(&frame)
+            .await
+            .map_err(|e| TransportError::Stream(e.to_string()))?;
+        Ok(())
+    }
+
+    /// Receive one frame. Returns `Ok(None)` when the peer has
+    /// finished its send side (clean end of stream). A header that
+    /// arrives truncated is also reported as end of stream: the
+    /// sender only ever writes whole frames, so a short header means
+    /// the peer went away mid-frame; a payload that arrives short is
+    /// [`TransportError::Closed`].
+    pub async fn recv_frame(&mut self) -> Result<Option<Vec<u8>>, TransportError> {
+        let mut len_buf = [0u8; LEN_BYTES];
+        if self.recv.read_exact(&mut len_buf).await.is_err() {
+            return Ok(None);
+        }
+        let len = u32::from_be_bytes(len_buf) as usize;
+        if len > MAX_FRAME_BYTES {
+            return Err(TransportError::FrameTooLarge(len));
+        }
+        let mut buf = vec![0u8; len];
+        self.recv
+            .read_exact(&mut buf)
+            .await
+            .map_err(|_| TransportError::Closed)?;
+        Ok(Some(buf))
+    }
+
+    /// Finish the send side so the peer's `recv_frame` returns `None`.
+    pub fn finish(&mut self) -> Result<(), TransportError> {
+        self.send
+            .finish()
+            .map_err(|e| TransportError::Stream(e.to_string()))
+    }
+}
+
+/// The trust decision for an incoming connection: the peer is
+/// allowed only if its authenticated endpoint id is the expected
+/// one. Pure, so it can be unit-tested without a network — see
+/// `tests::verify_peer_rejects_strangers`. `accept_from` calls this
+/// and closes the connection on failure.
+fn verify_peer(remote: EndpointId, expected: EndpointId) -> Result<(), TransportError> {
+    if remote != expected {
+        return Err(TransportError::UntrustedPeer(remote, expected));
+    }
+    Ok(())
+}
+
+/// Build a dialable address for a peer from its endpoint id and the
+/// socket addresses it listens on. The later sync agent can build
+/// this from mDNS results or from a printed ticket.
+pub fn peer_addr(peer_id: EndpointId, addrs: &[SocketAddr]) -> EndpointAddr {
+    EndpointAddr::from_parts(peer_id, addrs.iter().map(|a| TransportAddr::Ip(*a)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+    use tokio::time::timeout;
+
+    fn hex(bytes: &[u8]) -> String {
+        bytes.iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    /// Live tests need UDP: iroh is QUIC over UDP, and some sandboxes
+    /// block UDP sends entirely (this one returns EPERM on sendto,
+    /// even on loopback). Set ACM_NET_LIVE=1 on a machine where UDP
+    /// works to run them; otherwise they print a note and pass
+    /// without connecting.
+    fn live_tests_enabled() -> bool {
+        if std::env::var("ACM_NET_LIVE").is_ok() {
+            return true;
+        }
+        eprintln!("skipped: live UDP test needs ACM_NET_LIVE=1 (this sandbox blocks UDP sends)");
+        false
+    }
+
+    #[test]
+    fn verify_peer_rejects_strangers() {
+        let a = SecretKey::from_bytes(&[1u8; 32]).public();
+        let b = SecretKey::from_bytes(&[2u8; 32]).public();
+        assert!(verify_peer(a, a).is_ok());
+        assert!(matches!(
+            verify_peer(b, a).unwrap_err(),
+            TransportError::UntrustedPeer(remote, expected) if remote == b && expected == a
+        ));
+    }
+
+    #[tokio::test]
+    async fn endpoint_id_derives_from_given_seed() {
+        let seed = [7u8; 32];
+        let t = IrohTransport::open(&seed).await.unwrap();
+        let expected = SecretKey::from_bytes(&seed).public();
+        assert_eq!(t.endpoint_id(), expected);
+        assert_eq!(t.endpoint_id().as_bytes(), expected.as_bytes());
+        // The hex id is the hex of the public key — the Twin ID format.
+        assert_eq!(t.endpoint_id_hex(), hex(expected.as_bytes()));
+        assert_eq!(t.endpoint_id_hex().len(), 64);
+        t.close().await;
+    }
+
+    #[tokio::test]
+    async fn two_transports_from_different_seeds_have_different_ids() {
+        let a = IrohTransport::open(&[1u8; 32]).await.unwrap();
+        let b = IrohTransport::open(&[2u8; 32]).await.unwrap();
+        assert_ne!(a.endpoint_id(), b.endpoint_id());
+        a.close().await;
+        b.close().await;
+    }
+
+    #[tokio::test]
+    async fn relays_are_disabled() {
+        let t = IrohTransport::open_ephemeral().await.unwrap();
+        // The configured mode: exactly one place names it.
+        assert!(matches!(t.relay_mode(), RelayMode::Disabled));
+        // The observable half: no relay address anywhere.
+        assert!(t.relays_disabled());
+        assert!(t.local_addr().relay_urls().next().is_none());
+        assert!(t
+            .local_addr()
+            .addrs
+            .iter()
+            .all(|a| !matches!(a, TransportAddr::Relay(_))));
+        // But the endpoint did bind a real socket.
+        assert!(t.local_addr().ip_addrs().next().is_some());
+        t.close().await;
+    }
+
+    #[tokio::test]
+    async fn framed_roundtrip_over_local_pair() {
+        if !live_tests_enabled() {
+            return;
+        }
+        let a = IrohTransport::open_ephemeral().await.unwrap();
+        let b = IrohTransport::open_ephemeral().await.unwrap();
+        let b_addr = peer_addr(b.endpoint_id(), &b.loopback_addrs());
+        let b_id = b.endpoint_id();
+        let a_id = a.endpoint_id();
+
+        let accept_task = tokio::spawn(async move {
+            let mut ch = b.accept_channel().await.unwrap();
+            assert_eq!(ch.remote_id(), a_id);
+            let got = ch.recv_frame().await.unwrap().unwrap();
+            assert_eq!(got, b"hello from A");
+            ch.send_frame(b"hello back from B").await.unwrap();
+            ch.finish().unwrap();
+            b.close().await;
+        });
+
+        let mut ch = a.open_channel(b_addr).await.unwrap();
+        assert_eq!(ch.remote_id(), b_id);
+        ch.send_frame(b"hello from A").await.unwrap();
+        let reply = ch.recv_frame().await.unwrap().unwrap();
+        assert_eq!(reply, b"hello back from B");
+        assert_eq!(ch.recv_frame().await.unwrap(), None);
+        ch.finish().unwrap();
+        a.close().await;
+        accept_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn bare_id_dial_fails_without_relay_or_lookup() {
+        // With relays off and no address lookup, an endpoint id on
+        // its own is not enough to connect: there is nowhere to look
+        // the address up. This must fail, not hang.
+        let a = IrohTransport::open_ephemeral().await.unwrap();
+        let b = IrohTransport::open_ephemeral().await.unwrap();
+        let dial = timeout(
+            Duration::from_secs(15),
+            a.connect(EndpointAddr::new(b.endpoint_id())),
+        )
+        .await;
+        assert!(dial.is_ok(), "bare-id dial hung past 15s");
+        assert!(
+            dial.unwrap().is_err(),
+            "bare-id dial unexpectedly succeeded"
+        );
+        a.close().await;
+        b.close().await;
+    }
+
+    #[tokio::test]
+    async fn accept_from_rejects_untrusted_peer() {
+        if !live_tests_enabled() {
+            return;
+        }
+        let a = IrohTransport::open_ephemeral().await.unwrap();
+        let b = IrohTransport::open_ephemeral().await.unwrap();
+        let c = IrohTransport::open_ephemeral().await.unwrap();
+        let a_addr = peer_addr(a.endpoint_id(), &a.loopback_addrs());
+        let b_id = b.endpoint_id();
+        let c_id = c.endpoint_id();
+
+        // A waits for B, but C dials instead.
+        let accept_task = tokio::spawn(async move {
+            let err = a.accept_from(b_id).await.unwrap_err();
+            assert!(
+                matches!(err, TransportError::UntrustedPeer(remote, expected)
+                    if remote == c_id && expected == b_id),
+                "wrong error: {err:?}"
+            );
+            a.close().await;
+        });
+
+        // C's dial succeeds at the QUIC level; A closes it on accept.
+        let conn = c.connect(a_addr).await.unwrap();
+        conn.close(0u32.into(), b"done");
+        c.close().await;
+        accept_task.await.unwrap();
+        b.close().await;
+    }
+
+    #[tokio::test]
+    async fn accept_from_accepts_the_expected_peer() {
+        if !live_tests_enabled() {
+            return;
+        }
+        let a = IrohTransport::open_ephemeral().await.unwrap();
+        let b = IrohTransport::open_ephemeral().await.unwrap();
+        let a_addr = peer_addr(a.endpoint_id(), &a.loopback_addrs());
+        let b_id = b.endpoint_id();
+        let a_id = a.endpoint_id();
+
+        let accept_task = tokio::spawn(async move {
+            let conn = a.accept_from(b_id).await.unwrap();
+            assert_eq!(conn.remote_id(), b_id);
+            a.close().await;
+        });
+
+        let conn = b.connect(a_addr).await.unwrap();
+        assert_eq!(conn.remote_id(), a_id);
+        conn.close(0u32.into(), b"done");
+        b.close().await;
+        accept_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn frame_too_large_rejected_locally() {
+        if !live_tests_enabled() {
+            return;
+        }
+        let a = IrohTransport::open_ephemeral().await.unwrap();
+        let b = IrohTransport::open_ephemeral().await.unwrap();
+        let b_addr = peer_addr(b.endpoint_id(), &b.loopback_addrs());
+        let accept_task = tokio::spawn(async move {
+            let mut ch = b.accept_channel().await.unwrap();
+            // The oversized send never reached the wire: a small
+            // frame still arrives fine afterwards.
+            let got = ch.recv_frame().await.unwrap().unwrap();
+            assert_eq!(got, b"small and fine");
+            b.close().await;
+        });
+
+        let mut ch = a.open_channel(b_addr).await.unwrap();
+        let big = vec![0u8; MAX_FRAME_BYTES + 1];
+        assert!(matches!(
+            ch.send_frame(&big).await.unwrap_err(),
+            TransportError::FrameTooLarge(_)
+        ));
+        ch.send_frame(b"small and fine").await.unwrap();
+        ch.finish().unwrap();
+        a.close().await;
+        accept_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn oversized_frame_header_rejected_on_receive() {
+        if !live_tests_enabled() {
+            return;
+        }
+        let a = IrohTransport::open_ephemeral().await.unwrap();
+        let b = IrohTransport::open_ephemeral().await.unwrap();
+        let b_addr = peer_addr(b.endpoint_id(), &b.loopback_addrs());
+        let accept_task = tokio::spawn(async move {
+            let conn = b.accept().await.unwrap();
+            let mut ch = FramedChannel::accept(conn).await.unwrap();
+            let err = ch.recv_frame().await.unwrap_err();
+            assert!(
+                matches!(err, TransportError::FrameTooLarge(n) if n == MAX_FRAME_BYTES + 1),
+                "wrong error: {err:?}"
+            );
+            b.close().await;
+        });
+
+        // A peer that writes a raw oversized length prefix by hand.
+        let conn = a.connect(b_addr).await.unwrap();
+        let (mut send, _recv) = conn.open_bi().await.unwrap();
+        send.write_all(&((MAX_FRAME_BYTES + 1) as u32).to_be_bytes())
+            .await
+            .unwrap();
+        send.finish().unwrap();
+        a.close().await;
+        accept_task.await.unwrap();
     }
 }
 ```
@@ -3545,7 +4510,1232 @@ fn main() {
     assert!(t2.answer.contains("blue"));
     assert_eq!(assistant.conversation.len(), 4);
 
+    // 13. Keychain: the Twin key now lives in the OS keychain where
+    //    one exists, else the encrypted-file fallback. This machine
+    //    has no Secret Service, so the fallback is what runs — the
+    //    same Argon2id + XChaCha20 encryption as step 7, via the
+    //    keychain module. A real store is still unproven here.
+    use acm_twin::keychain::{detect_backend, load_twin_keys_file, store_twin_keys_file};
+    let backend = detect_backend();
+    println!("\n13. Keychain storage backend: {backend:?}");
+    let key_file = std::env::temp_dir().join("acm-demo-twin-keys.json");
+    store_twin_keys_file(&key_file, "demo-passphrase", &export).unwrap();
+    let restored_export = load_twin_keys_file(&key_file, "demo-passphrase").unwrap();
+    println!(
+        "    file fallback round-trips: {}",
+        restored_export.manifest.verify().is_ok()
+    );
+    println!(
+        "    wrong passphrase fails: {}",
+        load_twin_keys_file(&key_file, "wrong-passphrase").is_err()
+    );
+    assert!(restored_export.manifest.verify().is_ok());
+    assert!(load_twin_keys_file(&key_file, "wrong-passphrase").is_err());
+    let _ = std::fs::remove_file(&key_file);
+
+    // 14. Revocation: the desktop is reported stolen. The Twin signs
+    //    a revocation into Twin Memory, the paired list is pruned,
+    //    and the router refuses the desktop from then on — even if
+    //    an old (pre-revocation) manifest is replayed.
+    use acm_twin::revocation::{
+        apply_revocations, refuse_task_from, store_revocation, RevocationList,
+    };
+    use acm_twin::TwinMemoryStore;
+    use std::time::{SystemTime, UNIX_EPOCH};
+    let now_secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let paired_devices = vec![
+        PairedDevice::new(DeviceId("laptop".into()), TrustLevel::Paired, "laptop"),
+        PairedDevice::new(
+            DeviceId("desktop".into()),
+            TrustLevel::PairedWithEnclave,
+            "desktop",
+        ),
+    ];
+    let mut mem_store = TwinMemoryStore::new(&twin);
+    store_revocation(
+        &mut mem_store,
+        &twin,
+        Some(&DeviceId("desktop".into())),
+        None,
+        now_secs,
+        "stolen",
+        &DeviceId("laptop".into()),
+    )
+    .unwrap();
+    let (rev_list, rejected) =
+        RevocationList::collect_from_store(&mem_store, &twin.verifying_key());
+    let (kept, rev_report) = apply_revocations(&paired_devices, &rev_list);
+    println!("\n14. Revocation: desktop reported stolen");
+    println!(
+        "    revocations collected: {}, rejected: {}",
+        rev_list.len(),
+        rejected.len()
+    );
+    println!(
+        "    paired devices kept: {}, dropped: {}",
+        kept.len(),
+        rev_report.dropped.len()
+    );
+    println!(
+        "    router refuses desktop: {}",
+        refuse_task_from(&rev_list, &DeviceId("desktop".into()), None).is_err()
+    );
+    assert_eq!(kept.len(), 1);
+    assert_eq!(kept[0].device_id.0, "laptop");
+    assert!(refuse_task_from(&rev_list, &DeviceId("desktop".into()), None).is_err());
+
+    // 15. Presence attestation: the laptop in the room verifies its
+    //    owner with the OS biometric and signs an attestation. The
+    //    desktop trusts it because the laptop is paired — not
+    //    because it saw a face. (The demo stands in for the OS
+    //    gate: the real gate is `keychain::BiometricGate`, and the
+    //    only implementation here is the `NoBiometrics` stub, so
+    //    the check below is the caller-supplied proof, as the
+    //    module is designed to take it.)
+    use acm_twin::attestation::{
+        issue_attestation, verify_attestation, LocalOwnerCheck, Proximity,
+    };
+    let check = LocalOwnerCheck::new("os-biometric", now_secs);
+    let proximity = Proximity::new(DeviceId("laptop".into()), &twin.twin_id().0, "iroh");
+    let att = issue_attestation(&twin, &twin.twin_id(), &check, &proximity, now_secs, 300).unwrap();
+    println!("\n15. Presence attestation (laptop vouches for its owner)");
+    println!(
+        "    verifies for a paired device: {}",
+        verify_attestation(&att, &paired_devices, &[], now_secs).is_ok()
+    );
+    let stale = issue_attestation(
+        &twin,
+        &twin.twin_id(),
+        &LocalOwnerCheck::new("os-biometric", now_secs - 200),
+        &proximity,
+        now_secs - 200,
+        60,
+    )
+    .unwrap();
+    println!(
+        "    expired attestation refused: {}",
+        verify_attestation(&stale, &paired_devices, &[], now_secs).is_err()
+    );
+    assert!(verify_attestation(&att, &paired_devices, &[], now_secs).is_ok());
+    assert!(verify_attestation(&stale, &paired_devices, &[], now_secs).is_err());
+
+    // 16. Twin Memory sync (Loro CRDT): two devices of the same Twin
+    //    exchange updates in-process and converge. A same-version
+    //    conflict is reported, not silently resolved — each side
+    //    keeps its own value until a higher version resolves it.
+    //    (In-process only: a live exchange needs UDP, which this
+    //    sandbox blocks, so the transport half is unproven here.)
+    use acm_twin::sync::SyncedMemory;
+    let mut mem_a = TwinMemoryStore::new(&twin);
+    mem_a
+        .set(
+            &twin,
+            "pref.tone",
+            "warm",
+            false,
+            &DeviceId("laptop".into()),
+        )
+        .unwrap();
+    let mut sync_a = SyncedMemory::from_store(&mem_a, &twin).unwrap();
+    let mut sync_b = SyncedMemory::new(&twin);
+    let bytes = sync_a.export_pending_updates().unwrap();
+    let report_b = sync_b
+        .apply_remote_updates(&bytes, TrustLevel::Paired)
+        .unwrap();
+    println!("\n16. Twin Memory sync (Loro CRDT, in-process exchange)");
+    println!(
+        "    device B applied {} entries from A",
+        report_b.applied.len()
+    );
+    println!(
+        "    B sees pref.tone: {:?}",
+        sync_b.get("pref.tone").map(|e| e.value.clone())
+    );
+    assert_eq!(sync_b.get("pref.tone").unwrap().value, "warm");
+    // Both edit the same key offline, same version, different values.
+    mem_a
+        .set(
+            &twin,
+            "pref.tone",
+            "direct",
+            false,
+            &DeviceId("laptop".into()),
+        )
+        .unwrap();
+    let entry_a2 = mem_a.get("pref.tone").unwrap().clone();
+    sync_a.apply_local(&entry_a2).unwrap();
+    let mut mem_b = TwinMemoryStore::new(&twin);
+    mem_b
+        .set(
+            &twin,
+            "pref.tone",
+            "warm",
+            false,
+            &DeviceId("desktop".into()),
+        )
+        .unwrap();
+    mem_b
+        .set(
+            &twin,
+            "pref.tone",
+            "cold",
+            false,
+            &DeviceId("desktop".into()),
+        )
+        .unwrap();
+    let entry_b2 = mem_b.get("pref.tone").unwrap().clone();
+    sync_b.apply_local(&entry_b2).unwrap();
+    let bytes_a = sync_a.export_pending_updates().unwrap();
+    let conflict_b = sync_b
+        .apply_remote_updates(&bytes_a, TrustLevel::Paired)
+        .unwrap();
+    println!(
+        "    same-version conflict reported on B: {:?}",
+        conflict_b.conflicts
+    );
+    println!(
+        "    B keeps its own value: {:?}",
+        sync_b.get("pref.tone").map(|e| e.value.clone())
+    );
+    assert!(!conflict_b.conflicts.is_empty());
+    assert_eq!(sync_b.get("pref.tone").unwrap().value, "cold");
+
     println!("\n=== demo complete ===");
+}
+```
+
+## `acm-node/src/bin/node.rs`
+
+```rust
+//! `node` — a real ACM Twin node on iroh.
+//!
+//! This is the program Phase 1 was missing: two real machines (or two
+//! processes on one machine) find each other and pass a task, over a
+//! QUIC connection whose identity is the Twin key.
+//!
+//! Usage:
+//! ```text
+//! node listen [port]                          wait for tasks (port 0 = any free port)
+//! node send <endpoint-id> <socket-addr> <task words...>
+//! ```
+//!
+//! Identity: the node's Twin key lives in a key file — `twin.key` in
+//! the current directory, or the path in `$ACM_TWIN_KEY`. The file
+//! holds 64 raw bytes: the Twin signing seed (32) + recovery seed
+//! (32), written with mode 0600. Each machine MUST have its own key
+//! file: two nodes sharing one file have the same endpoint id (the
+//! same Twin) and cannot dial each other. The file is a prototype
+//! store — it holds private keys in the clear, like the Phase 0 Twin
+//! export. Production must use the OS keychain.
+//!
+//! Pairing, per connection (OpenDrop/TentaFlow pattern, on the
+//! existing types):
+//! 1. The sender opens a channel and says hello with its endpoint id.
+//! 2. The listener shows a fresh 6-digit pairing code on its screen
+//!    and sends a 32-byte nonce challenge.
+//! 3. The sender asks the user to type the code it sees on the
+//!    listener's screen, signs the nonce with its Twin key
+//!    (`SignedHandshake`), and sends code + handshake.
+//! 4. The listener checks the code, verifies the handshake, and
+//!    checks the handshake's device id is the same key as the
+//!    TLS-authenticated endpoint id. Only then does it run the task.
+//!
+//! The task: the sender's words become one Private task. The listener
+//! routes it with the existing routing rules — a Private task only
+//! ever goes to a paired device — and runs it locally with the local
+//! AI backend, then replies with the result as JSON. One task per
+//! connection; run `send` again for another task.
+//!
+//! Local-only: relays are disabled (see `acm-net/src/transport.rs`),
+//! so the sender must be given the listener's socket address
+//! (`listen` prints it, plus a ready-to-paste dial address).
+//!
+//! Sync (`sync-listen` / `sync-send`): the same transport carries
+//! Twin Memory sync (Loro CRDT, `acm-twin::sync`). A sync peer must
+//! already be paired — `listen` records every successfully paired
+//! peer in `paired.json` next to the key file — and must not be
+//! revoked (checked against the local Twin Memory store). Sync
+//! state lives in `twin-memory.loro` (a Loro snapshot); the plain
+//! JSON memory store stays the default fallback, per the sync
+//! module's honest limits. Like everything else here, a live sync
+//! is unproven in this sandbox (UDP is blocked); run it on real
+//! hardware with `ACM_NET_LIVE=1` tests as the guide.
+
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::net::{IpAddr, SocketAddr, UdpSocket};
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use acm_ai::{run_ai_task, AiKind, AiTask, LocalBackend};
+use acm_core::{fresh_nonce, Capability, DeviceId, KnownDevice, SignedHandshake, Task, TrustLevel};
+use acm_net::{EndpointId, FramedChannel, IrohTransport, PairingSession};
+use acm_twin::revocation::RevocationList;
+use acm_twin::sync::{FrameTransport, SyncError, SyncedMemory};
+use acm_twin::{TwinIdentity, TwinMemoryStore};
+use serde_json::json;
+
+const KEY_BYTES: usize = 64;
+
+/// Path of the Twin key file: `$ACM_TWIN_KEY`, else `twin.key` here.
+fn key_path() -> PathBuf {
+    std::env::var("ACM_TWIN_KEY")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| PathBuf::from("twin.key"))
+}
+
+/// Load the Twin keypair from `path`, or create and save a new one.
+/// File format: 64 raw bytes, signing seed then recovery seed.
+fn load_or_create_twin(path: &Path) -> Result<TwinIdentity, String> {
+    if path.exists() {
+        let bytes = fs::read(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+        if bytes.len() != KEY_BYTES {
+            return Err(format!(
+                "key file {} is {} bytes, expected {KEY_BYTES} (signing + recovery seeds)",
+                path.display(),
+                bytes.len()
+            ));
+        }
+        let signing: [u8; 32] = bytes[0..32].try_into().unwrap();
+        let recovery: [u8; 32] = bytes[32..64].try_into().unwrap();
+        TwinIdentity::from_private_keys(&signing, &recovery)
+            .map_err(|e| format!("key file {} is not a valid Twin key: {e}", path.display()))
+    } else {
+        let twin = TwinIdentity::generate();
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)
+                    .map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
+            }
+        }
+        let mut bytes = Vec::with_capacity(KEY_BYTES);
+        bytes.extend_from_slice(&twin.signing_private_key_bytes());
+        bytes.extend_from_slice(&twin.recovery_private_key_bytes());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            let mut file = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(path)
+                .map_err(|e| format!("cannot create {}: {e}", path.display()))?;
+            file.write_all(&bytes)
+                .map_err(|e| format!("cannot write {}: {e}", path.display()))?;
+        }
+        #[cfg(not(unix))]
+        {
+            fs::write(path, &bytes).map_err(|e| format!("cannot write {}: {e}", path.display()))?;
+        }
+        println!("new Twin key saved to {} (mode 0600)", path.display());
+        Ok(twin)
+    }
+}
+
+/// The address this machine would use to reach the internet, without
+/// sending anything. Used only to print a dialable LAN address.
+fn lan_ip() -> Option<IpAddr> {
+    let socket = UdpSocket::bind("0.0.0.0:0").ok()?;
+    socket.connect("8.8.8.8:80").ok()?;
+    Some(socket.local_addr().ok()?.ip())
+}
+
+/// First socket address the transport is listening on, if any.
+fn first_ip_addr(transport: &IrohTransport) -> Option<SocketAddr> {
+    transport
+        .local_addr()
+        .ip_addrs()
+        .next()
+        .map(|a| SocketAddr::new(a.ip(), a.port()))
+}
+
+fn usage() -> ! {
+    eprintln!("usage:");
+    eprintln!(
+        "  node listen [port]                         wait for tasks (port 0 = any free port)"
+    );
+    eprintln!("  node send <endpoint-id> <socket-addr> <task words...>");
+    eprintln!(
+        "  node sync-listen [port]                  wait for memory sync (paired peers only)"
+    );
+    eprintln!("  node sync-send <endpoint-id> <socket-addr>");
+    eprintln!();
+    eprintln!("Twin key file: $ACM_TWIN_KEY, else ./twin.key (created on first run).");
+    eprintln!("Paired peers: $ACM_TWIN_PAIRED, else ./paired.json (written by listen).");
+    eprintln!("Sync snapshot: $ACM_TWIN_SYNC_SNAPSHOT, else ./twin-memory.loro.");
+    std::process::exit(2);
+}
+
+#[tokio::main]
+async fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let result = match args.first().map(String::as_str) {
+        Some("listen") => {
+            let port = match args.get(1) {
+                Some(p) => match p.parse::<u16>() {
+                    Ok(n) => n,
+                    Err(_) => {
+                        eprintln!("bad port: {p}");
+                        usage();
+                    }
+                },
+                None => 0,
+            };
+            run_listen(port).await
+        }
+        Some("send") => {
+            if args.len() < 4 {
+                usage();
+            }
+            let peer_id = match args[1].parse::<EndpointId>() {
+                Ok(id) => id,
+                Err(e) => {
+                    eprintln!("bad endpoint id '{}': {e}", args[1]);
+                    usage();
+                }
+            };
+            let addr = match args[2].parse::<SocketAddr>() {
+                Ok(a) => a,
+                Err(e) => {
+                    eprintln!("bad socket address '{}': {e}", args[2]);
+                    usage();
+                }
+            };
+            run_send(peer_id, addr, args[3..].join(" ")).await
+        }
+        Some("sync-listen") => {
+            let port = match args.get(1) {
+                Some(p) => match p.parse::<u16>() {
+                    Ok(n) => n,
+                    Err(_) => {
+                        eprintln!("bad port: {p}");
+                        usage();
+                    }
+                },
+                None => 0,
+            };
+            run_sync_listen(port).await
+        }
+        Some("sync-send") => {
+            if args.len() < 3 {
+                usage();
+            }
+            let peer_id = match args[1].parse::<EndpointId>() {
+                Ok(id) => id,
+                Err(e) => {
+                    eprintln!("bad endpoint id '{}': {e}", args[1]);
+                    usage();
+                }
+            };
+            let addr = match args[2].parse::<SocketAddr>() {
+                Ok(a) => a,
+                Err(e) => {
+                    eprintln!("bad socket address '{}': {e}", args[2]);
+                    usage();
+                }
+            };
+            run_sync_send(peer_id, addr).await
+        }
+        _ => usage(),
+    };
+    if let Err(e) = result {
+        eprintln!("node: {e}");
+        std::process::exit(1);
+    }
+}
+
+/// The devices the listener routes between: itself (paired) and a
+/// much stronger stranger (untrusted). Mirrors the demo: a Private
+/// task must never go to the stranger, however fast it is.
+fn known_devices(self_id: &str) -> Vec<KnownDevice> {
+    vec![
+        KnownDevice {
+            id: DeviceId("stranger".into()),
+            trust: TrustLevel::Untrusted,
+            capability: Capability {
+                device_name: "stranger".into(),
+                cpu_cores: 64,
+                ram_gb: 128.0,
+                has_npu: true,
+                battery_percent: None,
+                plugged_in: true,
+            },
+        },
+        KnownDevice {
+            id: DeviceId(self_id.into()),
+            trust: TrustLevel::Paired,
+            capability: Capability {
+                device_name: "this-node".into(),
+                cpu_cores: 8,
+                ram_gb: 16.0,
+                has_npu: false,
+                battery_percent: None,
+                plugged_in: true,
+            },
+        },
+    ]
+}
+
+async fn run_listen(port: u16) -> Result<(), String> {
+    let twin = load_or_create_twin(&key_path())?;
+    let twin_id = twin.twin_id().0.clone();
+    let transport = IrohTransport::open_with_port(&twin.signing_private_key_bytes(), port)
+        .await
+        .map_err(|e| e.to_string())?;
+    println!("ACM node listening");
+    println!("  endpoint id (= Twin id): {}", transport.endpoint_id_hex());
+    println!("  relays: disabled (local-only)");
+    if let Some(addr) = first_ip_addr(&transport) {
+        println!("  listening on: {addr}");
+        println!(
+            "  dial from localhost: node send {} 127.0.0.1:{}",
+            transport.endpoint_id_hex(),
+            addr.port()
+        );
+        if let Some(lan) = lan_ip() {
+            println!(
+                "  dial from the LAN:   node send {} {}:{}",
+                transport.endpoint_id_hex(),
+                lan,
+                addr.port()
+            );
+        }
+    }
+    println!("  waiting for connections (Ctrl-C to stop)…");
+
+    loop {
+        let mut channel = match transport.accept_channel().await {
+            Ok(ch) => ch,
+            Err(e) => {
+                eprintln!("accept failed: {e}");
+                continue;
+            }
+        };
+        let remote = channel.remote_id();
+        println!("\nconnection from {remote}");
+
+        // 1. Hello: the sender states its id; it must match the
+        //    TLS-authenticated endpoint id.
+        let hello = match channel.recv_frame().await {
+            Ok(Some(frame)) => frame,
+            Ok(None) => {
+                println!("  peer went away before hello");
+                continue;
+            }
+            Err(e) => {
+                println!("  hello read failed: {e}");
+                continue;
+            }
+        };
+        let hello_id = serde_json::from_slice::<serde_json::Value>(&hello)
+            .ok()
+            .and_then(|v| v.get("hello")?.as_str().map(String::from));
+        if hello_id.as_deref() != Some(remote.to_string().as_str()) {
+            let _ = channel
+                .send_frame(
+                    json!({"status":"rejected","reason":"hello id does not match the authenticated endpoint id"})
+                        .to_string()
+                        .as_bytes(),
+                )
+                .await;
+            println!("  rejected: hello id {hello_id:?} != authenticated {remote}");
+            continue;
+        }
+
+        // 2. Fresh pairing code for this connection, and a nonce.
+        let session = PairingSession::start();
+        println!(
+            "  pairing code (type it on the sender): {}",
+            session.code_display()
+        );
+        let nonce = fresh_nonce();
+        if channel.send_frame(&nonce).await.is_err() {
+            println!("  could not send the nonce challenge");
+            continue;
+        }
+
+        // 3. Auth: code + signed handshake over the nonce.
+        let auth = match channel.recv_frame().await {
+            Ok(Some(frame)) => frame,
+            _ => {
+                println!("  peer went away before auth");
+                continue;
+            }
+        };
+        let reply = authenticate(&session, &auth, &remote);
+        let authed = reply["status"] == "ok";
+        if channel
+            .send_frame(reply.to_string().as_bytes())
+            .await
+            .is_err()
+        {
+            println!("  could not send the auth result");
+            continue;
+        }
+        if !authed {
+            println!("  rejected: {}", reply["reason"].as_str().unwrap_or("?"));
+            continue;
+        }
+        println!("  paired with {remote}");
+        note_paired(&paired_path(), &remote.to_string());
+
+        // 4. One task, routed by the existing rules, run locally.
+        let task_frame = match channel.recv_frame().await {
+            Ok(Some(frame)) => frame,
+            _ => {
+                println!("  peer went away before the task");
+                continue;
+            }
+        };
+        let task: Task = match serde_json::from_slice(&task_frame) {
+            Ok(t) => t,
+            Err(e) => {
+                let _ = channel
+                    .send_frame(
+                        json!({"status":"error","reason":format!("bad task: {e}")})
+                            .to_string()
+                            .as_bytes(),
+                    )
+                    .await;
+                println!("  bad task JSON: {e}");
+                continue;
+            }
+        };
+        println!("  task {} (private): {}", task.id, task.payload);
+        let known = known_devices(&twin_id);
+        let ai = AiTask {
+            id: task.id.clone(),
+            prompt: task.payload.clone(),
+            sensitivity: task.sensitivity,
+            kind: AiKind::Summarise,
+            model: None,
+        };
+        match run_ai_task(&ai, &known, &LocalBackend) {
+            Ok(result) => {
+                println!("  ran on {}: {}", result.device.0, result.output);
+                let _ = channel
+                    .send_frame(
+                        json!({"status":"ok","ran_on":result.device.0,"output":result.output})
+                            .to_string()
+                            .as_bytes(),
+                    )
+                    .await;
+            }
+            Err(e) => {
+                println!("  task refused by routing: {e}");
+                let _ = channel
+                    .send_frame(
+                        json!({"status":"error","reason":e.to_string()})
+                            .to_string()
+                            .as_bytes(),
+                    )
+                    .await;
+            }
+        }
+        let _ = channel.finish();
+    }
+}
+
+/// Check the auth frame: pairing code, handshake signature, and the
+/// binding between the handshake and the TLS-authenticated peer.
+fn authenticate(session: &PairingSession, auth: &[u8], remote: &EndpointId) -> serde_json::Value {
+    let v: serde_json::Value = match serde_json::from_slice(auth) {
+        Ok(v) => v,
+        Err(e) => return json!({"status":"rejected","reason":format!("bad auth JSON: {e}")}),
+    };
+    let code = v.get("code").and_then(|c| c.as_str()).unwrap_or("");
+    if let Err(e) = session.confirm(code) {
+        return json!({"status":"rejected","reason":format!("pairing code: {e}")});
+    }
+    let handshake = match parse_handshake(&v) {
+        Ok(h) => h,
+        Err(e) => return json!({"status":"rejected","reason":e}),
+    };
+    if let Err(e) = PairingSession::verify_handshake(&handshake) {
+        return json!({"status":"rejected","reason":format!("handshake: {e}")});
+    }
+    if handshake.device_id.0 != remote.to_string() {
+        return json!({"status":"rejected","reason":"handshake device id is not the authenticated endpoint id"});
+    }
+    json!({"status":"ok"})
+}
+
+fn parse_handshake(v: &serde_json::Value) -> Result<SignedHandshake, String> {
+    let device_id = v
+        .get("device_id")
+        .and_then(|d| d.as_str())
+        .ok_or("auth has no device_id")?;
+    let public_key: Vec<u8> =
+        serde_json::from_value(v.get("public_key").ok_or("auth has no public_key")?.clone())
+            .map_err(|_| "auth public_key is not a byte array")?;
+    let nonce: Vec<u8> = serde_json::from_value(v.get("nonce").ok_or("auth has no nonce")?.clone())
+        .map_err(|_| "auth nonce is not a byte array")?;
+    let signature: Vec<u8> =
+        serde_json::from_value(v.get("signature").ok_or("auth has no signature")?.clone())
+            .map_err(|_| "auth signature is not a byte array")?;
+    Ok(SignedHandshake {
+        device_id: DeviceId(device_id.to_string()),
+        public_key: public_key
+            .try_into()
+            .map_err(|_| "auth public_key is not 32 bytes")?,
+        nonce: nonce.try_into().map_err(|_| "auth nonce is not 32 bytes")?,
+        signature,
+    })
+}
+
+async fn run_send(peer_id: EndpointId, addr: SocketAddr, task_text: String) -> Result<(), String> {
+    let twin = load_or_create_twin(&key_path())?;
+    let twin_id = twin.twin_id().0.clone();
+    let transport = IrohTransport::open(&twin.signing_private_key_bytes())
+        .await
+        .map_err(|e| e.to_string())?;
+    println!(
+        "our endpoint id (= Twin id): {}",
+        transport.endpoint_id_hex()
+    );
+    println!("dialling {peer_id} at {addr} …");
+    let mut channel = transport
+        .open_channel(acm_net::peer_addr(peer_id, &[addr]))
+        .await
+        .map_err(|e| {
+            format!("connect failed: {e} (is the listener running, and is the address right?)")
+        })?;
+    println!("connected to {peer_id}");
+
+    // 1. Hello with our id.
+    channel
+        .send_frame(json!({"hello": twin_id}).to_string().as_bytes())
+        .await
+        .map_err(|e| e.to_string())?;
+
+    // 2. Nonce challenge, then ask the user for the code on the
+    //    listener's screen.
+    let nonce = match channel.recv_frame().await.map_err(|e| e.to_string())? {
+        Some(frame) if frame.len() == 32 => frame,
+        Some(_) => return Err("listener sent a bad nonce challenge".into()),
+        None => return Err("listener closed the connection".into()),
+    };
+    print!("pairing code shown on the listener: ");
+    use std::io::Write as _;
+    let _ = std::io::stdout().flush();
+    let code = tokio::task::spawn_blocking(|| {
+        let mut line = String::new();
+        std::io::stdin()
+            .read_line(&mut line)
+            .map(|_| line.trim().to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())?;
+
+    // 3. Auth: code + handshake proving we hold the Twin key.
+    let nonce32: [u8; 32] = nonce.try_into().unwrap();
+    let handshake = SignedHandshake {
+        device_id: DeviceId(twin_id.clone()),
+        public_key: twin.public_key_bytes(),
+        nonce: nonce32,
+        signature: twin.sign_bytes(&nonce32),
+    };
+    channel
+        .send_frame(
+            json!({
+                "code": code,
+                "device_id": handshake.device_id.0,
+                "public_key": handshake.public_key.to_vec(),
+                "nonce": handshake.nonce.to_vec(),
+                "signature": handshake.signature,
+            })
+            .to_string()
+            .as_bytes(),
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+
+    let auth_result = match channel.recv_frame().await.map_err(|e| e.to_string())? {
+        Some(frame) => frame,
+        None => return Err("listener closed the connection during pairing".into()),
+    };
+    let auth_json: serde_json::Value =
+        serde_json::from_slice(&auth_result).map_err(|e| format!("bad auth reply: {e}"))?;
+    if auth_json["status"] != "ok" {
+        return Err(format!(
+            "pairing rejected: {}",
+            auth_json["reason"].as_str().unwrap_or("?")
+        ));
+    }
+    println!("paired with {peer_id}");
+
+    // 4. The task: always Private — it must only run on a paired device.
+    let task = Task {
+        id: format!(
+            "cli-{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0)
+        ),
+        sensitivity: acm_core::Sensitivity::Private,
+        payload: task_text,
+    };
+    channel
+        .send_frame(
+            serde_json::to_vec(&task)
+                .map_err(|e| e.to_string())?
+                .as_slice(),
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+    let reply = match channel.recv_frame().await.map_err(|e| e.to_string())? {
+        Some(frame) => frame,
+        None => return Err("listener closed the connection before replying".into()),
+    };
+    let reply_json: serde_json::Value =
+        serde_json::from_slice(&reply).map_err(|e| format!("bad reply: {e}"))?;
+    println!(
+        "reply: {}",
+        serde_json::to_string_pretty(&reply_json).unwrap()
+    );
+    let _ = channel.finish();
+    transport.close().await;
+    Ok(())
+}
+
+// ── Sync glue: paired list, revocation gate, FrameTransport ──
+//
+// These are the pieces the five proposals left for the
+// coordinator: the pairing this binary performs is now
+// remembered, the sync commands refuse unpaired or revoked
+// peers, and a `FramedChannel` is a `FrameTransport` so
+// `SyncedMemory::sync_session` runs over a real iroh
+// connection.
+
+/// Path of the paired-device list: `$ACM_TWIN_PAIRED`, else
+/// `paired.json` next to the Twin key file. A JSON array of
+/// endpoint-id hex strings, written by `listen` after a
+/// successful pairing and read by `sync-*` before syncing.
+fn paired_path() -> PathBuf {
+    if let Ok(p) = std::env::var("ACM_TWIN_PAIRED") {
+        return PathBuf::from(p);
+    }
+    let mut p = key_path();
+    p.set_file_name("paired.json");
+    p
+}
+
+/// Path of the plain Twin Memory store: `$ACM_TWIN_MEMORY`, else
+/// `twin-memory.json` next to the Twin key file. The sync gate
+/// reads the revocation list from here.
+fn memory_path() -> PathBuf {
+    if let Ok(p) = std::env::var("ACM_TWIN_MEMORY") {
+        return PathBuf::from(p);
+    }
+    let mut p = key_path();
+    p.set_file_name("twin-memory.json");
+    p
+}
+
+/// Path of the sync snapshot: `$ACM_TWIN_SYNC_SNAPSHOT`, else
+/// `twin-memory.loro` next to the Twin key file. Loro snapshot
+/// bytes, written after every successful sync exchange.
+fn sync_snapshot_path() -> PathBuf {
+    if let Ok(p) = std::env::var("ACM_TWIN_SYNC_SNAPSHOT") {
+        return PathBuf::from(p);
+    }
+    let mut p = key_path();
+    p.set_file_name("twin-memory.loro");
+    p
+}
+
+fn load_paired_ids(path: &Path) -> Vec<String> {
+    let Ok(text) = fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    serde_json::from_str::<Vec<String>>(&text).unwrap_or_default()
+}
+
+fn note_paired(path: &Path, id: &str) {
+    let mut ids = load_paired_ids(path);
+    if ids.iter().any(|p| p == id) {
+        return;
+    }
+    ids.push(id.to_string());
+    if let Ok(json) = serde_json::to_string_pretty(&ids) {
+        let _ = fs::write(path, json);
+    }
+}
+
+/// Load the plain memory store if it exists, else start empty.
+/// Used only for the revocation gate; sync state itself lives
+/// in the snapshot file (see `load_synced`).
+fn load_or_create_memory(twin: &TwinIdentity) -> Result<TwinMemoryStore, String> {
+    let path = memory_path();
+    if path.exists() {
+        TwinMemoryStore::load(&path).map_err(|e| format!("cannot load {}: {e}", path.display()))
+    } else {
+        Ok(TwinMemoryStore::new(twin))
+    }
+}
+
+/// Load the synced store from its snapshot file, if one exists.
+fn load_synced(twin: &TwinIdentity, path: &Path) -> Result<SyncedMemory, String> {
+    let mut synced = SyncedMemory::new(twin);
+    if path.exists() {
+        let bytes = fs::read(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+        let report = synced
+            .apply_remote_updates(&bytes, TrustLevel::Paired)
+            .map_err(|e| format!("saved sync snapshot is unusable: {e}"))?;
+        if !report.rejected.is_empty() {
+            return Err(format!(
+                "saved sync snapshot has rejected entries: {:?}",
+                report.rejected
+            ));
+        }
+    }
+    Ok(synced)
+}
+
+/// The trust gate for a sync peer: the peer must already be paired
+/// (recorded in paired.json by a successful `node listen` pairing)
+/// and must not be revoked. Pure, so it is unit-testable. The
+/// peer id is the Twin id, which is the hex of the Twin's public
+/// key, so the revocation check is a key check.
+fn sync_peer_allowed(
+    paired: &[String],
+    list: &RevocationList,
+    peer_id: &str,
+) -> Result<(), String> {
+    if !paired.iter().any(|p| p == peer_id) {
+        return Err(format!(
+            "peer {peer_id} is not paired — pair it first with `node send`"
+        ));
+    }
+    if list.is_revoked_key(peer_id) {
+        return Err(format!("peer {peer_id} is revoked"));
+    }
+    Ok(())
+}
+
+/// The glue the sync module asked for: a `FramedChannel` wrapped so
+/// it is a `FrameTransport`, letting `SyncedMemory::sync_session`
+/// run over a real iroh connection. A newtype is needed because
+/// neither the trait (acm-twin) nor the channel (acm-net) is
+/// defined in this crate, so a direct impl would break the orphan
+/// rules. Untestable live here (UDP is blocked in this sandbox);
+/// the mapping itself is one line each way, and the trust gate
+/// above is where the testable logic lives.
+pub struct ChannelTransport(pub FramedChannel);
+
+impl FrameTransport for ChannelTransport {
+    async fn send_frame(&mut self, bytes: Vec<u8>) -> Result<(), SyncError> {
+        self.0
+            .send_frame(&bytes)
+            .await
+            .map_err(|e| SyncError::Transport(e.to_string()))
+    }
+
+    async fn recv_frame(&mut self) -> Result<Option<Vec<u8>>, SyncError> {
+        self.0
+            .recv_frame()
+            .await
+            .map_err(|e| SyncError::Transport(e.to_string()))
+    }
+}
+
+async fn run_sync_listen(port: u16) -> Result<(), String> {
+    let twin = load_or_create_twin(&key_path())?;
+    let transport = IrohTransport::open_with_port(&twin.signing_private_key_bytes(), port)
+        .await
+        .map_err(|e| e.to_string())?;
+    println!("ACM node sync listener");
+    println!("  endpoint id (= Twin id): {}", transport.endpoint_id_hex());
+    println!("  relays: disabled (local-only)");
+    if let Some(addr) = first_ip_addr(&transport) {
+        println!("  listening on: {addr}");
+    }
+    println!("  waiting for sync peers (Ctrl-C to stop)…");
+
+    loop {
+        let channel = match transport.accept_channel().await {
+            Ok(ch) => ch,
+            Err(e) => {
+                eprintln!("accept failed: {e}");
+                continue;
+            }
+        };
+        let remote = channel.remote_id().to_string();
+        let paired = load_paired_ids(&paired_path());
+        let store = match load_or_create_memory(&twin) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("  cannot load memory store: {e}");
+                continue;
+            }
+        };
+        let (list, _) = RevocationList::collect_from_store(&store, &twin.verifying_key());
+        if let Err(e) = sync_peer_allowed(&paired, &list, &remote) {
+            println!("  refusing sync with {remote}: {e}");
+            continue;
+        }
+        let mut synced = match load_synced(&twin, &sync_snapshot_path()) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("  cannot load sync snapshot: {e}");
+                continue;
+            }
+        };
+        let mut sync_channel = ChannelTransport(channel);
+        match synced
+            .sync_session(&mut sync_channel, TrustLevel::Paired, false)
+            .await
+        {
+            Ok(report) => {
+                println!("  synced with {remote}: applied {:?}, conflicts {:?}, dropped_private {:?}, rejected {:?}",
+                    report.applied, report.conflicts, report.dropped_private, report.rejected);
+                match synced.export_snapshot() {
+                    Ok(bytes) => {
+                        if let Err(e) = fs::write(sync_snapshot_path(), bytes) {
+                            eprintln!("  could not save sync snapshot: {e}");
+                        } else {
+                            println!("  saved sync snapshot ({} entries visible)", synced.len());
+                        }
+                    }
+                    Err(e) => eprintln!("  could not export sync snapshot: {e}"),
+                }
+            }
+            Err(e) => println!("  sync with {remote} failed: {e}"),
+        }
+        let _ = sync_channel.0.finish();
+    }
+}
+
+async fn run_sync_send(peer_id: EndpointId, addr: SocketAddr) -> Result<(), String> {
+    let twin = load_or_create_twin(&key_path())?;
+    let peer_hex = peer_id.to_string();
+    let paired = load_paired_ids(&paired_path());
+    let store = load_or_create_memory(&twin)?;
+    let (list, _) = RevocationList::collect_from_store(&store, &twin.verifying_key());
+    sync_peer_allowed(&paired, &list, &peer_hex)?;
+    let mut synced = load_synced(&twin, &sync_snapshot_path())?;
+    println!("syncing with {peer_id} (paired, not revoked) …");
+    let transport = IrohTransport::open(&twin.signing_private_key_bytes())
+        .await
+        .map_err(|e| e.to_string())?;
+    let channel = transport
+        .open_channel(acm_net::peer_addr(peer_id, &[addr]))
+        .await
+        .map_err(|e| format!("connect failed: {e}"))?;
+    let mut sync_channel = ChannelTransport(channel);
+    let report = synced
+        .sync_session(&mut sync_channel, TrustLevel::Paired, true)
+        .await
+        .map_err(|e| e.to_string())?;
+    println!(
+        "sync report: applied {:?}, conflicts {:?}, dropped_private {:?}, rejected {:?}",
+        report.applied, report.conflicts, report.dropped_private, report.rejected
+    );
+    let snapshot = synced.export_snapshot().map_err(|e| e.to_string())?;
+    fs::write(sync_snapshot_path(), snapshot).map_err(|e| e.to_string())?;
+    println!("saved sync snapshot ({} entries visible)", synced.len());
+    let _ = sync_channel.0.finish();
+    transport.close().await;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use acm_core::PairingCode;
+
+    #[test]
+    fn twin_key_file_roundtrip() {
+        let dir = std::env::temp_dir().join(format!(
+            "acm-node-test-{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("twin.key");
+        let twin = load_or_create_twin(&path).unwrap();
+        let id = twin.twin_id().0.clone();
+        // Loading the same file gives the same Twin.
+        let again = load_or_create_twin(&path).unwrap();
+        assert_eq!(again.twin_id().0, id);
+        // The file is 64 bytes and not world-readable.
+        assert_eq!(fs::metadata(&path).unwrap().len(), 64);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn twin_key_file_rejects_wrong_length() {
+        let dir = std::env::temp_dir().join(format!(
+            "acm-node-test-bad-{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("twin.key");
+        fs::write(&path, [0u8; 10]).unwrap();
+        assert!(load_or_create_twin(&path).is_err());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn endpoint_id_is_the_twin_id() {
+        let dir = std::env::temp_dir().join(format!(
+            "acm-node-test-ep-{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("twin.key");
+        let twin = load_or_create_twin(&path).unwrap();
+        let transport = IrohTransport::open(&twin.signing_private_key_bytes())
+            .await
+            .unwrap();
+        assert_eq!(transport.endpoint_id_hex(), twin.twin_id().0);
+        transport.close().await;
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn auth_handshake_binds_to_the_remote_id() {
+        let twin = TwinIdentity::generate();
+        let remote: EndpointId = twin
+            .twin_id()
+            .0
+            .parse()
+            .expect("twin id parses as an endpoint id");
+        let nonce = fresh_nonce();
+        let handshake = SignedHandshake {
+            device_id: DeviceId(twin.twin_id().0.clone()),
+            public_key: twin.public_key_bytes(),
+            nonce,
+            signature: twin.sign_bytes(&nonce),
+        };
+        assert!(PairingSession::verify_handshake(&handshake).is_ok());
+        assert_eq!(handshake.device_id.0, remote.to_string());
+
+        // A handshake for a different twin fails the binding.
+        let other = TwinIdentity::generate();
+        let mut tampered = handshake.clone();
+        tampered.device_id = DeviceId(other.twin_id().0.clone());
+        assert!(PairingSession::verify_handshake(&tampered).is_err());
+    }
+
+    #[test]
+    fn pairing_code_flow() {
+        let session = PairingSession::start();
+        let shown = session.code_display().to_string();
+        assert_eq!(shown.len(), 6);
+        assert!(session.confirm(&shown).is_ok());
+        assert!(session.confirm("000000").is_err());
+        let _ = PairingCode::generate();
+    }
+
+    #[test]
+    fn task_json_roundtrip() {
+        let task = Task {
+            id: "cli-1".into(),
+            sensitivity: acm_core::Sensitivity::Private,
+            payload: "summarise my notes".into(),
+        };
+        let bytes = serde_json::to_vec(&task).unwrap();
+        let back: Task = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(back, task);
+    }
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "acm-node-test-{}-{}",
+            tag,
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn paired_file_roundtrip_and_dedupe() {
+        let dir = temp_dir("paired");
+        let path = dir.join("paired.json");
+        // Missing file reads as empty.
+        assert!(load_paired_ids(&path).is_empty());
+        note_paired(&path, "aaaa");
+        note_paired(&path, "bbbb");
+        // Recording the same peer twice does not duplicate it.
+        note_paired(&path, "aaaa");
+        assert_eq!(load_paired_ids(&path), vec!["aaaa", "bbbb"]);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Build a revocation list that revokes one Twin key, via the
+    /// same path the sync gate uses (plain store + collect). The
+    /// peer id is the Twin id, which is the hex of the Twin's
+    /// public key — so this is a key revocation.
+    fn revoked_list_for(twin: &TwinIdentity, key_hex: &str) -> RevocationList {
+        use acm_twin::revocation::store_revocation;
+        let mut store = TwinMemoryStore::new(twin);
+        store_revocation(
+            &mut store,
+            twin,
+            None,
+            Some(key_hex),
+            1_700_000_000,
+            "stolen",
+            &DeviceId("laptop".into()),
+        )
+        .unwrap();
+        let (list, rejected) = RevocationList::collect_from_store(&store, &twin.verifying_key());
+        assert!(rejected.is_empty());
+        list
+    }
+
+    #[test]
+    fn sync_peer_gate_allows_paired_not_revoked() {
+        let twin = TwinIdentity::generate();
+        let paired = vec![twin.twin_id().0.clone()];
+        let empty = RevocationList::new();
+        assert!(sync_peer_allowed(&paired, &empty, &twin.twin_id().0).is_ok());
+    }
+
+    #[test]
+    fn sync_peer_gate_refuses_unpaired() {
+        let twin = TwinIdentity::generate();
+        let empty = RevocationList::new();
+        let err = sync_peer_allowed(&[], &empty, &twin.twin_id().0).unwrap_err();
+        assert!(err.contains("not paired"));
+    }
+
+    #[test]
+    fn sync_peer_gate_refuses_revoked() {
+        let twin = TwinIdentity::generate();
+        // Revoke the peer's Twin key (the endpoint id is the Twin id,
+        // which is the hex of that key).
+        let list = revoked_list_for(&twin, &twin.twin_id().0);
+        let paired = vec![twin.twin_id().0.clone()];
+        let err = sync_peer_allowed(&paired, &list, &twin.twin_id().0).unwrap_err();
+        assert!(err.contains("revoked"));
+    }
 }
 ```
 
@@ -4303,6 +6493,643 @@ fn cli_without_args_explains_itself() {
 }
 ```
 
+## `acm-twin/src/attestation.rs`
+
+```rust
+//! Presence attestation between paired devices.
+//!
+//! The scenario: one device knows another device is in the room, and the
+//! owner's face or voice is enough for it to say yes. This module is the
+//! signed statement that travels between the devices — nothing more.
+//!
+//! # Trust rules
+//!
+//! 1. **Attestations only come from paired devices.** An attestation is
+//!    accepted only if the attesting device is in the verifier's own
+//!    signed paired-device list. A stranger's signature, however valid,
+//!    means nothing here.
+//! 2. **A device vouches only for its own owner.** The attester Twin id
+//!    and the owner Twin id in an attestation must be identical.
+//!    `issue_attestation` refuses to issue an attestation for any other
+//!    Twin, and `verify_attestation` refuses one that tries.
+//! 3. **Attestations are short-lived.** Validity is capped at
+//!    [`MAX_VALIDITY_SECS`] (10 minutes) at issue time, and expired
+//!    attestations are rejected at verify time.
+//! 4. **Revoked devices' attestations are refused.** The caller passes
+//!    the already-resolved set of revoked Twin ids; this module does not
+//!    own or fetch the revocation list.
+//! 5. **No biometric data anywhere.** The method is a plain label such
+//!    as `"os-biometric"` — never a face template, voiceprint, or any
+//!    biometric sample. This module never sees, stores, or transmits
+//!    biometric data, and it performs no biometric check itself.
+//!
+//! # What this module does NOT do
+//!
+//! - **No biometric check.** The caller (the OS-biometric keychain gate)
+//!   performs the local owner check and hands this module a
+//!   [`LocalOwnerCheck`] saying it passed. This module takes that claim
+//!   as an input and checks only that it is fresh and that its method
+//!   label is one this module recognises.
+//! - **No proximity proof.** The proximity fields ([`Proximity`]) are
+//!   data supplied by the transport: the transport discovered the peer
+//!   (mDNS / iroh) and observed which endpoint the attestation arrived
+//!   from. This module records those fields and signs over them, but it
+//!   cannot prove two devices are in the same room — only the transport
+//!   can observe that. A signed attestation from a paired device is
+//!   trusted because the paired device is trusted, not because this
+//!   module measured distance.
+//! - **No pairing, no revocation list.** The caller passes the paired
+//!   list (from its own signed [`TwinManifest`]) and the revoked set
+//!   (resolved by the revocation module) as plain parameters.
+//!
+//! # Decoupling
+//!
+//! This module depends only on what already exists in `acm-twin`
+//! ([`TwinIdentity`], [`TwinId`], [`PairedDevice`]) plus
+//! `std` / `serde` / `ed25519-dalek`. It does not import the keychain
+//! biometric gate, the revocation module, or any `acm-net` transport
+//! code. The coordinator wires those pieces together afterwards.
+//!
+//! [`TwinManifest`]: crate::manifest::TwinManifest
+
+use acm_core::{DeviceId, TrustLevel};
+use ed25519_dalek::{Signature, Verifier, VerifyingKey};
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+use crate::identity::{unhex, TwinId, TwinIdentity};
+use crate::manifest::PairedDevice;
+
+/// Longest an attestation may live: 10 minutes. Presence is a
+/// right-now claim; anything older is stale by definition.
+pub const MAX_VALIDITY_SECS: u64 = 600;
+
+/// How fresh the local owner check must be when the attestation is
+/// issued: the OS biometric gate must have passed within 2 minutes.
+pub const MAX_CHECK_AGE_SECS: u64 = 120;
+
+/// Clock skew tolerated between devices when checking `issued_at`.
+pub const MAX_CLOCK_SKEW_SECS: u64 = 60;
+
+/// Method labels this module recognises. The list is deliberately
+/// closed: a new method must be added here on purpose, with a review
+/// of what it actually proves. `"os-biometric"` means "the operating
+/// system confirmed the owner locally (face / voice / fingerprint
+/// unlock, as the platform provides it)". It is a label only — no
+/// biometric data of any kind is attached to it.
+pub const KNOWN_METHODS: &[&str] = &["os-biometric"];
+
+/// The exact bytes that get signed. The format string is part of the
+/// signed payload: changing it invalidates old signatures, which is
+/// the point — a signature must not verify against a different
+/// meaning of the same bytes.
+// The eight signed fields are the attestation's whole meaning;
+// bundling them into a struct would only move the count elsewhere.
+#[allow(clippy::too_many_arguments)]
+fn payload_bytes(
+    attester: &TwinId,
+    owner: &TwinId,
+    issued_at: u64,
+    expires_at: u64,
+    method: &str,
+    device_id: &DeviceId,
+    peer_endpoint_id: &str,
+    transport: &str,
+) -> Vec<u8> {
+    format!(
+        "presence-attestation-v1|{}|{}|{}|{}|{}|{}|{}|{}",
+        attester.0,
+        owner.0,
+        issued_at,
+        expires_at,
+        method,
+        device_id.0,
+        peer_endpoint_id,
+        transport
+    )
+    .into_bytes()
+}
+
+/// Errors from presence attestation. Verification never returns a bare
+/// bool: the caller gets the precise reason an attestation was refused.
+#[derive(Debug, Error, PartialEq, Eq)]
+pub enum AttestationError {
+    #[error("an attestation may only be issued for the attester's own Twin")]
+    WrongOwner,
+    #[error("unknown or empty owner-check method label")]
+    MethodUnknown,
+    #[error("the transport label must not be empty")]
+    InvalidTransport,
+    #[error("the local owner check is stale or in the future")]
+    StaleOwnerCheck,
+    #[error("validity must be between 1 and {MAX_VALIDITY_SECS} seconds")]
+    InvalidValidity,
+    #[error("the attesting device is not in the caller's paired-device list")]
+    NotPaired,
+    #[error("the attester Twin is revoked")]
+    Revoked,
+    #[error("the attestation has expired")]
+    Expired,
+    #[error("the attestation claims to be issued in the future")]
+    NotYetValid,
+    #[error("the attestation signature does not verify against the attester's key")]
+    BadSignature,
+    #[error("the attester Twin id is not a valid public key")]
+    BadKey,
+}
+
+/// Proof that the local owner check passed, produced by the caller.
+///
+/// The caller is the OS-biometric keychain gate: it asks the platform
+/// to verify the owner (face / voice unlock) and, if the platform says
+/// yes, hands this module a `LocalOwnerCheck`. This struct carries
+/// only the method label and the time — never any biometric data.
+/// This module never performs a biometric check itself.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LocalOwnerCheck {
+    /// Plain label, e.g. `"os-biometric"`. Must be in [`KNOWN_METHODS`].
+    pub method: String,
+    /// Unix seconds when the OS gate reported the owner verified.
+    pub verified_at: u64,
+}
+
+impl LocalOwnerCheck {
+    pub fn new(method: &str, verified_at: u64) -> Self {
+        Self {
+            method: method.to_string(),
+            verified_at,
+        }
+    }
+}
+
+/// Proximity / transport info, supplied by the transport layer.
+///
+/// This is recorded data, not a proof: the transport discovered the
+/// peer and observed the endpoint the attestation came from. This
+/// module signs over these fields so they cannot be altered after
+/// signing, but it cannot itself verify that two devices are in the
+/// same room — that observation belongs to the transport.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Proximity {
+    /// The attesting device, as recorded in the paired-device list.
+    pub device_id: DeviceId,
+    /// Transport-level endpoint id observed when the attestation
+    /// arrived (e.g. the iroh endpoint id). May be empty when the
+    /// attestation was produced locally rather than received over a
+    /// transport.
+    pub peer_endpoint_id: String,
+    /// Transport label, e.g. `"iroh"` or `"mdns-lan"`.
+    pub transport: String,
+}
+
+impl Proximity {
+    pub fn new(device_id: DeviceId, peer_endpoint_id: &str, transport: &str) -> Self {
+        Self {
+            device_id,
+            peer_endpoint_id: peer_endpoint_id.to_string(),
+            transport: transport.to_string(),
+        }
+    }
+}
+
+/// A signed presence attestation: "this paired device verified its
+/// Twin owner locally at this time".
+///
+/// What travels between devices is only this struct. It contains no
+/// biometric data of any kind — no face templates, no voiceprints, no
+/// samples. The receiving device trusts it because it trusts the
+/// paired device that signed it, not because it saw a face or heard
+/// a voice.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Attestation {
+    /// The Twin that issued the attestation. Must equal `owner`.
+    pub attester: TwinId,
+    /// The Twin whose owner was verified locally. Must equal `attester`.
+    pub owner: TwinId,
+    /// Unix seconds when the attestation was issued.
+    pub issued_at: u64,
+    /// Unix seconds after which the attestation must not be accepted.
+    pub expires_at: u64,
+    /// Plain method label, e.g. `"os-biometric"`. Never biometric data.
+    pub method: String,
+    /// The attesting device, as recorded in the paired-device list.
+    pub device_id: DeviceId,
+    /// Transport-level endpoint id observed for the attesting device.
+    pub peer_endpoint_id: String,
+    /// Transport label, e.g. `"iroh"` or `"mdns-lan"`.
+    pub transport: String,
+    /// Ed25519 signature by the attester Twin over all fields above.
+    pub signature: Vec<u8>,
+}
+
+impl Attestation {
+    fn payload(&self) -> Vec<u8> {
+        payload_bytes(
+            &self.attester,
+            &self.owner,
+            self.issued_at,
+            self.expires_at,
+            &self.method,
+            &self.device_id,
+            &self.peer_endpoint_id,
+            &self.transport,
+        )
+    }
+}
+
+/// Issue a presence attestation for the Twin's own owner.
+///
+/// `identity` is the attesting Twin. `owner` must be that Twin's own
+/// id — a device vouches only for its own owner, so issuing for any
+/// other Twin is refused with [`AttestationError::WrongOwner`].
+///
+/// `check` is the caller-supplied proof that the local owner check
+/// passed (produced by the OS-biometric gate). It must be fresh:
+/// verified no more than [`MAX_CHECK_AGE_SECS`] before `issued_at`,
+/// and not in the future. `validity_secs` must be between 1 and
+/// [`MAX_VALIDITY_SECS`].
+pub fn issue_attestation(
+    identity: &TwinIdentity,
+    owner: &TwinId,
+    check: &LocalOwnerCheck,
+    proximity: &Proximity,
+    issued_at: u64,
+    validity_secs: u64,
+) -> Result<Attestation, AttestationError> {
+    // A device vouches only for its own owner.
+    if owner != &identity.twin_id() {
+        return Err(AttestationError::WrongOwner);
+    }
+    if !KNOWN_METHODS.contains(&check.method.as_str()) {
+        return Err(AttestationError::MethodUnknown);
+    }
+    if check.verified_at > issued_at || issued_at - check.verified_at > MAX_CHECK_AGE_SECS {
+        return Err(AttestationError::StaleOwnerCheck);
+    }
+    if validity_secs == 0 || validity_secs > MAX_VALIDITY_SECS {
+        return Err(AttestationError::InvalidValidity);
+    }
+    if proximity.transport.trim().is_empty() {
+        return Err(AttestationError::InvalidTransport);
+    }
+    let expires_at = issued_at + validity_secs;
+    let attester = identity.twin_id();
+    let signature = identity.sign_bytes(&payload_bytes(
+        &attester,
+        owner,
+        issued_at,
+        expires_at,
+        &check.method,
+        &proximity.device_id,
+        &proximity.peer_endpoint_id,
+        &proximity.transport,
+    ));
+    Ok(Attestation {
+        attester,
+        owner: owner.clone(),
+        issued_at,
+        expires_at,
+        method: check.method.clone(),
+        device_id: proximity.device_id.clone(),
+        peer_endpoint_id: proximity.peer_endpoint_id.clone(),
+        transport: proximity.transport.clone(),
+        signature,
+    })
+}
+
+/// Verify a received presence attestation.
+///
+/// `paired_devices` is the verifier's own paired-device list, taken
+/// from its signed manifest — the attesting device must be in it with
+/// a trust level other than `Untrusted`. `revoked_twin_ids` is the
+/// already-resolved set of revoked Twin ids, supplied by the
+/// revocation module. `now_secs` is the verifier's current Unix time
+/// (passed in so verification is deterministic and testable).
+///
+/// Checks, in order: the method label is recognised; the attestation
+/// is for the attester's own Twin; the attester is not revoked; the
+/// attesting device is paired; the attestation is within its validity
+/// window; the signature verifies against the attester's public key
+/// (recovered from the attester Twin id, which is the hex of that key).
+///
+/// Returns `Ok(())` only when every check passes. On failure returns
+/// the precise [`AttestationError`], never a bare bool.
+pub fn verify_attestation(
+    attestation: &Attestation,
+    paired_devices: &[PairedDevice],
+    revoked_twin_ids: &[TwinId],
+    now_secs: u64,
+) -> Result<(), AttestationError> {
+    if !KNOWN_METHODS.contains(&attestation.method.as_str()) {
+        return Err(AttestationError::MethodUnknown);
+    }
+    // A device vouches only for its own owner.
+    if attestation.owner != attestation.attester {
+        return Err(AttestationError::WrongOwner);
+    }
+    if revoked_twin_ids.contains(&attestation.attester) {
+        return Err(AttestationError::Revoked);
+    }
+    let paired = paired_devices
+        .iter()
+        .any(|d| d.device_id == attestation.device_id && d.trust != TrustLevel::Untrusted);
+    if !paired {
+        return Err(AttestationError::NotPaired);
+    }
+    if now_secs > attestation.expires_at {
+        return Err(AttestationError::Expired);
+    }
+    if attestation.issued_at > now_secs + MAX_CLOCK_SKEW_SECS {
+        return Err(AttestationError::NotYetValid);
+    }
+    let id_bytes = unhex(&attestation.attester.0).map_err(|_| AttestationError::BadKey)?;
+    let public_key: [u8; 32] = id_bytes.try_into().map_err(|_| AttestationError::BadKey)?;
+    let vk = VerifyingKey::from_bytes(&public_key).map_err(|_| AttestationError::BadKey)?;
+    let sig_bytes: [u8; 64] = attestation
+        .signature
+        .as_slice()
+        .try_into()
+        .map_err(|_| AttestationError::BadSignature)?;
+    let sig = Signature::from_bytes(&sig_bytes);
+    vk.verify(&attestation.payload(), &sig)
+        .map_err(|_| AttestationError::BadSignature)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Fixed "now" so tests are deterministic: 2026-12-07 12:00:00 UTC.
+    const NOW: u64 = 1_796_000_000;
+
+    fn twin_a() -> TwinIdentity {
+        TwinIdentity::generate()
+    }
+
+    fn paired_list() -> Vec<PairedDevice> {
+        vec![PairedDevice::new(
+            DeviceId("device-a".into()),
+            TrustLevel::Paired,
+            "Twin A device",
+        )]
+    }
+
+    fn proximity() -> Proximity {
+        Proximity::new(DeviceId("device-a".into()), "endpoint-a", "iroh")
+    }
+
+    fn fresh_check() -> LocalOwnerCheck {
+        LocalOwnerCheck::new("os-biometric", NOW)
+    }
+
+    fn good_attestation() -> (TwinIdentity, Attestation) {
+        let twin = twin_a();
+        let att = issue_attestation(
+            &twin,
+            &twin.twin_id(),
+            &fresh_check(),
+            &proximity(),
+            NOW,
+            300,
+        )
+        .unwrap();
+        (twin, att)
+    }
+
+    /// Build an attestation by hand and sign it directly, so tests can
+    /// exercise the verifier on inputs `issue_attestation` would never
+    /// produce (e.g. an unknown method label, or an owner that is not
+    /// the attester).
+    #[allow(clippy::too_many_arguments)]
+    fn hand_signed(
+        signer: &TwinIdentity,
+        attester: TwinId,
+        owner: TwinId,
+        issued_at: u64,
+        expires_at: u64,
+        method: &str,
+        device_id: DeviceId,
+        peer_endpoint_id: &str,
+        transport: &str,
+    ) -> Attestation {
+        let signature = signer.sign_bytes(&payload_bytes(
+            &attester,
+            &owner,
+            issued_at,
+            expires_at,
+            method,
+            &device_id,
+            peer_endpoint_id,
+            transport,
+        ));
+        Attestation {
+            attester,
+            owner,
+            issued_at,
+            expires_at,
+            method: method.to_string(),
+            device_id,
+            peer_endpoint_id: peer_endpoint_id.to_string(),
+            transport: transport.to_string(),
+            signature,
+        }
+    }
+
+    #[test]
+    fn issue_verify_round_trip() {
+        let (twin, att) = good_attestation();
+        assert_eq!(att.attester, twin.twin_id());
+        assert_eq!(att.owner, twin.twin_id());
+        assert_eq!(att.expires_at, NOW + 300);
+        assert_eq!(att.method, "os-biometric");
+        assert!(verify_attestation(&att, &paired_list(), &[], NOW).is_ok());
+    }
+
+    #[test]
+    fn issue_for_another_owners_twin_refused() {
+        let twin_a = twin_a();
+        let twin_b = TwinIdentity::generate();
+        let err = issue_attestation(
+            &twin_a,
+            &twin_b.twin_id(),
+            &fresh_check(),
+            &proximity(),
+            NOW,
+            300,
+        )
+        .unwrap_err();
+        assert_eq!(err, AttestationError::WrongOwner);
+    }
+
+    #[test]
+    fn expired_attestation_rejected() {
+        let (_twin, att) = good_attestation();
+        // 300s validity: expired one second after the window ends.
+        let err = verify_attestation(&att, &paired_list(), &[], NOW + 301).unwrap_err();
+        assert_eq!(err, AttestationError::Expired);
+    }
+
+    #[test]
+    fn unattested_unpaired_device_rejected() {
+        let (_twin, att) = good_attestation();
+        // Empty paired list: the attesting device is unknown to us.
+        let err = verify_attestation(&att, &[], &[], NOW).unwrap_err();
+        assert_eq!(err, AttestationError::NotPaired);
+        // And a paired list that names a different device.
+        let other = vec![PairedDevice::new(
+            DeviceId("someone-elses-device".into()),
+            TrustLevel::Paired,
+            "Twin B device",
+        )];
+        let err = verify_attestation(&att, &other, &[], NOW).unwrap_err();
+        assert_eq!(err, AttestationError::NotPaired);
+    }
+
+    #[test]
+    fn untrusted_paired_entry_does_not_count() {
+        let (_twin, att) = good_attestation();
+        let untrusted = vec![PairedDevice::new(
+            DeviceId("device-a".into()),
+            TrustLevel::Untrusted,
+            "Twin A device",
+        )];
+        let err = verify_attestation(&att, &untrusted, &[], NOW).unwrap_err();
+        assert_eq!(err, AttestationError::NotPaired);
+    }
+
+    #[test]
+    fn revoked_attester_rejected() {
+        let (twin, att) = good_attestation();
+        let revoked = vec![twin.twin_id()];
+        let err = verify_attestation(&att, &paired_list(), &revoked, NOW).unwrap_err();
+        assert_eq!(err, AttestationError::Revoked);
+    }
+
+    #[test]
+    fn tampered_signature_rejected() {
+        let (_twin, mut att) = good_attestation();
+        att.signature[0] ^= 0xff;
+        let err = verify_attestation(&att, &paired_list(), &[], NOW).unwrap_err();
+        assert_eq!(err, AttestationError::BadSignature);
+    }
+
+    #[test]
+    fn tampered_field_rejected() {
+        let (_twin, mut att) = good_attestation();
+        // Extend the expiry after signing: the signature no longer
+        // covers the payload.
+        att.expires_at = NOW + 10_000;
+        let err = verify_attestation(&att, &paired_list(), &[], NOW).unwrap_err();
+        assert_eq!(err, AttestationError::BadSignature);
+    }
+
+    #[test]
+    fn method_label_validated() {
+        // Empty method refused at issue.
+        let twin = twin_a();
+        let err = issue_attestation(
+            &twin,
+            &twin.twin_id(),
+            &LocalOwnerCheck::new("", NOW),
+            &proximity(),
+            NOW,
+            300,
+        )
+        .unwrap_err();
+        assert_eq!(err, AttestationError::MethodUnknown);
+
+        // Unknown method refused at issue too.
+        let err = issue_attestation(
+            &twin,
+            &twin.twin_id(),
+            &LocalOwnerCheck::new("retina-scan-v9", NOW),
+            &proximity(),
+            NOW,
+            300,
+        )
+        .unwrap_err();
+        assert_eq!(err, AttestationError::MethodUnknown);
+
+        // ...and rejected at verify even if it arrives correctly signed.
+        let att = hand_signed(
+            &twin,
+            twin.twin_id(),
+            twin.twin_id(),
+            NOW,
+            NOW + 300,
+            "retina-scan-v9",
+            DeviceId("device-a".into()),
+            "endpoint-a",
+            "iroh",
+        );
+        let err = verify_attestation(&att, &paired_list(), &[], NOW).unwrap_err();
+        assert_eq!(err, AttestationError::MethodUnknown);
+    }
+
+    #[test]
+    fn attestation_for_a_different_owner_rejected_at_verify() {
+        let twin_a = twin_a();
+        let twin_b = TwinIdentity::generate();
+        // Signed by Twin A, but claiming to vouch for Twin B's owner.
+        let att = hand_signed(
+            &twin_a,
+            twin_a.twin_id(),
+            twin_b.twin_id(),
+            NOW,
+            NOW + 300,
+            "os-biometric",
+            DeviceId("device-a".into()),
+            "endpoint-a",
+            "iroh",
+        );
+        let err = verify_attestation(&att, &paired_list(), &[], NOW).unwrap_err();
+        assert_eq!(err, AttestationError::WrongOwner);
+    }
+
+    #[test]
+    fn stale_owner_check_refused_at_issue() {
+        let twin = twin_a();
+        // Owner check passed more than MAX_CHECK_AGE_SECS ago.
+        let stale = LocalOwnerCheck::new("os-biometric", NOW - MAX_CHECK_AGE_SECS - 1);
+        let err =
+            issue_attestation(&twin, &twin.twin_id(), &stale, &proximity(), NOW, 300).unwrap_err();
+        assert_eq!(err, AttestationError::StaleOwnerCheck);
+        // And a check claiming a future verification time.
+        let future = LocalOwnerCheck::new("os-biometric", NOW + 10);
+        let err =
+            issue_attestation(&twin, &twin.twin_id(), &future, &proximity(), NOW, 300).unwrap_err();
+        assert_eq!(err, AttestationError::StaleOwnerCheck);
+    }
+
+    #[test]
+    fn validity_bounds_enforced_at_issue() {
+        let twin = twin_a();
+        let err = issue_attestation(&twin, &twin.twin_id(), &fresh_check(), &proximity(), NOW, 0)
+            .unwrap_err();
+        assert_eq!(err, AttestationError::InvalidValidity);
+        let err = issue_attestation(
+            &twin,
+            &twin.twin_id(),
+            &fresh_check(),
+            &proximity(),
+            NOW,
+            MAX_VALIDITY_SECS + 1,
+        )
+        .unwrap_err();
+        assert_eq!(err, AttestationError::InvalidValidity);
+    }
+
+    #[test]
+    fn issued_in_the_future_rejected() {
+        let (_twin, att) = good_attestation();
+        // Verified well before the attestation claims to be issued.
+        let err = verify_attestation(&att, &paired_list(), &[], NOW - MAX_CLOCK_SKEW_SECS - 1)
+            .unwrap_err();
+        assert_eq!(err, AttestationError::NotYetValid);
+    }
+}
+```
+
 ## `acm-twin/src/context.rs`
 
 ```rust
@@ -4838,6 +7665,716 @@ mod tests {
 }
 ```
 
+## `acm-twin/src/keychain.rs`
+
+```rust
+//! Twin private keys in the OS keychain, with an encrypted-file fallback.
+//!
+//! GitHub issue #1: the Twin private key and recovery key used to live in
+//! plain JSON on disk. This module moves them into the platform credential
+//! store via the `keyring` crate (Apache-2.0, keyring 4.x `v1` feature):
+//!
+//! - macOS: Keychain Services
+//! - Windows: Windows Credential Manager
+//! - Linux: Secret Service (gnome-keyring, KWallet, …) over D-Bus
+//!
+//! Keys are stored as binary secrets (`Entry::set_secret` /
+//! `Entry::get_secret`), never as text, and key material is never logged
+//! or printed. Each key is one entry, identified by `(service, user)`
+//! where `user` is `"<twin-id>:signing"` or `"<twin-id>:recovery"`.
+//!
+//! # Headless Linux / no Secret Service
+//!
+//! On a machine with no Secret Service running (no D-Bus session bus,
+//! no gnome-keyring/KWallet), the platform store is unavailable and
+//! `detect_backend()` returns [`StorageBackend::EncryptedFile`]. The
+//! fallback reuses [`EncryptedTwinExport`] from `export.rs` — Argon2id +
+//! XChaCha20-Poly1305 over a whole [`TwinExport`] — and does not
+//! reimplement any encryption. The fallback file holds *both* keys plus
+//! the manifest, so its API works on a whole `TwinExport`, while the
+//! keychain API works per key. Callers must supply the passphrase; it is
+//! never stored alongside the file.
+//!
+//! The fallback is weaker than the keychain (its security is only as
+//! good as the passphrase), and that is stated on purpose. It exists so
+//! a headless machine can still hold Twin keys encrypted at rest instead
+//! of in plain JSON.
+//!
+//! # What this does not do
+//!
+//! - No secure-enclave storage yet: the keychain stores the raw 32-byte
+//!   Ed25519 private key, and loading it puts it in memory. Biometric
+//!   gating exists only as the [`BiometricGate`] trait plus the
+//!   [`NoBiometrics`] stub in this file — see that section for the real
+//!   per-platform OS paths and why they are UNPROVEN here.
+//! - No migration of keys already in plain JSON: use
+//!   [`EncryptedTwinExport`] / `TwinExport::to_json` for that, then
+//!   delete the plain file.
+//! - Nothing here ever prints or logs key bytes. Errors carry no key
+//!   material. This crate never creates, stores, or matches facial
+//!   recognition templates: biometrics are the OS's job, not ours.
+
+use std::path::Path;
+
+use keyring::Entry;
+use thiserror::Error;
+
+use crate::export::{EncryptedTwinExport, ExportError};
+use crate::identity::TwinId;
+use crate::manifest::TwinExport;
+
+/// Which store actually holds the Twin keys on this machine.
+///
+/// Explicit on purpose: callers — and tests — can see whether keys went
+/// to the OS keychain or to the encrypted-file fallback.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StorageBackend {
+    /// The platform credential store (macOS Keychain, Windows Credential
+    /// Manager, Linux Secret Service).
+    Keychain,
+    /// An [`EncryptedTwinExport`] JSON file on disk, protected by a
+    /// passphrase. Used when no platform store is available.
+    EncryptedFile,
+}
+
+#[derive(Debug, Error)]
+pub enum KeychainError {
+    /// No key is stored for this Twin (never stored, or deleted).
+    #[error("no key stored for this twin")]
+    NotFound,
+    /// The platform credential store is unavailable on this machine
+    /// (for example, no Secret Service on headless Linux).
+    #[error("the OS keychain is unavailable on this machine")]
+    Unavailable,
+    /// The platform credential store rejected the operation.
+    #[error("the OS keychain operation failed")]
+    StoreFailed,
+    /// A stored secret did not have the expected length for a key.
+    #[error("stored key has the wrong length")]
+    BadLength,
+    /// Biometric unlock is not available on this machine: no biometric
+    /// hardware, nothing enrolled, or no OS biometric API linked.
+    /// The key was not released.
+    #[error("biometric unlock is unavailable on this machine")]
+    BiometricsUnavailable,
+    /// A biometric check was attempted and did not pass (failed,
+    /// cancelled, or locked out). The key was not released.
+    #[error("the biometric check did not pass; the key was not released")]
+    BiometricCheckFailed,
+    /// The encrypted-file fallback could not encrypt/decrypt.
+    /// Carries no key material.
+    #[error("encrypted-file fallback failed")]
+    FileFallback(#[from] ExportError),
+    /// Reading or writing the fallback file failed.
+    #[error("reading or writing the fallback file failed")]
+    Io(#[from] std::io::Error),
+}
+
+fn map_keyring_error(err: keyring::Error) -> KeychainError {
+    match err {
+        keyring::Error::NoEntry => KeychainError::NotFound,
+        keyring::Error::NoDefaultStore
+        | keyring::Error::PlatformFailure(_)
+        | keyring::Error::NoStorageAccess(_) => KeychainError::Unavailable,
+        _ => KeychainError::StoreFailed,
+    }
+}
+
+/// Is the platform credential store usable on this machine?
+///
+/// This initialises the store once (the same check `Entry::new` does)
+/// and reports the result. `false` on headless Linux with no Secret
+/// Service, and on any platform whose store cannot be reached.
+pub fn keychain_available() -> bool {
+    Entry::store_status().is_ok()
+}
+
+/// Which backend should hold Twin keys on this machine?
+///
+/// [`StorageBackend::Keychain`] when the platform store is available,
+/// [`StorageBackend::EncryptedFile`] otherwise. Callers that need the
+/// file fallback must then use [`store_twin_keys_file`] /
+/// [`load_twin_keys_file`] with a path and passphrase of their own
+/// choosing — this function picks the backend, it does not pick a file.
+pub fn detect_backend() -> StorageBackend {
+    if keychain_available() {
+        StorageBackend::Keychain
+    } else {
+        StorageBackend::EncryptedFile
+    }
+}
+
+fn signing_user(twin_id: &TwinId) -> String {
+    format!("{}:signing", twin_id.0)
+}
+
+fn recovery_user(twin_id: &TwinId) -> String {
+    format!("{}:recovery", twin_id.0)
+}
+
+fn store_secret(service: &str, user: &str, key: &[u8; 32]) -> Result<(), KeychainError> {
+    let entry = Entry::new(service, user).map_err(map_keyring_error)?;
+    entry.set_secret(key).map_err(map_keyring_error)
+}
+
+fn load_secret(service: &str, user: &str) -> Result<[u8; 32], KeychainError> {
+    let entry = Entry::new(service, user).map_err(map_keyring_error)?;
+    let bytes = entry.get_secret().map_err(map_keyring_error)?;
+    bytes.try_into().map_err(|_| KeychainError::BadLength)
+}
+
+fn delete_secret(service: &str, user: &str) -> Result<(), KeychainError> {
+    let entry = Entry::new(service, user).map_err(map_keyring_error)?;
+    match entry.delete_credential() {
+        // Deleting a key that is already gone is not an error.
+        Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
+        Err(err) => Err(map_keyring_error(err)),
+    }
+}
+
+/// Store a Twin's day-to-day signing private key in the OS keychain.
+///
+/// `service` groups entries for one application (for example
+/// `"acm-twin"`); `twin_id` scopes the entry to one Twin. The key is
+/// stored as bytes and is never logged.
+pub fn store_twin_key(
+    service: &str,
+    twin_id: &TwinId,
+    private_key: &[u8; 32],
+) -> Result<(), KeychainError> {
+    store_secret(service, &signing_user(twin_id), private_key)
+}
+
+/// Load a Twin's signing private key from the OS keychain.
+///
+/// Returns [`KeychainError::NotFound`] when no key was stored for this
+/// Twin — including when the `twin_id` is simply wrong.
+pub fn load_twin_key(service: &str, twin_id: &TwinId) -> Result<[u8; 32], KeychainError> {
+    load_secret(service, &signing_user(twin_id))
+}
+
+/// Delete a Twin's signing private key from the OS keychain.
+///
+/// Deleting a key that is not there succeeds.
+pub fn delete_twin_key(service: &str, twin_id: &TwinId) -> Result<(), KeychainError> {
+    delete_secret(service, &signing_user(twin_id))
+}
+
+/// Store a Twin's recovery private key in the OS keychain.
+///
+/// The recovery key never signs ordinary work; keeping it under a
+/// separate entry from the signing key means a caller can hold, load,
+/// or delete one without touching the other.
+pub fn store_recovery_key(
+    service: &str,
+    twin_id: &TwinId,
+    private_key: &[u8; 32],
+) -> Result<(), KeychainError> {
+    store_secret(service, &recovery_user(twin_id), private_key)
+}
+
+/// Load a Twin's recovery private key from the OS keychain.
+pub fn load_recovery_key(service: &str, twin_id: &TwinId) -> Result<[u8; 32], KeychainError> {
+    load_secret(service, &recovery_user(twin_id))
+}
+
+/// Delete a Twin's recovery private key from the OS keychain.
+///
+/// Deleting a key that is not there succeeds.
+pub fn delete_recovery_key(service: &str, twin_id: &TwinId) -> Result<(), KeychainError> {
+    delete_secret(service, &recovery_user(twin_id))
+}
+
+/// Encrypted-file fallback: store both Twin keys (and the manifest) in
+/// one [`EncryptedTwinExport`] JSON file.
+///
+/// This is the fallback for machines where [`detect_backend()`] returns
+/// [`StorageBackend::EncryptedFile`]. It reuses `export.rs` — Argon2id
+/// + XChaCha20-Poly1305 — and writes only the encrypted JSON to `path`.
+///
+/// The passphrase is the caller's to keep; a wrong passphrase fails
+/// decryption on load, it does not produce a garbled Twin.
+pub fn store_twin_keys_file(
+    path: &Path,
+    passphrase: &str,
+    export: &TwinExport,
+) -> Result<(), KeychainError> {
+    let encrypted = EncryptedTwinExport::encrypt(export, passphrase)?;
+    let json = encrypted.to_json()?;
+    std::fs::write(path, json)?;
+    Ok(())
+}
+
+/// Encrypted-file fallback: load both Twin keys (and the manifest) back
+/// from an [`EncryptedTwinExport`] JSON file.
+///
+/// Fails with [`KeychainError::Io`] when the file is missing,
+/// [`KeychainError::FileFallback`] when the passphrase is wrong or the
+/// file was tampered with.
+pub fn load_twin_keys_file(path: &Path, passphrase: &str) -> Result<TwinExport, KeychainError> {
+    let json = std::fs::read_to_string(path)?;
+    let encrypted = EncryptedTwinExport::from_json(&json)?;
+    let export = encrypted.decrypt(passphrase)?;
+    Ok(export)
+}
+
+// ── Biometric-gated unlock ──────────────────────────────────────────
+//
+// HARD CONSTRAINT, stated once and enforced by what is *not* in this
+// file: this app NEVER creates, stores, or matches facial recognition
+// templates. There is no face-detection or face-matching code or
+// dependency here, no face embeddings, no face templates in the repo
+// or on disk. Biometric matching is done entirely by the operating
+// system; the app only ever receives a yes/no — and, on the strong
+// per-platform paths below, the OS only releases the stored secret
+// after the check passes.
+//
+// # The interface
+//
+// [`BiometricGate`] is the gating interface. A real implementation
+// asks the OS to run its biometric prompt and returns the Twin key
+// only when the OS releases it. Gating is opt-in: the plain
+// `store_*` / `load_*` functions above keep working without any
+// gate, and a caller that never constructs a gate never prompts.
+//
+// # What is real here, and what is a stub
+//
+// In this build the only implementation is [`NoBiometrics`], which
+// always returns [`KeychainError::BiometricsUnavailable`]. This Linux
+// sandbox has no biometric hardware and no Windows Hello / Touch ID /
+// Face ID, so nothing here is proven on real hardware — the trait,
+// the stub, and the tests below are UNPROVEN on real hardware until
+// a platform implementation is built and run on a real device.
+//
+// # The real per-platform paths (documented, not implemented here)
+//
+// macOS / iOS — the keyring ecosystem already has a biometric path:
+// the `apple-native-keyring-store` crate, `protected` module, with
+// `AccessPolicy::RequireUserPresence` ("each access requires biometry
+// or the device passcode"), selected per entry with the
+// `access-policy = "require-user-presence"` modifier via keyring-core
+// `Entry::new_with_modifiers`. That is the path a real macOS/iOS
+// `BiometricGate` should use: the secret is stored under the
+// biometric access policy, so the OS itself refuses to release it
+// until Face ID / Touch ID passes. Requirements, verified against
+// the crate docs: code-signed app with a provisioning profile,
+// macOS 10.15 or later; command-line tools cannot use it. The raw
+// Security-framework equivalent is
+// `SecAccessControlCreateWithFlags` with the `.biometryCurrentSet`
+// flag plus `kSecAttrAccessControl` on the keychain item, with
+// availability checked via
+// `LAContext.canEvaluatePolicy(.deviceOwnerAuthenticationWithBiometrics)`.
+//
+// Windows — `Windows.Security.Credentials.UI.UserConsentVerifier`:
+// `CheckAvailabilityAsync` to probe, `RequestVerificationAsync` to
+// prompt (UWP), or `UserConsentVerifierInterop
+// .RequestVerificationForWindowAsync` for desktop apps, which needs
+// the window handle. The strong form is TPM-backed:
+// `KeyCredentialManager` (`IsSupportedAsync`, `RequestCreateAsync`,
+// `OpenAsync`, `KeyCredential.RequestSignAsync`): the private key
+// never leaves the TPM and Windows Hello releases it per use.
+//
+// SECURITY WARNING, verified from the platform docs: a bare boolean
+// gate — `LAContext.evaluatePolicy` / `UserConsentVerifier` returning
+// "verified" and then reading a normally-stored key — is only a
+// client-side check. On Apple it is classified CWE-288 (OWASP MASTG
+// fails apps that rely on it alone); on Windows the same pattern is
+// bypassable by a local attacker. A real `BiometricGate` must bind
+// the secret to the biometric in the OS (Apple access-control item /
+// Windows TPM key), so there is no alternate path that skips the
+// check. The trait is shaped for that: implementations return the
+// key only as the OS releases it, they do not check-then-read.
+//
+// Linux — there is no standard biometric-gated secret store. The
+// Secret Service (gnome-keyring / KWallet) has no biometric binding,
+// and fprintd is not wired to the keychain. On Linux the honest
+// answer is [`NoBiometrics`] plus the encrypted-file fallback, or a
+// passphrase, until a platform story exists.
+//
+// Sources for the API names above: docs.rs `keyring` (v1 module),
+// docs.rs `apple-native-keyring-store` (`protected` module,
+// `AccessPolicy`), Microsoft Learn `UserConsentVerifier` and
+// Windows Hello docs. The umbrella `keyring` crate used by this
+// module exposes NO biometric-gating API at all — its macOS backend
+// is the legacy login Keychain, not biometric-gated by default.
+
+/// OS biometric gate for Twin keys.
+///
+/// A real implementation asks the operating system to run its
+/// biometric prompt (Windows Hello face/fingerprint, macOS Touch ID /
+/// Face ID) and returns the Twin key only when the OS releases it.
+/// The OS does the biometric matching; this app never sees a face,
+/// a fingerprint, or any biometric template.
+///
+/// Gating is opt-in: nothing in this module consults a gate unless
+/// the caller explicitly calls one of these methods.
+pub trait BiometricGate {
+    /// Can this gate actually prompt for biometrics on this machine,
+    /// right now? `false` means: don't prompt, don't pretend — use
+    /// the plain keychain path or the encrypted-file fallback instead.
+    fn biometrics_available(&self) -> bool;
+
+    /// Run the OS biometric check and, only if it passes, return the
+    /// Twin's day-to-day signing private key.
+    ///
+    /// Fails with [`KeychainError::BiometricsUnavailable`] when this
+    /// machine cannot do biometrics, [`KeychainError::BiometricCheckFailed`]
+    /// when the check was attempted and did not pass, and
+    /// [`KeychainError::NotFound`] when no key is stored for this Twin.
+    fn unlock_twin_key(&self, service: &str, twin_id: &TwinId) -> Result<[u8; 32], KeychainError>;
+
+    /// Run the OS biometric check and, only if it passes, return the
+    /// Twin's recovery private key.
+    fn unlock_recovery_key(
+        &self,
+        service: &str,
+        twin_id: &TwinId,
+    ) -> Result<[u8; 32], KeychainError>;
+}
+
+/// The biometric gate for machines with no biometrics.
+///
+/// Always reports unavailable and never returns a key — not a panic,
+/// not a silent success. This is the only implementation in this
+/// build: this Linux sandbox has no biometric hardware and no
+/// Windows Hello / Touch ID / Face ID. UNPROVEN on real hardware
+/// until a platform implementation is built and run on a real device.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct NoBiometrics;
+
+impl BiometricGate for NoBiometrics {
+    fn biometrics_available(&self) -> bool {
+        false
+    }
+
+    fn unlock_twin_key(
+        &self,
+        _service: &str,
+        _twin_id: &TwinId,
+    ) -> Result<[u8; 32], KeychainError> {
+        Err(KeychainError::BiometricsUnavailable)
+    }
+
+    fn unlock_recovery_key(
+        &self,
+        _service: &str,
+        _twin_id: &TwinId,
+    ) -> Result<[u8; 32], KeychainError> {
+        Err(KeychainError::BiometricsUnavailable)
+    }
+}
+
+/// Is OS biometric unlock available on this machine, right now?
+///
+/// In this build this always returns `false`: the only gate linked
+/// is [`NoBiometrics`], and no platform biometric API is called. On
+/// a real Windows/macOS build this must query the OS instead —
+/// `UserConsentVerifier.CheckAvailabilityAsync` on Windows,
+/// `LAContext.canEvaluatePolicy(.deviceOwnerAuthenticationWithBiometrics)`
+/// on Apple platforms — and must not be faked to `true`.
+pub fn biometrics_available() -> bool {
+    NoBiometrics.biometrics_available()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::identity::TwinIdentity;
+    use crate::manifest::TwinProfile;
+    use crate::{PairedDevice, TwinContext};
+    use acm_core::{DeviceId, TrustLevel};
+
+    const SERVICE: &str = "acm-twin-test";
+
+    fn sample_export() -> TwinExport {
+        let twin = TwinIdentity::generate();
+        let mut ctx = TwinContext::new();
+        ctx.set("pref.tone", "warm");
+        let manifest = twin
+            .sign_manifest(
+                TwinProfile::new("Alex"),
+                ctx,
+                vec![PairedDevice::new(
+                    DeviceId("laptop".into()),
+                    TrustLevel::Paired,
+                    "laptop",
+                )],
+            )
+            .unwrap();
+        TwinExport {
+            signing_private_key: twin.signing_private_key_bytes(),
+            recovery_private_key: twin.recovery_private_key_bytes(),
+            manifest,
+        }
+    }
+
+    fn temp_path(name: &str) -> std::path::PathBuf {
+        std::env::temp_dir().join(format!("acm-twin-keychain-test-{name}.json"))
+    }
+
+    fn remove_quietly(path: &Path) {
+        let _ = std::fs::remove_file(path);
+    }
+
+    /// Skip the keychain round-trip test cleanly when no platform
+    /// store is available (headless Linux), instead of failing it.
+    /// Returns true when the test body should run.
+    fn keychain_present_or_skip() -> bool {
+        if keychain_available() {
+            true
+        } else {
+            eprintln!("SKIP: no OS keychain available on this machine (headless Linux?)");
+            false
+        }
+    }
+
+    #[test]
+    fn detect_backend_matches_store_status() {
+        // detect_backend() must agree with the raw store check, on any
+        // machine: Keychain exactly when the store initialises.
+        let expected = if keychain_available() {
+            StorageBackend::Keychain
+        } else {
+            StorageBackend::EncryptedFile
+        };
+        assert_eq!(detect_backend(), expected);
+    }
+
+    #[test]
+    fn keychain_signing_key_roundtrip() {
+        if !keychain_present_or_skip() {
+            return;
+        }
+        let twin = TwinIdentity::generate();
+        let id = twin.twin_id();
+        let key = twin.signing_private_key_bytes();
+        store_twin_key(SERVICE, &id, &key).unwrap();
+        let loaded = load_twin_key(SERVICE, &id).unwrap();
+        assert_eq!(loaded, key);
+        delete_twin_key(SERVICE, &id).unwrap();
+        assert!(matches!(
+            load_twin_key(SERVICE, &id),
+            Err(KeychainError::NotFound)
+        ));
+    }
+
+    #[test]
+    fn keychain_recovery_key_roundtrip() {
+        if !keychain_present_or_skip() {
+            return;
+        }
+        let twin = TwinIdentity::generate();
+        let id = twin.twin_id();
+        let key = twin.recovery_private_key_bytes();
+        store_recovery_key(SERVICE, &id, &key).unwrap();
+        let loaded = load_recovery_key(SERVICE, &id).unwrap();
+        assert_eq!(loaded, key);
+        // Signing and recovery live under separate entries: deleting
+        // the recovery key must not disturb the signing key.
+        store_twin_key(SERVICE, &id, &twin.signing_private_key_bytes()).unwrap();
+        delete_recovery_key(SERVICE, &id).unwrap();
+        assert!(matches!(
+            load_recovery_key(SERVICE, &id),
+            Err(KeychainError::NotFound)
+        ));
+        assert_eq!(
+            load_twin_key(SERVICE, &id).unwrap(),
+            twin.signing_private_key_bytes()
+        );
+        delete_twin_key(SERVICE, &id).unwrap();
+    }
+
+    #[test]
+    fn keychain_delete_is_idempotent() {
+        if !keychain_present_or_skip() {
+            return;
+        }
+        let twin = TwinIdentity::generate();
+        let id = twin.twin_id();
+        // Never stored: deleting must still succeed.
+        delete_twin_key(SERVICE, &id).unwrap();
+        delete_recovery_key(SERVICE, &id).unwrap();
+    }
+
+    #[test]
+    fn keychain_wrong_twin_is_not_found() {
+        if !keychain_present_or_skip() {
+            return;
+        }
+        let stored = TwinIdentity::generate();
+        let other = TwinIdentity::generate();
+        let key = stored.signing_private_key_bytes();
+        store_twin_key(SERVICE, &stored.twin_id(), &key).unwrap();
+        // A different Twin ID — the "wrong twin" — must not find it,
+        // and must not find the other Twin's recovery key either.
+        assert!(matches!(
+            load_twin_key(SERVICE, &other.twin_id()),
+            Err(KeychainError::NotFound)
+        ));
+        assert!(matches!(
+            load_recovery_key(SERVICE, &other.twin_id()),
+            Err(KeychainError::NotFound)
+        ));
+        delete_twin_key(SERVICE, &stored.twin_id()).unwrap();
+    }
+
+    #[test]
+    fn keychain_unavailable_maps_to_unavailable_not_notfound() {
+        // On a machine with no platform store, a load must report the
+        // store as unavailable — not "no key stored", which would be a
+        // lie. On a machine with a store, this test has nothing to
+        // check, so it passes vacuously.
+        if keychain_available() {
+            return;
+        }
+        let twin = TwinIdentity::generate();
+        let id = twin.twin_id();
+        assert!(matches!(
+            load_twin_key(SERVICE, &id),
+            Err(KeychainError::Unavailable)
+        ));
+        assert!(matches!(
+            store_twin_key(SERVICE, &id, &twin.signing_private_key_bytes()),
+            Err(KeychainError::Unavailable)
+        ));
+    }
+
+    #[test]
+    fn file_fallback_roundtrip() {
+        let path = temp_path("roundtrip");
+        remove_quietly(&path);
+        let export = sample_export();
+        store_twin_keys_file(&path, "correct horse battery staple", &export).unwrap();
+        // The file on disk must be encrypted JSON, never plain keys:
+        // it must not contain the twin id in the clear.
+        let on_disk = std::fs::read_to_string(&path).unwrap();
+        assert!(on_disk.contains("argon2id"));
+        assert!(!on_disk.contains(&export.manifest.twin_id.0));
+        let restored = load_twin_keys_file(&path, "correct horse battery staple").unwrap();
+        assert_eq!(restored.signing_private_key, export.signing_private_key);
+        assert_eq!(restored.recovery_private_key, export.recovery_private_key);
+        assert_eq!(restored.manifest.twin_id, export.manifest.twin_id);
+        assert!(restored.manifest.verify().is_ok());
+        remove_quietly(&path);
+    }
+
+    #[test]
+    fn file_fallback_missing_file_is_io_error() {
+        let path = temp_path("definitely-not-there");
+        remove_quietly(&path);
+        assert!(matches!(
+            load_twin_keys_file(&path, "passphrase"),
+            Err(KeychainError::Io(_))
+        ));
+    }
+
+    #[test]
+    fn file_fallback_wrong_passphrase_fails() {
+        let path = temp_path("wrong-passphrase");
+        remove_quietly(&path);
+        let export = sample_export();
+        store_twin_keys_file(&path, "right-passphrase", &export).unwrap();
+        assert!(matches!(
+            load_twin_keys_file(&path, "wrong-passphrase"),
+            Err(KeychainError::FileFallback(_))
+        ));
+        remove_quietly(&path);
+    }
+
+    #[test]
+    fn file_fallback_corrupted_file_fails() {
+        let path = temp_path("corrupted");
+        remove_quietly(&path);
+        let export = sample_export();
+        store_twin_keys_file(&path, "passphrase", &export).unwrap();
+        // Corrupt the stored bytes: flip a character deep in the file.
+        // A tampered file must fail decryption, never load a garbled Twin.
+        let mut on_disk = std::fs::read_to_string(&path).unwrap();
+        let mid = on_disk.len() / 2;
+        let mut bytes = on_disk.as_bytes().to_vec();
+        bytes[mid] ^= 0x01;
+        on_disk = String::from_utf8_lossy(&bytes).into_owned();
+        std::fs::write(&path, on_disk).unwrap();
+        assert!(matches!(
+            load_twin_keys_file(&path, "passphrase"),
+            Err(KeychainError::FileFallback(_))
+        ));
+        remove_quietly(&path);
+    }
+
+    #[test]
+    fn file_fallback_overwrite_replaces_keys() {
+        let path = temp_path("overwrite");
+        remove_quietly(&path);
+        let first = sample_export();
+        let second = sample_export();
+        store_twin_keys_file(&path, "passphrase", &first).unwrap();
+        store_twin_keys_file(&path, "passphrase", &second).unwrap();
+        let restored = load_twin_keys_file(&path, "passphrase").unwrap();
+        assert_eq!(restored.manifest.twin_id, second.manifest.twin_id);
+        assert_ne!(restored.manifest.twin_id, first.manifest.twin_id);
+        remove_quietly(&path);
+    }
+
+    #[test]
+    fn biometric_stub_reports_unavailable_never_a_key() {
+        // The stub must fail closed: a distinct BiometricsUnavailable
+        // error, not a panic, not a silent success, and never a key.
+        let gate = NoBiometrics;
+        assert!(!gate.biometrics_available());
+        assert!(!biometrics_available());
+        let twin = TwinIdentity::generate();
+        let id = twin.twin_id();
+        assert!(matches!(
+            gate.unlock_twin_key(SERVICE, &id),
+            Err(KeychainError::BiometricsUnavailable)
+        ));
+        assert!(matches!(
+            gate.unlock_recovery_key(SERVICE, &id),
+            Err(KeychainError::BiometricsUnavailable)
+        ));
+        // Even for a Twin whose keys exist in the plain store, the
+        // gate must not hand them out without a biometric check.
+        let path = temp_path("stub-must-not-leak");
+        remove_quietly(&path);
+        let export = sample_export();
+        store_twin_keys_file(&path, "passphrase", &export).unwrap();
+        assert!(matches!(
+            gate.unlock_twin_key(SERVICE, &export.manifest.twin_id),
+            Err(KeychainError::BiometricsUnavailable)
+        ));
+        remove_quietly(&path);
+    }
+
+    #[test]
+    fn biometric_gate_is_opt_in_plain_paths_need_no_gate() {
+        // Gating is opt-in: the plain store/load paths never consult
+        // a gate. Exercise that through the file fallback, which
+        // works on every machine including this one.
+        let path = temp_path("no-gate-needed");
+        remove_quietly(&path);
+        let export = sample_export();
+        store_twin_keys_file(&path, "passphrase", &export).unwrap();
+        let restored = load_twin_keys_file(&path, "passphrase").unwrap();
+        assert_eq!(restored.signing_private_key, export.signing_private_key);
+        assert_eq!(restored.recovery_private_key, export.recovery_private_key);
+        remove_quietly(&path);
+        // And where a platform keychain exists, the plain keychain
+        // path also works with no gate involved.
+        if keychain_present_or_skip() {
+            let twin = TwinIdentity::generate();
+            let id = twin.twin_id();
+            store_twin_key(SERVICE, &id, &twin.signing_private_key_bytes()).unwrap();
+            assert_eq!(
+                load_twin_key(SERVICE, &id).unwrap(),
+                twin.signing_private_key_bytes()
+            );
+            delete_twin_key(SERVICE, &id).unwrap();
+        }
+    }
+}
+```
+
 ## `acm-twin/src/lib.rs`
 
 ```rust
@@ -4849,16 +8386,25 @@ mod tests {
 //!
 //! Hard limits, stated in `COGNITIVE_TWIN.md` and repeated here:
 //! - Exported Twin files contain private keys in plain JSON. Do not share
-//!   them. Real storage must use the OS keychain / secure enclave.
-//! - No biometric unlock, no FHE, no ZK proofs, no consensus.
+//!   them. Real storage is `keychain`: the OS keychain where one exists,
+//!   else the encrypted-file fallback (`EncryptedTwinExport`).
+//! - Biometric unlock is a gate, not a matcher: `keychain::BiometricGate`
+//!   lets the OS check the owner and release the key. The only
+//!   implementation here is `NoBiometrics` (a stub) — no face or voice
+//!   matching code exists anywhere in this repo, by design.
+//! - No FHE, no ZK proofs, no consensus.
 //! - A signature proves possession of a key, not trust. Trust comes from
 //!   pairing, which is Phase 1 work.
 
+pub mod attestation;
 pub mod context;
 pub mod export;
 pub mod identity;
+pub mod keychain;
 pub mod manifest;
 pub mod memory;
+pub mod revocation;
+pub mod sync;
 
 pub use context::{ContextEntry, TwinContext};
 pub use export::{EncryptedTwinExport, ExportError};
@@ -5889,6 +9435,2303 @@ mod property_tests {
 }
 ```
 
+## `acm-twin/src/revocation.rs`
+
+```rust
+//! Twin-signed revocation list, carried as Twin Memory entries.
+//!
+//! GitHub issue #2: when a device is lost, stolen, or simply no
+//! longer trusted, the Twin must be able to say so — and every
+//! paired device must honour it by dropping the device from its
+//! paired list and refusing its tasks. There is no server and
+//! there must not be one, so revocations travel the same way
+//! Twin Memory travels: as signed entries in a [`TwinMemoryStore`],
+//! merged between devices with the same rules as any other memory.
+//!
+//! A revocation entry says "device X / key Y is revoked from this
+//! date", for a stated reason, signed by the Twin. It reuses the
+//! existing Twin Memory signing scheme — the signature on a
+//! revocation IS a [`SignedMemoryEntry`] signature, verified by
+//! [`SignedMemoryEntry::verify`]. No second signing scheme is
+//! invented here. The one shared contract is the payload format
+//! string in `memory.rs` (`entry_payload`): it is reproduced
+//! verbatim in [`memory_entry_payload`] below, and the two must
+//! stay in sync. If `memory.rs` ever changes that format, this
+//! module's signatures stop verifying, and the round-trip tests
+//! in this file will say so loudly.
+//!
+//! Revocation is permanent and monotonic:
+//! - A revocation entry is never deleted by a merge. Merging an
+//!   old (pre-revocation) store into a post-revocation store
+//!   leaves the revocation untouched, because
+//!   [`TwinMemoryStore::merge`] only touches keys the other store
+//!   has — it never deletes a key the other store lacks.
+//! - If two revocations for the same device or key are ever seen,
+//!   the earliest `revoked_from` wins. A later re-issue cannot
+//!   move the revocation date forward, and there is no
+//!   "un-revoke": nothing in this module can remove a revocation
+//!   from a [`RevocationList`].
+//! - The journal keeps history where the live store keeps only
+//!   the latest entry per key, so [`RevocationList::collect_from_journal`]
+//!   sees every revocation ever recorded, including one a
+//!   higher-version re-issue replaced in the live store. Collect
+//!   from the journal when monotonicity matters most.
+//!
+//! Honest limits, stated here so nobody has to discover them:
+//! - A revocation entry is stored non-private on purpose: a
+//!   private entry is dropped when merging from an untrusted
+//!   peer, and a revocation that does not propagate is useless.
+//!   Revocations therefore carry no sensitive content — just a
+//!   device id and/or key, a date, and a reason.
+//! - [`TwinMemoryStore::merge`] replaces a same-key entry with a
+//!   higher-version one. A higher-version revocation entry needs
+//!   a valid Twin signature, so only the Twin owner (or whoever
+//!   holds the Twin key) can re-issue one — but if they do, the
+//!   live store keeps only the newer entry. The
+//!   earliest-wins rule in [`RevocationList`] then only applies
+//!   when both entries are visible to it (two lists merged, or
+//!   a journal replay). This module cannot fully guarantee
+//!   earliest-wins against a Twin-signed re-issue that replaces
+//!   the stored entry, because it does not own `memory.rs`.
+//! - A manifest ([`TwinManifest`]) carries no per-device public
+//!   key, so [`apply_revocations`] can only prune by device id.
+//!   A key-only revocation (no device id) is enforced by
+//!   [`refuse_task_from`], the check a task router calls —
+//!   not by manifest pruning.
+//! - Revocation says nothing about tasks the device already ran,
+//!   or data it already holds. It stops future work, it does
+//!   not undo the past.
+
+use std::collections::BTreeMap;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use acm_core::DeviceId;
+use ed25519_dalek::VerifyingKey;
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+use crate::identity::{hex, TwinId, TwinIdentity};
+use crate::manifest::PairedDevice;
+use crate::memory::{JournalRecord, MemoryError, SignedMemoryEntry, TwinMemoryStore};
+
+/// Memory keys for revocations live under this prefix, so a store
+/// can be scanned for them without knowing every device id.
+pub const REVOCATION_KEY_PREFIX: &str = "revocation.";
+
+fn now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// Errors from revocation.
+#[derive(Debug, Error, PartialEq, Eq)]
+pub enum RevocationError {
+    #[error("a revocation needs a device id, a public key, or both")]
+    NoSubject,
+    #[error("a revocation failed signature verification")]
+    BadSignature,
+    #[error("a revocation belongs to a different Twin")]
+    WrongTwin,
+    #[error("the memory entry is not a revocation (key must start with \"revocation.\")")]
+    NotARevocation,
+    #[error("a revocation entry is malformed: {0}")]
+    MalformedEntry(String),
+    #[error("twin memory error: {0}")]
+    Memory(#[from] MemoryError),
+    #[error("device is revoked since {revoked_from}: {reason}")]
+    Revoked {
+        device_id: Option<DeviceId>,
+        public_key_hex: Option<String>,
+        revoked_from: u64,
+        reason: String,
+    },
+}
+
+/// The value stored in the Twin Memory entry for a revocation:
+/// who is revoked, from when, and why. Serialised as JSON into
+/// the memory entry's `value` field.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct RevocationValue {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    device_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    public_key_hex: Option<String>,
+    revoked_from: u64,
+    reason: String,
+}
+
+/// The memory key for a revocation. A device id takes precedence
+/// over a key hex when both are given; a revocation with neither
+/// has no key and cannot be stored.
+pub fn revocation_memory_key(
+    device_id: Option<&DeviceId>,
+    public_key_hex: Option<&str>,
+) -> Option<String> {
+    if let Some(id) = device_id {
+        Some(format!("{REVOCATION_KEY_PREFIX}device.{}", id.0))
+    } else {
+        public_key_hex.map(|k| format!("{REVOCATION_KEY_PREFIX}key.{k}"))
+    }
+}
+
+/// The exact bytes that get signed for a revocation's memory
+/// entry. This MUST match `entry_payload` in `memory.rs`
+/// character for character:
+///
+/// `twin-memory-v1|{twin_id}|{key}|{value}|{version}|{device_id}|{private}`
+///
+/// The signature is therefore a Twin Memory signature, verified
+/// by [`SignedMemoryEntry::verify`]. Changing this format
+/// invalidates old signatures — which is the point.
+fn memory_entry_payload(
+    twin_id: &TwinId,
+    key: &str,
+    value: &str,
+    version: u64,
+    device_id: &DeviceId,
+    private: bool,
+) -> Vec<u8> {
+    format!(
+        "twin-memory-v1|{}|{}|{}|{}|{}|{}",
+        twin_id.0, key, value, version, device_id.0, private
+    )
+    .into_bytes()
+}
+
+/// One revocation: a device and/or a public key revoked from a
+/// date, for a reason, signed by the Twin.
+///
+/// The signature is the Twin Memory signature over the entry
+/// this revocation becomes in a [`TwinMemoryStore`] — see
+/// [`RevocationEntry::to_memory_entry`]. It is bound to the
+/// memory key, the JSON value, the version, the issuing device
+/// and the privacy flag, so changing any of them after signing
+/// breaks verification.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RevocationEntry {
+    /// The revoked device, if the revocation names one.
+    pub device_id: Option<DeviceId>,
+    /// The revoked public key, as lowercase hex, if the
+    /// revocation names one.
+    pub public_key_hex: Option<String>,
+    /// Unix seconds: the device is revoked from this date.
+    pub revoked_from: u64,
+    /// Why it was revoked, in the owner's words.
+    pub reason: String,
+    /// The Twin that issued this revocation.
+    pub twin_id: TwinId,
+    /// The Twin Memory key this revocation is stored under.
+    pub memory_key: String,
+    /// The Twin Memory version this revocation was signed at.
+    pub version: u64,
+    /// The device that issued the revocation (the writer of the
+    /// memory entry), not the device being revoked.
+    pub issuer_device_id: DeviceId,
+    /// Revocations are always stored non-private, so they
+    /// propagate even to untrusted peers. Kept as a field so
+    /// the signature covers it, like any memory entry.
+    pub private: bool,
+    /// The Twin's signature over the memory-entry payload.
+    pub signature: Vec<u8>,
+}
+
+impl RevocationEntry {
+    fn value_json(
+        device_id: Option<&DeviceId>,
+        public_key_hex: Option<&str>,
+        revoked_from: u64,
+        reason: &str,
+    ) -> Result<String, RevocationError> {
+        let value = RevocationValue {
+            device_id: device_id.map(|d| d.0.clone()),
+            public_key_hex: public_key_hex.map(str::to_string),
+            revoked_from,
+            reason: reason.to_string(),
+        };
+        serde_json::to_string(&value).map_err(|e| RevocationError::MalformedEntry(e.to_string()))
+    }
+
+    /// Verify this revocation against the Twin's public key.
+    /// Fails if the Twin ID does not match the key, or if the
+    /// device, key, date, reason, memory key, version or issuer
+    /// was changed after signing.
+    pub fn verify(&self, verifying_key: &VerifyingKey) -> Result<(), RevocationError> {
+        if self.device_id.is_none() && self.public_key_hex.is_none() {
+            return Err(RevocationError::NoSubject);
+        }
+        // The Twin ID is the hex of the Twin's public key. The
+        // entry must claim the Twin whose key is checking it —
+        // a revocation from another Twin never verifies here,
+        // even if its signature is valid under its own key.
+        if self.twin_id.0 != hex(verifying_key.as_bytes()) {
+            return Err(RevocationError::WrongTwin);
+        }
+        self.to_memory_entry()
+            .verify(verifying_key)
+            .map_err(|_| RevocationError::BadSignature)
+    }
+
+    /// The Twin Memory entry this revocation is stored as. The
+    /// signature is the one the Twin made at issue time, over
+    /// exactly these fields.
+    pub fn to_memory_entry(&self) -> SignedMemoryEntry {
+        let value = Self::value_json(
+            self.device_id.as_ref(),
+            self.public_key_hex.as_deref(),
+            self.revoked_from,
+            &self.reason,
+        )
+        .expect("a RevocationEntry always serialises to JSON");
+        SignedMemoryEntry {
+            key: self.memory_key.clone(),
+            value,
+            version: self.version,
+            device_id: self.issuer_device_id.clone(),
+            twin_id: self.twin_id.clone(),
+            private: self.private,
+            signature: self.signature.clone(),
+        }
+    }
+
+    /// Rebuild a revocation from its Twin Memory entry. This
+    /// parses the entry; it does NOT verify the signature —
+    /// call [`RevocationEntry::verify`] (or collect through
+    /// [`RevocationList::collect_from_store`], which verifies)
+    /// before trusting it.
+    pub fn from_memory_entry(entry: &SignedMemoryEntry) -> Result<Self, RevocationError> {
+        if !entry.key.starts_with(REVOCATION_KEY_PREFIX) {
+            return Err(RevocationError::NotARevocation);
+        }
+        let value: RevocationValue = serde_json::from_str(&entry.value)
+            .map_err(|e| RevocationError::MalformedEntry(e.to_string()))?;
+        let device_id = value.device_id.map(DeviceId);
+        if device_id.is_none() && value.public_key_hex.is_none() {
+            return Err(RevocationError::NoSubject);
+        }
+        Ok(Self {
+            device_id,
+            public_key_hex: value.public_key_hex,
+            revoked_from: value.revoked_from,
+            reason: value.reason,
+            twin_id: entry.twin_id.clone(),
+            memory_key: entry.key.clone(),
+            version: entry.version,
+            issuer_device_id: entry.device_id.clone(),
+            private: entry.private,
+            signature: entry.signature.clone(),
+        })
+    }
+}
+
+/// Issue a revocation: the Twin signs "device X / key Y is
+/// revoked from `revoked_from`, because `reason`".
+///
+/// At least one of `device_id` and `public_key_hex` must be
+/// given. `issuer_device_id` is the device doing the revoking
+/// (the writer of the memory entry). `version` is the Twin
+/// Memory version to sign at — use 1 for a first revocation,
+/// or one past the version already stored for this memory key
+/// (see [`store_revocation`], which works that out for you).
+/// The revocation is stored non-private, so it propagates on
+/// merge even to untrusted peers.
+pub fn issue_revocation(
+    identity: &TwinIdentity,
+    device_id: Option<&DeviceId>,
+    public_key_hex: Option<&str>,
+    revoked_from: u64,
+    reason: &str,
+    issuer_device_id: &DeviceId,
+    version: u64,
+) -> Result<RevocationEntry, RevocationError> {
+    let memory_key =
+        revocation_memory_key(device_id, public_key_hex).ok_or(RevocationError::NoSubject)?;
+    let twin_id = identity.twin_id();
+    let value = RevocationEntry::value_json(device_id, public_key_hex, revoked_from, reason)?;
+    let payload = memory_entry_payload(
+        &twin_id,
+        &memory_key,
+        &value,
+        version,
+        issuer_device_id,
+        false,
+    );
+    let signature = identity.sign_bytes(&payload);
+    Ok(RevocationEntry {
+        device_id: device_id.cloned(),
+        public_key_hex: public_key_hex.map(str::to_string),
+        revoked_from,
+        reason: reason.to_string(),
+        twin_id,
+        memory_key,
+        version,
+        issuer_device_id: issuer_device_id.clone(),
+        private: false,
+        signature,
+    })
+}
+
+/// Issue a revocation dated now.
+pub fn issue_revocation_now(
+    identity: &TwinIdentity,
+    device_id: Option<&DeviceId>,
+    public_key_hex: Option<&str>,
+    reason: &str,
+    issuer_device_id: &DeviceId,
+    version: u64,
+) -> Result<RevocationEntry, RevocationError> {
+    issue_revocation(
+        identity,
+        device_id,
+        public_key_hex,
+        now_secs(),
+        reason,
+        issuer_device_id,
+        version,
+    )
+}
+
+/// Verify a revocation against the Twin's public key. See
+/// [`RevocationEntry::verify`].
+pub fn verify_revocation(
+    entry: &RevocationEntry,
+    verifying_key: &VerifyingKey,
+) -> Result<(), RevocationError> {
+    entry.verify(verifying_key)
+}
+
+/// Issue a revocation and write it into a [`TwinMemoryStore`]
+/// in one step, using the store's own `set` so the entry is
+/// signed and journaled exactly like any other memory.
+///
+/// The version is worked out from what the store already holds
+/// for this memory key (one past the stored version, or 1 for
+/// a first revocation), so the stored entry and the returned
+/// [`RevocationEntry`] always agree. Returns the revocation
+/// as stored.
+pub fn store_revocation(
+    store: &mut TwinMemoryStore,
+    identity: &TwinIdentity,
+    device_id: Option<&DeviceId>,
+    public_key_hex: Option<&str>,
+    revoked_from: u64,
+    reason: &str,
+    issuer_device_id: &DeviceId,
+) -> Result<RevocationEntry, RevocationError> {
+    let memory_key =
+        revocation_memory_key(device_id, public_key_hex).ok_or(RevocationError::NoSubject)?;
+    let version = store.get(&memory_key).map(|e| e.version + 1).unwrap_or(1);
+    let issued = issue_revocation(
+        identity,
+        device_id,
+        public_key_hex,
+        revoked_from,
+        reason,
+        issuer_device_id,
+        version,
+    )?;
+    let value = RevocationEntry::value_json(device_id, public_key_hex, revoked_from, reason)?;
+    let stored = store.set(identity, &memory_key, &value, false, issuer_device_id)?;
+    let stored = stored.clone();
+    // The store signed the same payload, so the stored entry
+    // must be the revocation we just issued.
+    debug_assert_eq!(stored.signature, issued.signature);
+    RevocationEntry::from_memory_entry(&stored)
+}
+
+/// One device dropped by [`apply_revocations`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DroppedDevice {
+    pub device_id: DeviceId,
+    pub reason: String,
+    pub revoked_from: u64,
+}
+
+/// What [`apply_revocations`] did. Every drop is reported —
+/// nothing in a revocation is silent.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RevocationReport {
+    /// Devices removed from the paired list.
+    pub dropped: Vec<DroppedDevice>,
+    /// Devices kept.
+    pub kept: usize,
+}
+
+/// The revocation list a Twin carries: every revocation it
+/// knows about, indexed by subject. Revocation is permanent
+/// and monotonic — entries are only ever added, and when two
+/// revocations name the same device or key, the earliest
+/// `revoked_from` wins. There is no remove, and no un-revoke.
+#[derive(Debug, Clone, Default)]
+pub struct RevocationList {
+    /// Subject key -> revocation. A revocation naming both a
+    /// device and a key appears under both subject keys.
+    entries: BTreeMap<String, RevocationEntry>,
+}
+
+fn subject_key_device(device_id: &DeviceId) -> String {
+    format!("device:{}", device_id.0)
+}
+
+fn subject_key_public_key(public_key_hex: &str) -> String {
+    format!("key:{public_key_hex}")
+}
+
+impl RevocationList {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// All revocations in the list, one per subject key.
+    pub fn entries(&self) -> &BTreeMap<String, RevocationEntry> {
+        &self.entries
+    }
+
+    fn subject_keys(entry: &RevocationEntry) -> Vec<String> {
+        let mut keys = Vec::new();
+        if let Some(id) = &entry.device_id {
+            keys.push(subject_key_device(id));
+        }
+        if let Some(k) = &entry.public_key_hex {
+            keys.push(subject_key_public_key(k));
+        }
+        keys
+    }
+
+    /// Add a revocation. If this subject is already revoked,
+    /// the earliest `revoked_from` wins — a later re-issue
+    /// cannot move the date forward, and an earlier one (from
+    /// a journal replay, or a merge from a device that saw it
+    /// first) replaces a later one. Returns true if the list
+    /// changed.
+    pub fn insert(&mut self, entry: RevocationEntry) -> bool {
+        let mut changed = false;
+        for key in Self::subject_keys(&entry) {
+            match self.entries.get(&key) {
+                None => {
+                    self.entries.insert(key, entry.clone());
+                    changed = true;
+                }
+                Some(existing) if entry.revoked_from < existing.revoked_from => {
+                    self.entries.insert(key, entry.clone());
+                    changed = true;
+                }
+                _ => {}
+            }
+        }
+        changed
+    }
+
+    /// Merge another list into this one. Revocations are only
+    /// ever added, never dropped, and the earliest
+    /// `revoked_from` per subject wins. Merging an old list
+    /// (from before a revocation) into a new one changes
+    /// nothing; merging a new list into an old one propagates
+    /// every revocation.
+    pub fn merge(&mut self, other: &RevocationList) {
+        // One entry can sit under two subject keys, so
+        // de-duplicate by memory key before inserting.
+        let mut seen: Vec<&RevocationEntry> = Vec::new();
+        for entry in other.entries.values() {
+            if !seen.iter().any(|e| e.memory_key == entry.memory_key) {
+                seen.push(entry);
+            }
+        }
+        for entry in seen {
+            self.insert(entry.clone());
+        }
+    }
+
+    /// The revocation for a device, if it is revoked.
+    pub fn get_for_device(&self, device_id: &DeviceId) -> Option<&RevocationEntry> {
+        self.entries.get(&subject_key_device(device_id))
+    }
+
+    /// The revocation for a public key, if it is revoked.
+    pub fn get_for_key(&self, public_key_hex: &str) -> Option<&RevocationEntry> {
+        self.entries.get(&subject_key_public_key(public_key_hex))
+    }
+
+    /// Is this device revoked?
+    pub fn is_revoked_device(&self, device_id: &DeviceId) -> bool {
+        self.get_for_device(device_id).is_some()
+    }
+
+    /// Is this public key revoked?
+    pub fn is_revoked_key(&self, public_key_hex: &str) -> bool {
+        self.get_for_key(public_key_hex).is_some()
+    }
+
+    /// Is this device revoked, or is the key it presents revoked?
+    pub fn is_revoked(&self, device_id: &DeviceId, public_key_hex: Option<&str>) -> bool {
+        self.is_revoked_device(device_id)
+            || public_key_hex
+                .map(|k| self.is_revoked_key(k))
+                .unwrap_or(false)
+    }
+
+    /// Build a list from a [`TwinMemoryStore`]: scan for
+    /// `revocation.*` entries, verify each signature against
+    /// the Twin's key, and keep the earliest revocation per
+    /// subject. Returns the list and the memory keys that were
+    /// rejected (bad signature, wrong Twin, or malformed) —
+    /// rejected entries are never applied.
+    ///
+    /// Note: a store holds only the latest entry per memory
+    /// key. If a revocation was re-issued at a higher version,
+    /// only the newer entry is visible here. Use
+    /// [`RevocationList::collect_from_journal`] to see every
+    /// revocation ever recorded.
+    pub fn collect_from_store(
+        store: &TwinMemoryStore,
+        verifying_key: &VerifyingKey,
+    ) -> (RevocationList, Vec<String>) {
+        let mut list = RevocationList::new();
+        let mut rejected = Vec::new();
+        for (key, entry) in store.entries() {
+            if !key.starts_with(REVOCATION_KEY_PREFIX) {
+                continue;
+            }
+            match RevocationEntry::from_memory_entry(entry)
+                .and_then(|r| r.verify(verifying_key).map(|()| r))
+            {
+                Ok(revocation) => {
+                    list.insert(revocation);
+                }
+                Err(_) => rejected.push(key.clone()),
+            }
+        }
+        (list, rejected)
+    }
+
+    /// Build a list from a journal: replay every committed
+    /// `revocation.*` record, verify each signature, and keep
+    /// the earliest revocation per subject. The journal keeps
+    /// history the live store does not, so a revocation that a
+    /// higher-version re-issue replaced in the store is still
+    /// seen here, and the earliest date still wins.
+    pub fn collect_from_journal(
+        records: &[JournalRecord],
+        verifying_key: &VerifyingKey,
+    ) -> (RevocationList, Vec<String>) {
+        let mut list = RevocationList::new();
+        let mut rejected = Vec::new();
+        let mut sorted: Vec<&JournalRecord> = records.iter().collect();
+        sorted.sort_by_key(|r| r.seq);
+        for record in sorted {
+            if !record.committed {
+                continue;
+            }
+            let entry = &record.entry;
+            if !entry.key.starts_with(REVOCATION_KEY_PREFIX) {
+                continue;
+            }
+            match RevocationEntry::from_memory_entry(entry)
+                .and_then(|r| r.verify(verifying_key).map(|()| r))
+            {
+                Ok(revocation) => {
+                    list.insert(revocation);
+                }
+                Err(_) => rejected.push(entry.key.clone()),
+            }
+        }
+        (list, rejected)
+    }
+}
+
+/// Is this device revoked, or is the key it presents revoked?
+/// Convenience over [`RevocationList::is_revoked`].
+pub fn is_revoked(
+    list: &RevocationList,
+    device_id: &DeviceId,
+    public_key_hex: Option<&str>,
+) -> bool {
+    list.is_revoked(device_id, public_key_hex)
+}
+
+/// Prune a paired-device list against the revocation list.
+/// Returns the kept devices and a report of what was dropped.
+/// A revoked device is dropped even if it appears in an old
+/// (pre-revocation) manifest — replaying an old manifest does
+/// not un-revoke it. The caller re-signs the manifest with the
+/// pruned list; this function does not sign anything.
+///
+/// Key-only revocations cannot prune a manifest entry, because
+/// a [`PairedDevice`] carries no public key — they are enforced
+/// by [`refuse_task_from`] instead.
+pub fn apply_revocations(
+    devices: &[PairedDevice],
+    list: &RevocationList,
+) -> (Vec<PairedDevice>, RevocationReport) {
+    let mut kept = Vec::new();
+    let mut report = RevocationReport::default();
+    for device in devices {
+        match list.get_for_device(&device.device_id) {
+            Some(revocation) => report.dropped.push(DroppedDevice {
+                device_id: device.device_id.clone(),
+                reason: revocation.reason.clone(),
+                revoked_from: revocation.revoked_from,
+            }),
+            None => kept.push(device.clone()),
+        }
+    }
+    report.kept = kept.len();
+    (kept, report)
+}
+
+/// The check a task router calls before giving work to a
+/// device: refuse it if the device — or the key it presents —
+/// is revoked. Returns `Ok(())` for a device that is not
+/// revoked. A revoked device gets no work, whatever its trust
+/// level or capability, and whether or not it is still listed
+/// in some old manifest.
+///
+/// This is the check that must run before `acm_core::route_task`:
+/// routing only looks at trust and capability, and a revoked
+/// device can still be listed as paired in an old manifest.
+pub fn refuse_task_from(
+    list: &RevocationList,
+    device_id: &DeviceId,
+    public_key_hex: Option<&str>,
+) -> Result<(), RevocationError> {
+    if let Some(revocation) = list.get_for_device(device_id) {
+        return Err(RevocationError::Revoked {
+            device_id: Some(device_id.clone()),
+            public_key_hex: revocation.public_key_hex.clone(),
+            revoked_from: revocation.revoked_from,
+            reason: revocation.reason.clone(),
+        });
+    }
+    if let Some(key) = public_key_hex {
+        if let Some(revocation) = list.get_for_key(key) {
+            return Err(RevocationError::Revoked {
+                device_id: revocation.device_id.clone(),
+                public_key_hex: Some(key.to_string()),
+                revoked_from: revocation.revoked_from,
+                reason: revocation.reason.clone(),
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Convenience for callers that hold a manifest: prune its
+/// paired-device list against the revocation list. Returns the
+/// kept devices and the report; the caller re-signs the
+/// manifest with the pruned list.
+pub fn prune_manifest_devices(
+    devices: &[PairedDevice],
+    list: &RevocationList,
+) -> (Vec<PairedDevice>, RevocationReport) {
+    apply_revocations(devices, list)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::context::TwinContext;
+    use crate::identity::TwinIdentity;
+    use crate::manifest::TwinProfile;
+    use acm_core::TrustLevel;
+
+    fn dev(name: &str) -> DeviceId {
+        DeviceId(name.into())
+    }
+
+    fn paired(name: &str) -> PairedDevice {
+        PairedDevice::new(dev(name), TrustLevel::Paired, name)
+    }
+
+    #[test]
+    fn issue_verify_round_trip_through_memory_entry() {
+        let twin = TwinIdentity::generate();
+        let rev = issue_revocation(
+            &twin,
+            Some(&dev("laptop-1")),
+            None,
+            1_700_000_000,
+            "lost",
+            &dev("desktop"),
+            1,
+        )
+        .unwrap();
+        // The revocation verifies against the Twin's key.
+        assert!(verify_revocation(&rev, &twin.verifying_key()).is_ok());
+        assert!(rev.verify(&twin.verifying_key()).is_ok());
+        // As a memory entry, it verifies with the existing
+        // Twin Memory machinery, untouched.
+        let entry = rev.to_memory_entry();
+        assert_eq!(entry.key, "revocation.device.laptop-1");
+        assert!(entry.verify(&twin.verifying_key()).is_ok());
+        // And it parses back out of the entry unchanged.
+        let back = RevocationEntry::from_memory_entry(&entry).unwrap();
+        assert_eq!(back, rev);
+        assert!(back.verify(&twin.verifying_key()).is_ok());
+    }
+
+    #[test]
+    fn tampered_signature_rejected() {
+        let twin = TwinIdentity::generate();
+        let rev = issue_revocation(
+            &twin,
+            Some(&dev("laptop-1")),
+            None,
+            1_700_000_000,
+            "lost",
+            &dev("desktop"),
+            1,
+        )
+        .unwrap();
+        // Flip a byte in the signature.
+        let mut bad = rev.clone();
+        bad.signature[0] ^= 0xff;
+        assert_eq!(
+            bad.verify(&twin.verifying_key()),
+            Err(RevocationError::BadSignature)
+        );
+        // Tamper with the reason after signing: the signature
+        // no longer matches the memory payload.
+        let mut tampered = rev.clone();
+        tampered.reason = "not lost at all".to_string();
+        assert_eq!(
+            tampered.verify(&twin.verifying_key()),
+            Err(RevocationError::BadSignature)
+        );
+        // Tamper with the date after signing.
+        let mut tampered = rev.clone();
+        tampered.revoked_from = 1;
+        assert_eq!(
+            tampered.verify(&twin.verifying_key()),
+            Err(RevocationError::BadSignature)
+        );
+    }
+
+    #[test]
+    fn revocation_from_wrong_twin_rejected() {
+        let twin = TwinIdentity::generate();
+        let other_twin = TwinIdentity::generate();
+        let rev = issue_revocation(
+            &twin,
+            Some(&dev("laptop-1")),
+            None,
+            1_700_000_000,
+            "lost",
+            &dev("desktop"),
+            1,
+        )
+        .unwrap();
+        // Valid under its own Twin, rejected under any other.
+        assert!(rev.verify(&twin.verifying_key()).is_ok());
+        assert_eq!(
+            rev.verify(&other_twin.verifying_key()),
+            Err(RevocationError::WrongTwin)
+        );
+        assert_eq!(
+            verify_revocation(&rev, &other_twin.verifying_key()),
+            Err(RevocationError::WrongTwin)
+        );
+    }
+
+    #[test]
+    fn issue_requires_a_subject() {
+        let twin = TwinIdentity::generate();
+        assert_eq!(
+            issue_revocation(&twin, None, None, 1_700_000_000, "lost", &dev("desktop"), 1),
+            Err(RevocationError::NoSubject)
+        );
+    }
+
+    #[test]
+    fn store_round_trip_and_collect() {
+        let twin = TwinIdentity::generate();
+        let mut store = TwinMemoryStore::new(&twin);
+        store
+            .set(&twin, "pref.tone", "warm", false, &dev("desktop"))
+            .unwrap();
+        let rev = store_revocation(
+            &mut store,
+            &twin,
+            Some(&dev("laptop-1")),
+            Some("aabbcc"),
+            1_700_000_000,
+            "stolen",
+            &dev("desktop"),
+        )
+        .unwrap();
+        // The stored entry is a real signed memory entry.
+        let stored = store.get("revocation.device.laptop-1").unwrap();
+        assert_eq!(stored.signature, rev.signature);
+        assert!(stored.verify(&twin.verifying_key()).is_ok());
+        // Collecting from the store finds it, under both subjects.
+        let (list, rejected) = RevocationList::collect_from_store(&store, &twin.verifying_key());
+        assert!(rejected.is_empty());
+        assert!(list.is_revoked_device(&dev("laptop-1")));
+        assert!(list.is_revoked_key("aabbcc"));
+        assert!(list.is_revoked(&dev("laptop-1"), Some("aabbcc")));
+        assert!(!list.is_revoked_device(&dev("desktop")));
+        assert!(!list.is_revoked_key("ddeeff"));
+        assert!(!is_revoked(&list, &dev("desktop"), None));
+        assert!(is_revoked(&list, &dev("desktop"), Some("aabbcc")));
+    }
+
+    #[test]
+    fn is_revoked_lookup_by_device_or_key() {
+        let twin = TwinIdentity::generate();
+        let mut list = RevocationList::new();
+        // Device-only revocation.
+        let by_device = issue_revocation(
+            &twin,
+            Some(&dev("laptop-1")),
+            None,
+            1_700_000_000,
+            "lost",
+            &dev("desktop"),
+            1,
+        )
+        .unwrap();
+        // Key-only revocation.
+        let by_key = issue_revocation(
+            &twin,
+            None,
+            Some("deadbeef"),
+            1_700_000_100,
+            "key compromised",
+            &dev("desktop"),
+            1,
+        )
+        .unwrap();
+        assert!(list.insert(by_device));
+        assert!(list.insert(by_key));
+        assert!(list.is_revoked_device(&dev("laptop-1")));
+        assert!(list.is_revoked_key("deadbeef"));
+        assert!(list.is_revoked(&dev("phone-2"), Some("deadbeef")));
+        assert!(!list.is_revoked(&dev("phone-2"), Some("00000000")));
+        assert!(!list.is_revoked(&dev("phone-2"), None));
+    }
+
+    #[test]
+    fn apply_revocations_prunes_paired_list() {
+        let twin = TwinIdentity::generate();
+        let mut list = RevocationList::new();
+        let rev = issue_revocation(
+            &twin,
+            Some(&dev("laptop-1")),
+            None,
+            1_700_000_000,
+            "stolen",
+            &dev("desktop"),
+            1,
+        )
+        .unwrap();
+        list.insert(rev);
+        let devices = vec![paired("laptop-1"), paired("phone-2"), paired("desktop")];
+        let (kept, report) = apply_revocations(&devices, &list);
+        assert_eq!(kept.len(), 2);
+        assert!(kept.iter().all(|d| d.device_id != dev("laptop-1")));
+        assert_eq!(report.kept, 2);
+        assert_eq!(report.dropped.len(), 1);
+        assert_eq!(report.dropped[0].device_id, dev("laptop-1"));
+        assert_eq!(report.dropped[0].reason, "stolen");
+        assert_eq!(report.dropped[0].revoked_from, 1_700_000_000);
+    }
+
+    #[test]
+    fn refuse_task_from_revoked_device() {
+        let twin = TwinIdentity::generate();
+        let mut list = RevocationList::new();
+        let rev = issue_revocation(
+            &twin,
+            Some(&dev("laptop-1")),
+            Some("aabbcc"),
+            1_700_000_000,
+            "stolen",
+            &dev("desktop"),
+            1,
+        )
+        .unwrap();
+        list.insert(rev);
+        // Revoked by device id, whatever trust it claims.
+        assert!(matches!(
+            refuse_task_from(&list, &dev("laptop-1"), None),
+            Err(RevocationError::Revoked { .. })
+        ));
+        // Revoked by key, even under a different device id.
+        assert!(matches!(
+            refuse_task_from(&list, &dev("phone-2"), Some("aabbcc")),
+            Err(RevocationError::Revoked { .. })
+        ));
+        // A clean device is refused nothing.
+        assert!(refuse_task_from(&list, &dev("phone-2"), Some("00000000")).is_ok());
+        assert!(refuse_task_from(&list, &dev("phone-2"), None).is_ok());
+    }
+
+    #[test]
+    fn old_manifest_replayed_after_revocation_still_pruned() {
+        let twin = TwinIdentity::generate();
+        // An old manifest, signed before the revocation, still
+        // lists the device as paired.
+        let old_manifest = twin
+            .sign_manifest(
+                TwinProfile::new("Alex"),
+                TwinContext::new(),
+                vec![paired("laptop-1"), paired("phone-2")],
+            )
+            .unwrap();
+        assert!(old_manifest.verify().is_ok());
+        assert!(old_manifest.is_paired(&dev("laptop-1")));
+        // Then the device is revoked.
+        let mut list = RevocationList::new();
+        let rev = issue_revocation(
+            &twin,
+            Some(&dev("laptop-1")),
+            None,
+            1_700_000_000,
+            "stolen",
+            &dev("desktop"),
+            1,
+        )
+        .unwrap();
+        list.insert(rev);
+        // Replaying the old manifest's device list against the
+        // revocation list drops the revoked device.
+        let (kept, report) = apply_revocations(&old_manifest.devices, &list);
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].device_id, dev("phone-2"));
+        assert_eq!(report.dropped.len(), 1);
+        assert_eq!(report.dropped[0].device_id, dev("laptop-1"));
+    }
+
+    #[test]
+    fn merge_with_old_store_cannot_unrevoke() {
+        let twin = TwinIdentity::generate();
+        // Old store, from before the revocation: no revocation.
+        let mut old = TwinMemoryStore::new(&twin);
+        old.set(&twin, "pref.tone", "warm", false, &dev("desktop"))
+            .unwrap();
+        // New store, with the revocation.
+        let mut new = TwinMemoryStore::new(&twin);
+        store_revocation(
+            &mut new,
+            &twin,
+            Some(&dev("laptop-1")),
+            None,
+            1_700_000_000,
+            "stolen",
+            &dev("desktop"),
+        )
+        .unwrap();
+        // Merging the old store into the new one: revocation survives.
+        let report = new.merge(&old, TrustLevel::Paired);
+        assert!(report.rejected.is_empty());
+        let (list, _) = RevocationList::collect_from_store(&new, &twin.verifying_key());
+        assert!(list.is_revoked_device(&dev("laptop-1")));
+        // Merging the new store into the old one: revocation propagates.
+        let report = old.merge(&new, TrustLevel::Paired);
+        assert!(report.rejected.is_empty());
+        let (list, _) = RevocationList::collect_from_store(&old, &twin.verifying_key());
+        assert!(list.is_revoked_device(&dev("laptop-1")));
+        // Even from an untrusted peer: revocations are non-private,
+        // so they are not dropped the way private entries are.
+        let mut stranger = TwinMemoryStore::new(&twin);
+        let report = stranger.merge(&new, TrustLevel::Untrusted);
+        assert!(report.rejected.is_empty());
+        let (list, _) = RevocationList::collect_from_store(&stranger, &twin.verifying_key());
+        assert!(list.is_revoked_device(&dev("laptop-1")));
+    }
+
+    #[test]
+    fn journal_replay_after_revocation_keeps_revocation() {
+        let twin = TwinIdentity::generate();
+        let mut store = TwinMemoryStore::new(&twin);
+        store
+            .set(&twin, "pref.tone", "warm", false, &dev("desktop"))
+            .unwrap();
+        store_revocation(
+            &mut store,
+            &twin,
+            Some(&dev("laptop-1")),
+            None,
+            1_700_000_000,
+            "stolen",
+            &dev("desktop"),
+        )
+        .unwrap();
+        let journal = store.journal().to_vec();
+        let twin_id = store.twin_id().clone();
+        let key = twin.public_key_bytes();
+        drop(store); // the device dies
+                     // Replay the journal on wake-up.
+        let (rebuilt, conflicts) = TwinMemoryStore::replay(&journal, &twin_id, key).unwrap();
+        assert!(conflicts.is_empty());
+        let (list, rejected) = RevocationList::collect_from_store(&rebuilt, &twin.verifying_key());
+        assert!(rejected.is_empty());
+        assert!(list.is_revoked_device(&dev("laptop-1")));
+        // Collecting straight from the journal agrees.
+        let (from_journal, _) =
+            RevocationList::collect_from_journal(&journal, &twin.verifying_key());
+        assert!(from_journal.is_revoked_device(&dev("laptop-1")));
+    }
+
+    #[test]
+    fn merge_keeps_earliest_revocation_date() {
+        let twin = TwinIdentity::generate();
+        let later = issue_revocation(
+            &twin,
+            Some(&dev("laptop-1")),
+            None,
+            1_700_000_500,
+            "stolen",
+            &dev("desktop"),
+            2,
+        )
+        .unwrap();
+        let earlier = issue_revocation(
+            &twin,
+            Some(&dev("laptop-1")),
+            None,
+            1_700_000_000,
+            "stolen",
+            &dev("desktop"),
+            1,
+        )
+        .unwrap();
+        // Later first, then earlier: earliest must win.
+        let mut list = RevocationList::new();
+        list.insert(later.clone());
+        list.insert(earlier.clone());
+        assert_eq!(
+            list.get_for_device(&dev("laptop-1")).unwrap().revoked_from,
+            1_700_000_000
+        );
+        // And the other order: earliest first, later must not move it.
+        let mut list2 = RevocationList::new();
+        list2.insert(earlier);
+        list2.insert(later);
+        assert_eq!(
+            list2.get_for_device(&dev("laptop-1")).unwrap().revoked_from,
+            1_700_000_000
+        );
+        // Merging two lists keeps the earliest too.
+        let mut a = RevocationList::new();
+        a.insert(
+            issue_revocation(
+                &twin,
+                Some(&dev("laptop-1")),
+                None,
+                1_700_000_500,
+                "stolen",
+                &dev("desktop"),
+                2,
+            )
+            .unwrap(),
+        );
+        let mut b = RevocationList::new();
+        b.insert(
+            issue_revocation(
+                &twin,
+                Some(&dev("laptop-1")),
+                None,
+                1_700_000_000,
+                "stolen",
+                &dev("desktop"),
+                1,
+            )
+            .unwrap(),
+        );
+        a.merge(&b);
+        assert_eq!(
+            a.get_for_device(&dev("laptop-1")).unwrap().revoked_from,
+            1_700_000_000
+        );
+        // Merging an empty (old, pre-revocation) list drops nothing.
+        let empty = RevocationList::new();
+        a.merge(&empty);
+        assert!(a.is_revoked_device(&dev("laptop-1")));
+    }
+
+    #[test]
+    fn journal_collect_keeps_earliest_across_reissue() {
+        let twin = TwinIdentity::generate();
+        let mut store = TwinMemoryStore::new(&twin);
+        // First revocation, dated earlier.
+        store_revocation(
+            &mut store,
+            &twin,
+            Some(&dev("laptop-1")),
+            None,
+            1_700_000_000,
+            "lost",
+            &dev("desktop"),
+        )
+        .unwrap();
+        // Re-issued later, at a higher version with a later date.
+        // The live store keeps only the newer entry...
+        store_revocation(
+            &mut store,
+            &twin,
+            Some(&dev("laptop-1")),
+            None,
+            1_700_000_500,
+            "lost",
+            &dev("desktop"),
+        )
+        .unwrap();
+        assert_eq!(store.get("revocation.device.laptop-1").unwrap().version, 2);
+        // ...but the journal still holds both, and collecting
+        // from it keeps the earliest date.
+        let (from_journal, _) =
+            RevocationList::collect_from_journal(store.journal(), &twin.verifying_key());
+        assert_eq!(
+            from_journal
+                .get_for_device(&dev("laptop-1"))
+                .unwrap()
+                .revoked_from,
+            1_700_000_000
+        );
+    }
+
+    #[test]
+    fn collect_rejects_tampered_and_wrong_twin_entries() {
+        let twin = TwinIdentity::generate();
+        let other_twin = TwinIdentity::generate();
+        let mut store = TwinMemoryStore::new(&twin);
+        store_revocation(
+            &mut store,
+            &twin,
+            Some(&dev("laptop-1")),
+            None,
+            1_700_000_000,
+            "stolen",
+            &dev("desktop"),
+        )
+        .unwrap();
+        // A revocation from another Twin, smuggled into this
+        // store's entries, is rejected, not applied.
+        let foreign = issue_revocation(
+            &other_twin,
+            Some(&dev("phone-2")),
+            None,
+            1_700_000_000,
+            "stolen",
+            &dev("desktop"),
+            1,
+        )
+        .unwrap();
+        let mut other_store = TwinMemoryStore::new(&other_twin);
+        store_revocation(
+            &mut other_store,
+            &other_twin,
+            Some(&dev("phone-2")),
+            None,
+            1_700_000_000,
+            "stolen",
+            &dev("desktop"),
+        )
+        .unwrap();
+        let report = store.merge(&other_store, TrustLevel::Paired);
+        assert_eq!(
+            report.rejected,
+            vec!["revocation.device.phone-2".to_string()]
+        );
+        let (list, rejected) = RevocationList::collect_from_store(&store, &twin.verifying_key());
+        assert!(rejected.is_empty());
+        assert!(list.is_revoked_device(&dev("laptop-1")));
+        assert!(!list.is_revoked_device(&dev("phone-2")));
+        // The foreign entry on its own does not verify here.
+        assert_eq!(
+            foreign.verify(&twin.verifying_key()),
+            Err(RevocationError::WrongTwin)
+        );
+    }
+
+    #[test]
+    fn non_revocation_memory_entry_is_not_a_revocation() {
+        let twin = TwinIdentity::generate();
+        let mut store = TwinMemoryStore::new(&twin);
+        let entry = store
+            .set(&twin, "pref.tone", "warm", false, &dev("desktop"))
+            .unwrap()
+            .clone();
+        assert_eq!(
+            RevocationEntry::from_memory_entry(&entry),
+            Err(RevocationError::NotARevocation)
+        );
+    }
+}
+```
+
+## `acm-twin/src/sync.rs`
+
+```rust
+//! Twin Memory sync on Loro, over the iroh transport.
+//!
+//! Proposal 4. Twin Memory today (`crate::memory`) is a versioned
+//! store persisted to a local file and merged in memory — it never
+//! travels over a network. This module is the CRDT step: the same
+//! signed entries, mirrored into a
+//! [Loro](https://github.com/loro-dev/loro) document (`loro` crate,
+//! MIT), so two paired devices can exchange updates and converge,
+//! with the existing signed-entry trust rules applied on top of
+//! whatever the CRDT merged.
+//!
+//! # Verified Loro API (loro 1.20.0, checked on docs.rs before use)
+//!
+//! - `loro::LoroDoc::new()`, `doc.get_map(name)` -> `LoroMap`,
+//!   `map.insert(key, value)`, `doc.commit()`
+//! - `doc.export(ExportMode::all_updates())`,
+//!   `doc.export(ExportMode::updates(&version_vector))`,
+//!   `doc.export(ExportMode::Snapshot)` -> `LoroResult<Vec<u8>>`
+//! - `doc.import(&bytes)` -> `LoroResult<ImportStatus>`; check
+//!   `status.pending.is_none()` for missing causal dependencies
+//! - `doc.oplog_vv()` -> `VersionVector`
+//! - `doc.get_deep_value().to_json_value()` (`loro::ToJson`) to
+//!   read the document back as JSON
+//!
+//! # How entries map onto the CRDT
+//!
+//! One root map, `"twin-memory"`. Each distinct signed entry gets
+//! its OWN slot in that map — the slot key is the JSON array
+//! `[memory_key, device_id, version, signature_hex]`, and the slot
+//! value is the entry serialised as JSON. A slot key is unique per
+//! distinct signed entry, so two devices writing the same memory
+//! key at the same version with different values land in two
+//! different slots and neither value is lost.
+//!
+//! That indirection is the whole point of this module, and it
+//! exists because `LoroMap` is last-write-wins **per key**: if each
+//! memory key were one map slot, a concurrent same-version write
+//! would silently overwrite the other side's value inside Loro,
+//! and by the time this layer read the document back the loser's
+//! value would be gone — the exact silent overwrite the old
+//! version-based merge refuses to do. With one slot per signed
+//! entry, the CRDT can never silently resolve a conflict: both
+//! values survive the import, this layer sees both, applies the
+//! old merge rules (highest version wins; same version with a
+//! different value is a reported conflict and the local value is
+//! kept), and reports it in [`SyncReport::conflicts`].
+//!
+//! # Trust rules (on top of the CRDT, non-negotiable)
+//!
+//! After every import, entries are re-derived from the document
+//! and filtered in exactly the order `TwinMemoryStore::merge`
+//! uses: the Twin id must match this Twin; the signature must
+//! verify against this Twin's public key; a private entry from an
+//! [`TrustLevel::Untrusted`] peer is dropped. Rejected and dropped
+//! entries never reach the visible entries. They DO stay in the
+//! CRDT document bytes (Loro has no way to "not store" an imported
+//! op, and deleting the slot would stop the entry coming back if
+//! trust is later upgraded), so they may be forwarded on the next
+//! export — every peer re-applies the same filter, so nothing
+//! leaks past the rule. Superseded versions likewise stay in the
+//! document; the visible view keeps only the winner per key.
+//!
+//! # Status: experimental
+//!
+//! The CRDT logic is tested thoroughly in-process (see the tests
+//! in this file), but the live two-device exchange has NOT run:
+//! this sandbox blocks UDP entirely and iroh is QUIC-over-UDP, so
+//! no live connection can be established here, and the live sync
+//! test is gated behind `ACM_NET_LIVE=1` like the transport's own
+//! live tests. Until a live exchange runs on a machine where UDP
+//! works, the old version-based [`TwinMemoryStore::merge`] remains
+//! the default sync path and this module is experimental. Nothing
+//! in `memory.rs` was changed.
+//!
+//! # Wire protocol (`sync_session`)
+//!
+//! One exchange over a framed channel: the initiator sends its
+//! updates first, then receives the peer's; the acceptor receives
+//! first, then sends its own. Each side applies what it receives
+//! with the trust rules above and returns its [`SyncReport`].
+//! `acm-twin` does not depend on `acm-net`, so the channel is a
+//! trait ([`FrameTransport`]): the coordinator implements it for
+//! `acm_net::FramedChannel` (send maps to `send_frame`, receive
+//! maps to `recv_frame`) in the crate that depends on both.
+//! Updates are sent as a single frame and must fit in
+//! [`MAX_SYNC_FRAME_BYTES`] (1 MiB, mirroring
+//! `acm_net::MAX_FRAME_BYTES`); an oversized export is a
+//! [`SyncError::UpdateTooLarge`] error, not a silent truncation,
+//! and updates are never chunked — a Loro update split across
+//! frames could not be imported until reassembled, so the caller
+//! must shrink the document (snapshot / GC) instead.
+//!
+//! # Limits, stated honestly
+//!
+//! - No live two-device sync has run yet (see above).
+//! - Full updates are exported by default (`all_updates`): simple
+//!   and idempotent, but the bytes grow with history. Use
+//!   [`SyncedMemory::export_updates_since`] with the peer's
+//!   version vector for incremental sync once the coordinator
+//!   tracks it.
+//! - Old versions, rejected entries and dropped-private entries
+//!   stay in the document forever; there is no GC yet.
+//! - A same-device, same-version, different-value fork (one
+//!   device signing two values at one version) lands in two slots
+//!   and is reported as a conflict — but only if the signatures
+//!   differ, which they do for different values.
+//! - The visible view is a projection of the document, not the
+//!   document itself: on a same-version conflict the visible
+//!   value stays local while the CRDT holds both values, until a
+//!   human resolves it by writing a new (higher-version) entry.
+
+use std::collections::BTreeMap;
+
+use acm_core::TrustLevel;
+use ed25519_dalek::VerifyingKey;
+use loro::{ExportMode, LoroDoc, ToJson, VersionVector};
+use thiserror::Error;
+
+use crate::identity::{hex, TwinId, TwinIdentity};
+use crate::memory::{MemoryError, SignedMemoryEntry, TwinMemoryStore};
+
+/// The root Loro map holding every synced memory entry.
+pub const SYNC_MAP_NAME: &str = "twin-memory";
+
+/// Largest single sync frame, in bytes. Mirrors
+/// `acm_net::MAX_FRAME_BYTES` (1 MiB); this crate does not depend
+/// on `acm-net`, so the value is repeated here and must stay in
+/// sync with it.
+pub const MAX_SYNC_FRAME_BYTES: usize = 1 << 20;
+
+/// Errors from Loro-backed sync.
+#[derive(Debug, Error)]
+pub enum SyncError {
+    #[error("loro error: {0}")]
+    Loro(#[from] loro::LoroError),
+    #[error("loro encode error: {0}")]
+    LoroEncode(#[from] loro::LoroEncodeError),
+    #[error("twin memory error: {0}")]
+    Memory(#[from] MemoryError),
+    #[error("could not serialise a memory entry: {0}")]
+    Json(#[from] serde_json::Error),
+    #[error("sync update is {0} bytes, over the {MAX_SYNC_FRAME_BYTES}-byte frame limit; shrink the document before syncing")]
+    UpdateTooLarge(usize),
+    #[error("transport error during sync: {0}")]
+    Transport(String),
+}
+
+/// What one import (or one sync session) did. Every outcome is
+/// reported — nothing in a sync is silent. The field names match
+/// [`crate::memory::MergeReport`] on purpose: the same outcomes,
+/// over a CRDT instead of a plain store.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SyncReport {
+    /// Keys taken from the peer (new, or higher version).
+    pub applied: Vec<String>,
+    /// Keys where the peer had the same version with a different
+    /// value. The local value was kept. This includes conflicts
+    /// the CRDT itself would have silently resolved by
+    /// last-write-wins — both values survive in the document (one
+    /// slot per signed entry), so this layer sees both and
+    /// reports the conflict instead.
+    pub conflicts: Vec<String>,
+    /// Private keys dropped because the peer is untrusted.
+    pub dropped_private: Vec<String>,
+    /// Keys rejected because the signature did not verify, the
+    /// entry belongs to a different Twin, or the entry bytes in
+    /// the document were malformed.
+    pub rejected: Vec<String>,
+    /// True when the import left operations pending on missing
+    /// causal dependencies. The visible entries are still
+    /// correct for what arrived; fetch the missing ranges (ask
+    /// the peer for `export_updates_since` from an older version
+    /// vector) and import again.
+    pub pending: bool,
+}
+
+/// The slot key for one signed entry in the CRDT map: a JSON
+/// array of `[memory_key, device_id, version, signature_hex]`.
+/// Unique per distinct signed entry — two entries that differ
+/// in value have different signatures and therefore different
+/// slots, so a concurrent same-version write can never overwrite
+/// another in the CRDT.
+fn slot_key(entry: &SignedMemoryEntry) -> String {
+    serde_json::to_string(&[
+        serde_json::Value::String(entry.key.clone()),
+        serde_json::Value::String(entry.device_id.0.clone()),
+        serde_json::Value::from(entry.version),
+        serde_json::Value::String(hex(&entry.signature)),
+    ])
+    .expect("a four-element JSON array always serialises")
+}
+
+/// The memory key a slot belongs to, if the slot key parses.
+fn slot_memory_key(slot: &str) -> Option<String> {
+    let parsed: Vec<serde_json::Value> = serde_json::from_str(slot).ok()?;
+    parsed.first().and_then(|v| v.as_str()).map(str::to_string)
+}
+
+/// A framed byte channel a sync session runs over. `acm-twin`
+/// does not depend on `acm-net`, so the coordinator implements
+/// this for `acm_net::FramedChannel`: `send_frame` maps to
+/// `FramedChannel::send_frame`, `recv_frame` to
+/// `FramedChannel::recv_frame` (returning `None` on clean EOF).
+/// Implementations must enforce the frame-size limit themselves
+/// for sends; this module checks the export size before sending.
+///
+/// `async fn` in this trait is deliberate: the only
+/// implementations are the in-crate fake channel (tests) and the
+/// coordinator's `FramedChannel` adapter, neither of which needs
+/// `Send` / auto-trait bounds on the returned future.
+#[allow(async_fn_in_trait)]
+pub trait FrameTransport {
+    /// Send one frame.
+    async fn send_frame(&mut self, bytes: Vec<u8>) -> Result<(), SyncError>;
+    /// Receive one frame. `Ok(None)` means the peer closed its
+    /// send side without sending a frame.
+    async fn recv_frame(&mut self) -> Result<Option<Vec<u8>>, SyncError>;
+}
+
+/// Twin Memory synced on Loro.
+///
+/// Holds a Loro document (the CRDT transport layer) and the
+/// visible entries: the trust-filtered, version-rule-resolved
+/// projection of that document. The two can disagree on a
+/// conflicted key — the document holds both values, the visible
+/// view keeps the local one — until a human resolves the conflict
+/// by writing a new, higher-version entry.
+pub struct SyncedMemory {
+    twin_id: TwinId,
+    verifying_key_bytes: [u8; 32],
+    doc: LoroDoc,
+    entries: BTreeMap<String, SignedMemoryEntry>,
+}
+
+impl SyncedMemory {
+    /// A new, empty synced store for this Twin.
+    pub fn new(identity: &TwinIdentity) -> Self {
+        Self {
+            twin_id: identity.twin_id(),
+            verifying_key_bytes: identity.public_key_bytes(),
+            doc: LoroDoc::new(),
+            entries: BTreeMap::new(),
+        }
+    }
+
+    /// Build a synced store from a plain [`TwinMemoryStore`],
+    /// verifying every entry first. The plain store keeps working
+    /// afterwards; this is a copy, not a move.
+    pub fn from_store(store: &TwinMemoryStore, identity: &TwinIdentity) -> Result<Self, SyncError> {
+        let mut synced = Self::new(identity);
+        synced.apply_store(store)?;
+        Ok(synced)
+    }
+
+    pub fn twin_id(&self) -> &TwinId {
+        &self.twin_id
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub fn get(&self, key: &str) -> Option<&SignedMemoryEntry> {
+        self.entries.get(key)
+    }
+
+    /// The visible entries: trust-filtered, version-resolved.
+    pub fn entries(&self) -> &BTreeMap<String, SignedMemoryEntry> {
+        &self.entries
+    }
+
+    /// This document's version vector. Hand it to a peer so it
+    /// can export only the updates you have not seen yet (see
+    /// [`SyncedMemory::export_updates_since`]).
+    pub fn peer_version_vector(&self) -> VersionVector {
+        self.doc.oplog_vv()
+    }
+
+    fn verifying_key(&self) -> Result<VerifyingKey, SyncError> {
+        VerifyingKey::from_bytes(&self.verifying_key_bytes)
+            .map_err(|_| SyncError::Memory(MemoryError::BadSignature))
+    }
+
+    /// Apply one local signed entry into the CRDT document and
+    /// the visible view. The entry must belong to this Twin and
+    /// its signature must verify; anything else is rejected and
+    /// the document is left untouched.
+    pub fn apply_local(&mut self, entry: &SignedMemoryEntry) -> Result<(), SyncError> {
+        if entry.twin_id != self.twin_id {
+            return Err(SyncError::Memory(MemoryError::WrongTwin));
+        }
+        entry.verify(&self.verifying_key()?)?;
+        let map = self.doc.get_map(SYNC_MAP_NAME);
+        map.insert(&slot_key(entry), serde_json::to_string(entry)?)?;
+        self.doc.commit();
+        // A local write is from this Twin, fully trusted.
+        let _ = self.reconcile(std::slice::from_ref(entry), TrustLevel::Paired);
+        Ok(())
+    }
+
+    /// Apply every entry of a plain [`TwinMemoryStore`] into the
+    /// document and the visible view. Entries are verified
+    /// first; a bad signature or a different Twin fails the whole
+    /// call and nothing is applied.
+    pub fn apply_store(&mut self, store: &TwinMemoryStore) -> Result<SyncReport, SyncError> {
+        if store.twin_id() != &self.twin_id {
+            return Err(SyncError::Memory(MemoryError::WrongTwin));
+        }
+        let key = self.verifying_key()?;
+        for entry in store.entries().values() {
+            entry.verify(&key)?;
+        }
+        let map = self.doc.get_map(SYNC_MAP_NAME);
+        for entry in store.entries().values() {
+            map.insert(&slot_key(entry), serde_json::to_string(entry)?)?;
+        }
+        self.doc.commit();
+        let (parsed, malformed) = self.parse_doc_entries();
+        let mut report = self.reconcile(&parsed, TrustLevel::Paired);
+        absorb_malformed(&mut report, malformed);
+        Ok(report)
+    }
+
+    /// Export every update in this document, for sending over a
+    /// [`FrameTransport`]. Idempotent: importing the same bytes
+    /// twice is a no-op in Loro. Fails with
+    /// [`SyncError::UpdateTooLarge`] when the bytes would not fit
+    /// in one frame — the caller must shrink the document, not
+    /// split the bytes.
+    pub fn export_pending_updates(&self) -> Result<Vec<u8>, SyncError> {
+        let bytes = self.doc.export(ExportMode::all_updates())?;
+        check_frame_size(&bytes)?;
+        Ok(bytes)
+    }
+
+    /// Export only the updates the peer has not seen, given the
+    /// peer's version vector (see
+    /// [`SyncedMemory::peer_version_vector`]).
+    pub fn export_updates_since(&self, peer_vv: &VersionVector) -> Result<Vec<u8>, SyncError> {
+        let bytes = self.doc.export(ExportMode::updates(peer_vv))?;
+        check_frame_size(&bytes)?;
+        Ok(bytes)
+    }
+
+    /// Export a full snapshot of the document: everything a new
+    /// peer needs, in one frame. Same size limit as the update
+    /// exports.
+    pub fn export_snapshot(&self) -> Result<Vec<u8>, SyncError> {
+        let bytes = self.doc.export(ExportMode::Snapshot)?;
+        check_frame_size(&bytes)?;
+        Ok(bytes)
+    }
+
+    /// Import updates received from a peer, then re-derive the
+    /// visible entries under the trust rules. `peer_trust` is how
+    /// much this side trusts the peer the bytes came from: an
+    /// untrusted peer's private entries are dropped, not read
+    /// and not stored in the visible view.
+    pub fn apply_remote_updates(
+        &mut self,
+        bytes: &[u8],
+        peer_trust: TrustLevel,
+    ) -> Result<SyncReport, SyncError> {
+        let status = self.doc.import(bytes)?;
+        let (parsed, malformed) = self.parse_doc_entries();
+        let mut report = self.reconcile(&parsed, peer_trust);
+        absorb_malformed(&mut report, malformed);
+        report.pending = status.pending.is_some();
+        Ok(report)
+    }
+
+    /// Run one sync exchange over a framed channel: send our
+    /// updates, receive the peer's, apply them. The initiator
+    /// sends first; the acceptor receives first — both sides
+    /// must agree on who initiates, or both will wait on receive
+    /// forever. Returns this side's report for what the peer
+    /// sent. Untested live: no connection can be established in
+    /// this sandbox (UDP is blocked, iroh is QUIC-over-UDP), so
+    /// this is exercised here only over an in-memory fake channel
+    /// in the tests below; run it for real with `ACM_NET_LIVE=1`
+    /// on a machine where UDP works.
+    pub async fn sync_session<T: FrameTransport>(
+        &mut self,
+        channel: &mut T,
+        peer_trust: TrustLevel,
+        initiator: bool,
+    ) -> Result<SyncReport, SyncError> {
+        if initiator {
+            let ours = self.export_pending_updates()?;
+            channel.send_frame(ours).await?;
+            let theirs = channel.recv_frame().await?.ok_or_else(|| {
+                SyncError::Transport("peer closed the channel without sending updates".to_string())
+            })?;
+            self.apply_remote_updates(&theirs, peer_trust)
+        } else {
+            let theirs = channel.recv_frame().await?.ok_or_else(|| {
+                SyncError::Transport("peer closed the channel without sending updates".to_string())
+            })?;
+            let report = self.apply_remote_updates(&theirs, peer_trust)?;
+            let ours = self.export_pending_updates()?;
+            channel.send_frame(ours).await?;
+            Ok(report)
+        }
+    }
+
+    /// Read every entry currently in the CRDT document, plus the
+    /// memory keys of slots whose bytes were malformed (not valid
+    /// entry JSON). Malformed slots are reported, never applied.
+    fn parse_doc_entries(&self) -> (Vec<SignedMemoryEntry>, Vec<String>) {
+        let mut entries = Vec::new();
+        let mut malformed = Vec::new();
+        let deep = self.doc.get_deep_value().to_json_value();
+        let Some(map) = deep.get(SYNC_MAP_NAME).and_then(|v| v.as_object()) else {
+            return (entries, malformed);
+        };
+        for (slot, value) in map {
+            let key = slot_memory_key(slot);
+            let Some(text) = value.as_str() else {
+                if let Some(k) = key {
+                    malformed.push(k);
+                }
+                continue;
+            };
+            match serde_json::from_str::<SignedMemoryEntry>(text) {
+                Ok(entry) => entries.push(entry),
+                Err(_) => {
+                    if let Some(k) = key {
+                        malformed.push(k);
+                    }
+                }
+            }
+        }
+        (entries, malformed)
+    }
+
+    /// Resolve parsed document entries into the visible view,
+    /// with the old `TwinMemoryStore::merge` rules: verify the
+    /// signature first, reject other Twins, drop private entries
+    /// from untrusted peers, then highest version wins and a
+    /// same-version different-value is a reported conflict with
+    /// the local value kept. Candidates are grouped per memory
+    /// key, so two remote values for one key at one version are
+    /// both seen here — the CRDT kept both in separate slots —
+    /// and the tie is reported instead of silently resolved.
+    fn reconcile(
+        &mut self,
+        candidates: &[SignedMemoryEntry],
+        peer_trust: TrustLevel,
+    ) -> SyncReport {
+        let mut report = SyncReport::default();
+        let key = match self.verifying_key() {
+            Ok(k) => k,
+            Err(_) => {
+                report.rejected = candidates.iter().map(|e| e.key.clone()).collect();
+                tidy_report(&mut report);
+                return report;
+            }
+        };
+        let mut by_key: BTreeMap<&str, Vec<&SignedMemoryEntry>> = BTreeMap::new();
+        for entry in candidates {
+            by_key.entry(entry.key.as_str()).or_default().push(entry);
+        }
+        for (mem_key, group) in by_key {
+            let mut survivors: Vec<&SignedMemoryEntry> = Vec::new();
+            for entry in group {
+                if entry.twin_id != self.twin_id {
+                    report.rejected.push(mem_key.to_string());
+                    continue;
+                }
+                if entry.verify(&key).is_err() {
+                    report.rejected.push(mem_key.to_string());
+                    continue;
+                }
+                if entry.private && peer_trust == TrustLevel::Untrusted {
+                    report.dropped_private.push(mem_key.to_string());
+                    continue;
+                }
+                survivors.push(entry);
+            }
+            if survivors.is_empty() {
+                continue;
+            }
+            // Highest version first; ties broken deterministically
+            // (device, then value, then signature) so both sides
+            // pick the same winner when they see the same set.
+            survivors.sort_by(|a, b| {
+                b.version
+                    .cmp(&a.version)
+                    .then_with(|| a.device_id.0.cmp(&b.device_id.0))
+                    .then_with(|| a.value.cmp(&b.value))
+                    .then_with(|| a.signature.cmp(&b.signature))
+            });
+            survivors.dedup();
+            let best = survivors[0];
+            // The highest version among the survivors, and the
+            // distinct values at that version. A conflict is any
+            // same-version, different-value pair this layer can
+            // see — whether the tie is between two remote values
+            // or between a remote value and the local one. Note
+            // the local comparison is against ALL survivors at
+            // the local version, not just the deterministic
+            // winner: when the winner happens to be the local
+            // value, the losing remote value is still a conflict
+            // the CRDT would otherwise have hidden.
+            let max_version = survivors
+                .iter()
+                .map(|e| e.version)
+                .max()
+                .expect("survivors is non-empty");
+            let top_values: Vec<&str> = survivors
+                .iter()
+                .filter(|e| e.version == max_version)
+                .map(|e| e.value.as_str())
+                .collect();
+            let top_conflict = top_values.iter().any(|v| *v != top_values[0]);
+            match self.entries.get(mem_key) {
+                None => {
+                    if top_conflict {
+                        report.conflicts.push(mem_key.to_string());
+                    }
+                    self.entries.insert(mem_key.to_string(), (*best).clone());
+                    report.applied.push(mem_key.to_string());
+                }
+                Some(local) if max_version > local.version => {
+                    if top_conflict {
+                        report.conflicts.push(mem_key.to_string());
+                    }
+                    self.entries.insert(mem_key.to_string(), (*best).clone());
+                    report.applied.push(mem_key.to_string());
+                }
+                Some(local)
+                    if max_version == local.version
+                        && top_values.iter().any(|v| *v != local.value.as_str()) =>
+                {
+                    report.conflicts.push(mem_key.to_string());
+                }
+                _ => {}
+            }
+        }
+        tidy_report(&mut report);
+        report
+    }
+}
+
+fn check_frame_size(bytes: &[u8]) -> Result<(), SyncError> {
+    if bytes.len() > MAX_SYNC_FRAME_BYTES {
+        return Err(SyncError::UpdateTooLarge(bytes.len()));
+    }
+    Ok(())
+}
+
+fn absorb_malformed(report: &mut SyncReport, malformed: Vec<String>) {
+    for key in malformed {
+        if !report.rejected.contains(&key) {
+            report.rejected.push(key);
+        }
+    }
+    tidy_report(report);
+}
+
+fn tidy_report(report: &mut SyncReport) {
+    report.applied.sort();
+    report.applied.dedup();
+    report.conflicts.sort();
+    report.conflicts.dedup();
+    report.dropped_private.sort();
+    report.dropped_private.dedup();
+    report.rejected.sort();
+    report.rejected.dedup();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use acm_core::DeviceId;
+    use std::collections::VecDeque;
+    use std::future::Future;
+    use std::rc::Rc;
+    use std::task::{Context, Poll, Waker};
+
+    fn dev(name: &str) -> DeviceId {
+        DeviceId(name.into())
+    }
+
+    fn store_with(twin: &TwinIdentity) -> TwinMemoryStore {
+        TwinMemoryStore::new(twin)
+    }
+
+    /// Insert an entry's JSON straight into a doc's map,
+    /// bypassing `apply_local` — how a malicious or foreign peer's
+    /// bytes arrive: the CRDT accepts the bytes, the trust layer
+    /// must reject them afterwards.
+    fn smuggle(doc: &LoroDoc, entry: &SignedMemoryEntry) {
+        let map = doc.get_map(SYNC_MAP_NAME);
+        let json = serde_json::to_string(entry).unwrap();
+        map.insert(&slot_key(entry), json.as_str()).unwrap();
+        doc.commit();
+    }
+
+    #[test]
+    fn local_apply_and_round_trip_between_two_docs() {
+        let twin = TwinIdentity::generate();
+        let mut a_store = store_with(&twin);
+        a_store
+            .set(&twin, "pref.colour", "blue", false, &dev("desktop"))
+            .unwrap();
+        let mut a = SyncedMemory::from_store(&a_store, &twin).unwrap();
+        assert_eq!(a.get("pref.colour").unwrap().value, "blue");
+
+        let mut b = SyncedMemory::new(&twin);
+        let bytes = a.export_pending_updates().unwrap();
+        assert!(!bytes.is_empty());
+        assert!(bytes.len() < MAX_SYNC_FRAME_BYTES);
+        let report = b.apply_remote_updates(&bytes, TrustLevel::Paired).unwrap();
+        assert_eq!(report.applied, vec!["pref.colour".to_string()]);
+        assert!(report.conflicts.is_empty());
+        assert!(report.rejected.is_empty());
+        assert!(!report.pending);
+        assert_eq!(b.get("pref.colour").unwrap().value, "blue");
+
+        // B writes a newer version; A imports it and converges.
+        let mut b_store = store_with(&twin);
+        b_store
+            .set(&twin, "pref.colour", "blue", false, &dev("laptop"))
+            .unwrap();
+        b_store
+            .set(&twin, "pref.colour", "green", false, &dev("laptop"))
+            .unwrap();
+        let report = b.apply_store(&b_store).unwrap();
+        assert_eq!(b.get("pref.colour").unwrap().value, "green");
+        assert_eq!(b.get("pref.colour").unwrap().version, 2);
+        let _ = report;
+        let bytes = b.export_pending_updates().unwrap();
+        let report = a.apply_remote_updates(&bytes, TrustLevel::Paired).unwrap();
+        assert_eq!(report.applied, vec!["pref.colour".to_string()]);
+        assert_eq!(a.get("pref.colour").unwrap().value, "green");
+        assert_eq!(a.entries(), b.entries());
+    }
+
+    #[test]
+    fn incremental_export_since_peer_version_vector() {
+        let twin = TwinIdentity::generate();
+        let mut a_store = store_with(&twin);
+        a_store
+            .set(&twin, "fact.city", "Hometown", false, &dev("desktop"))
+            .unwrap();
+        let mut a = SyncedMemory::from_store(&a_store, &twin).unwrap();
+        let mut b = SyncedMemory::new(&twin);
+        let bytes = a.export_pending_updates().unwrap();
+        b.apply_remote_updates(&bytes, TrustLevel::Paired).unwrap();
+        assert_eq!(b.get("fact.city").unwrap().value, "Hometown");
+
+        // A writes one more entry; export only the delta since
+        // the version vector B had already seen.
+        let vv_before = a.peer_version_vector();
+        a_store
+            .set(&twin, "pref.tone", "warm", false, &dev("desktop"))
+            .unwrap();
+        a.apply_store(&a_store).unwrap();
+        let delta = a.export_updates_since(&vv_before).unwrap();
+        assert!(!delta.is_empty());
+        // A delta is causal: it can only be applied by a peer
+        // that already holds everything in `vv_before`. A fresh
+        // doc reports it pending and applies nothing — that is
+        // correct Loro behaviour, not a loss.
+        let mut fresh = SyncedMemory::new(&twin);
+        let report = fresh
+            .apply_remote_updates(&delta, TrustLevel::Paired)
+            .unwrap();
+        assert!(report.pending);
+        assert!(report.applied.is_empty());
+        assert!(fresh.get("pref.tone").is_none());
+        // C already holds the base state, so the delta applies.
+        let mut c = SyncedMemory::new(&twin);
+        c.apply_remote_updates(&bytes, TrustLevel::Paired).unwrap();
+        let report = c.apply_remote_updates(&delta, TrustLevel::Paired).unwrap();
+        assert!(!report.pending);
+        assert_eq!(report.applied, vec!["pref.tone".to_string()]);
+        assert!(c.get("fact.city").is_some());
+        assert_eq!(c.get("pref.tone").unwrap().value, "warm");
+    }
+
+    #[test]
+    fn tampered_entry_rejected_after_import() {
+        let twin = TwinIdentity::generate();
+        let mut store = store_with(&twin);
+        let mut entry = store
+            .set(&twin, "pref.colour", "blue", false, &dev("desktop"))
+            .unwrap()
+            .clone();
+        entry.value = "red".to_string(); // tampered after signing
+        let rogue = LoroDoc::new();
+        smuggle(&rogue, &entry);
+        let bytes = rogue.export(ExportMode::all_updates()).unwrap();
+
+        let mut good = SyncedMemory::new(&twin);
+        let report = good
+            .apply_remote_updates(&bytes, TrustLevel::Paired)
+            .unwrap();
+        assert_eq!(report.rejected, vec!["pref.colour".to_string()]);
+        assert!(report.applied.is_empty());
+        assert!(good.get("pref.colour").is_none());
+    }
+
+    #[test]
+    fn other_twin_entries_rejected() {
+        let twin = TwinIdentity::generate();
+        let other_twin = TwinIdentity::generate();
+        let mut other_store = store_with(&other_twin);
+        other_store
+            .set(&other_twin, "fact.city", "Hometown", false, &dev("laptop"))
+            .unwrap();
+        let mut rogue = SyncedMemory::new(&other_twin);
+        rogue.apply_store(&other_store).unwrap();
+        let bytes = rogue.export_pending_updates().unwrap();
+
+        let mut good = SyncedMemory::new(&twin);
+        let report = good
+            .apply_remote_updates(&bytes, TrustLevel::Paired)
+            .unwrap();
+        assert_eq!(report.rejected, vec!["fact.city".to_string()]);
+        assert!(good.get("fact.city").is_none());
+        // And a local apply of a foreign entry is refused outright.
+        let foreign = other_store.get("fact.city").unwrap().clone();
+        assert!(matches!(
+            good.apply_local(&foreign),
+            Err(SyncError::Memory(MemoryError::WrongTwin))
+        ));
+    }
+
+    #[test]
+    fn private_entries_dropped_from_untrusted_peer() {
+        let twin = TwinIdentity::generate();
+        let mut store = store_with(&twin);
+        store
+            .set(&twin, "secret.pin", "1234", true, &dev("laptop"))
+            .unwrap();
+        store
+            .set(&twin, "fact.city", "Hometown", false, &dev("laptop"))
+            .unwrap();
+        let sender = SyncedMemory::from_store(&store, &twin).unwrap();
+        let bytes = sender.export_pending_updates().unwrap();
+
+        let mut stranger = SyncedMemory::new(&twin);
+        let report = stranger
+            .apply_remote_updates(&bytes, TrustLevel::Untrusted)
+            .unwrap();
+        assert_eq!(report.dropped_private, vec!["secret.pin".to_string()]);
+        assert!(stranger.get("secret.pin").is_none());
+        assert_eq!(stranger.get("fact.city").unwrap().value, "Hometown");
+
+        // The same bytes from a paired peer: the private entry lands.
+        let mut paired = SyncedMemory::new(&twin);
+        let report = paired
+            .apply_remote_updates(&bytes, TrustLevel::Paired)
+            .unwrap();
+        assert!(report.dropped_private.is_empty());
+        assert_eq!(paired.get("secret.pin").unwrap().value, "1234");
+    }
+
+    #[test]
+    fn same_version_conflict_reported_not_silently_resolved() {
+        let twin = TwinIdentity::generate();
+        // Two devices, same Twin, same key at version 1, different
+        // values. A plain LWW map would keep one and lose the
+        // other silently; the per-entry slots must keep both.
+        let mut a_store = store_with(&twin);
+        a_store
+            .set(&twin, "pref.tone", "warm", false, &dev("desktop"))
+            .unwrap();
+        let mut b_store = store_with(&twin);
+        b_store
+            .set(&twin, "pref.tone", "direct", false, &dev("laptop"))
+            .unwrap();
+        let mut a = SyncedMemory::from_store(&a_store, &twin).unwrap();
+        let mut b = SyncedMemory::from_store(&b_store, &twin).unwrap();
+
+        let a_bytes = a.export_pending_updates().unwrap();
+        let report = b
+            .apply_remote_updates(&a_bytes, TrustLevel::Paired)
+            .unwrap();
+        assert_eq!(report.conflicts, vec!["pref.tone".to_string()]);
+        assert!(report.applied.is_empty());
+        // B keeps its own value.
+        assert_eq!(b.get("pref.tone").unwrap().value, "direct");
+        // ...but both signed values are still in B's document.
+        let (parsed, _) = b.parse_doc_entries();
+        let values: Vec<&str> = parsed
+            .iter()
+            .filter(|e| e.key == "pref.tone")
+            .map(|e| e.value.as_str())
+            .collect();
+        assert!(values.contains(&"warm"));
+        assert!(values.contains(&"direct"));
+
+        // The other direction reports the conflict too, and A
+        // keeps its own value.
+        let b_bytes = b.export_pending_updates().unwrap();
+        let report = a
+            .apply_remote_updates(&b_bytes, TrustLevel::Paired)
+            .unwrap();
+        assert_eq!(report.conflicts, vec!["pref.tone".to_string()]);
+        assert_eq!(a.get("pref.tone").unwrap().value, "warm");
+
+        // A human resolves it by writing version 2; that wins on
+        // both sides with no conflict.
+        a_store
+            .set(&twin, "pref.tone", "warm", false, &dev("desktop"))
+            .unwrap();
+        a.apply_store(&a_store).unwrap();
+        let a_bytes = a.export_pending_updates().unwrap();
+        let report = b
+            .apply_remote_updates(&a_bytes, TrustLevel::Paired)
+            .unwrap();
+        assert!(report.conflicts.is_empty());
+        assert_eq!(report.applied, vec!["pref.tone".to_string()]);
+        assert_eq!(b.get("pref.tone").unwrap().value, "warm");
+        assert_eq!(b.get("pref.tone").unwrap().version, 2);
+    }
+
+    #[test]
+    fn two_remote_values_for_one_key_both_reported() {
+        // Neither side holds the key locally; two peers wrote it
+        // at the same version with different values. The import
+        // must report the conflict and apply one deterministically.
+        let twin = TwinIdentity::generate();
+        let mut a_store = store_with(&twin);
+        a_store
+            .set(&twin, "pref.tone", "warm", false, &dev("desktop"))
+            .unwrap();
+        let mut b_store = store_with(&twin);
+        b_store
+            .set(&twin, "pref.tone", "direct", false, &dev("laptop"))
+            .unwrap();
+        let a = SyncedMemory::from_store(&a_store, &twin).unwrap();
+        let b = SyncedMemory::from_store(&b_store, &twin).unwrap();
+        // Merge both docs into a fresh third doc via two imports.
+        let mut c = SyncedMemory::new(&twin);
+        c.apply_remote_updates(&a.export_pending_updates().unwrap(), TrustLevel::Paired)
+            .unwrap();
+        let report = c
+            .apply_remote_updates(&b.export_pending_updates().unwrap(), TrustLevel::Paired)
+            .unwrap();
+        assert_eq!(report.conflicts, vec!["pref.tone".to_string()]);
+        // Deterministic winner: lowest device id first ("desktop").
+        assert_eq!(c.get("pref.tone").unwrap().value, "warm");
+    }
+
+    #[test]
+    fn fallback_version_merge_still_works() {
+        // The old path is untouched by this module: plain stores
+        // still merge with the version rules, conflicts reported.
+        let twin = TwinIdentity::generate();
+        let mut a = store_with(&twin);
+        a.set(&twin, "fact.city", "Hometown", false, &dev("desktop"))
+            .unwrap();
+        let mut b = store_with(&twin);
+        b.set(&twin, "fact.city", "Hometown", false, &dev("laptop"))
+            .unwrap();
+        b.set(&twin, "fact.city", "Edinburgh", false, &dev("laptop"))
+            .unwrap();
+        let report = a.merge(&b, TrustLevel::Paired);
+        assert!(report.conflicts.is_empty());
+        assert_eq!(a.get("fact.city").unwrap().value, "Edinburgh");
+
+        let mut c = store_with(&twin);
+        c.set(&twin, "pref.tone", "warm", false, &dev("laptop"))
+            .unwrap();
+        let mut d = store_with(&twin);
+        d.set(&twin, "pref.tone", "direct", false, &dev("desktop"))
+            .unwrap();
+        let report = d.merge(&c, TrustLevel::Paired);
+        assert_eq!(report.conflicts, vec!["pref.tone".to_string()]);
+        assert_eq!(d.get("pref.tone").unwrap().value, "direct");
+    }
+
+    #[test]
+    fn oversized_update_is_a_clear_error_not_a_truncation() {
+        let twin = TwinIdentity::generate();
+        let mut store = store_with(&twin);
+        store
+            .set(&twin, "fact.city", "Hometown", false, &dev("desktop"))
+            .unwrap();
+        let mut small = SyncedMemory::from_store(&store, &twin).unwrap();
+        let bytes = small.export_pending_updates().unwrap();
+        assert!(bytes.len() < MAX_SYNC_FRAME_BYTES);
+
+        // One entry over the frame limit on its own. The value
+        // is pseudo-random hex, not a repeated character: Loro's
+        // encoding compresses repeated bytes well, so a run of
+        // one repeated byte would fit and would not test the
+        // limit at all.
+        let big_value = incompressible_string(3 * MAX_SYNC_FRAME_BYTES);
+        store
+            .set(&twin, "note.big", &big_value, false, &dev("desktop"))
+            .unwrap();
+        small.apply_store(&store).unwrap();
+        let err = small.export_pending_updates().unwrap_err();
+        assert!(
+            matches!(err, SyncError::UpdateTooLarge(n) if n > MAX_SYNC_FRAME_BYTES),
+            "wrong error: {err:?}"
+        );
+        let snapshot_err = small.export_snapshot().unwrap_err();
+        assert!(matches!(snapshot_err, SyncError::UpdateTooLarge(_)));
+    }
+
+    // --- sync_session over an in-memory fake channel ---
+
+    /// An in-memory pair of channels: what A sends, B receives.
+    /// Async, but never actually blocks — `recv_frame` pends
+    /// while its inbox is empty and the tiny executor below
+    /// re-polls until the other side sends.
+    #[derive(Clone)]
+    struct FakeChannel {
+        inbox: Rc<std::cell::RefCell<VecDeque<Vec<u8>>>>,
+        peer_inbox: Rc<std::cell::RefCell<VecDeque<Vec<u8>>>>,
+    }
+
+    fn fake_pair() -> (FakeChannel, FakeChannel) {
+        let a = Rc::new(std::cell::RefCell::new(VecDeque::new()));
+        let b = Rc::new(std::cell::RefCell::new(VecDeque::new()));
+        (
+            FakeChannel {
+                inbox: Rc::clone(&a),
+                peer_inbox: Rc::clone(&b),
+            },
+            FakeChannel {
+                inbox: b,
+                peer_inbox: a,
+            },
+        )
+    }
+
+    impl FrameTransport for FakeChannel {
+        async fn send_frame(&mut self, bytes: Vec<u8>) -> Result<(), SyncError> {
+            self.peer_inbox.borrow_mut().push_back(bytes);
+            Ok(())
+        }
+
+        async fn recv_frame(&mut self) -> Result<Option<Vec<u8>>, SyncError> {
+            std::future::poll_fn(|_| {
+                if let Some(bytes) = self.inbox.borrow_mut().pop_front() {
+                    Poll::Ready(Ok(Some(bytes)))
+                } else {
+                    Poll::Pending
+                }
+            })
+            .await
+        }
+    }
+
+    /// Poll two futures alternately until both complete. Both
+    /// futures only ever pend waiting for the other side's fake
+    /// channel, so re-polling in a loop makes progress without a
+    /// real executor or runtime.
+    fn block_on_two<A: Future, B: Future>(a: A, b: B) -> (A::Output, B::Output) {
+        let mut a = Box::pin(a);
+        let mut b = Box::pin(b);
+        let mut cx = Context::from_waker(Waker::noop());
+        let mut a_out = None;
+        let mut b_out = None;
+        for _ in 0..10_000 {
+            if a_out.is_none() {
+                if let Poll::Ready(v) = a.as_mut().poll(&mut cx) {
+                    a_out = Some(v);
+                }
+            }
+            if b_out.is_none() {
+                if let Poll::Ready(v) = b.as_mut().poll(&mut cx) {
+                    b_out = Some(v);
+                }
+            }
+            if a_out.is_some() && b_out.is_some() {
+                break;
+            }
+        }
+        (
+            a_out.expect("initiator future never completed"),
+            b_out.expect("acceptor future never completed"),
+        )
+    }
+
+    #[test]
+    fn sync_session_exchanges_over_fake_channel() {
+        let twin = TwinIdentity::generate();
+        let mut a_store = store_with(&twin);
+        a_store
+            .set(&twin, "fact.city", "Hometown", false, &dev("desktop"))
+            .unwrap();
+        let mut b_store = store_with(&twin);
+        b_store
+            .set(&twin, "pref.tone", "warm", false, &dev("laptop"))
+            .unwrap();
+        let mut a = SyncedMemory::from_store(&a_store, &twin).unwrap();
+        let mut b = SyncedMemory::from_store(&b_store, &twin).unwrap();
+        let (mut cha, mut chb) = fake_pair();
+
+        let (a_report, b_report) = block_on_two(
+            a.sync_session(&mut cha, TrustLevel::Paired, true),
+            b.sync_session(&mut chb, TrustLevel::Paired, false),
+        );
+        let a_report = a_report.unwrap();
+        let b_report = b_report.unwrap();
+        assert_eq!(a_report.applied, vec!["pref.tone".to_string()]);
+        assert_eq!(b_report.applied, vec!["fact.city".to_string()]);
+        assert_eq!(a.get("fact.city").unwrap().value, "Hometown");
+        assert_eq!(a.get("pref.tone").unwrap().value, "warm");
+        assert_eq!(b.get("fact.city").unwrap().value, "Hometown");
+        assert_eq!(b.get("pref.tone").unwrap().value, "warm");
+        assert_eq!(a.entries(), b.entries());
+    }
+
+    #[test]
+    fn sync_session_errors_when_peer_closes_without_sending() {
+        let twin = TwinIdentity::generate();
+        let mut a = SyncedMemory::new(&twin);
+        // A channel that reports EOF at once.
+        struct EofChannel;
+        impl FrameTransport for EofChannel {
+            async fn send_frame(&mut self, _bytes: Vec<u8>) -> Result<(), SyncError> {
+                Ok(())
+            }
+            async fn recv_frame(&mut self) -> Result<Option<Vec<u8>>, SyncError> {
+                Ok(None)
+            }
+        }
+        let mut eof = EofChannel;
+        let err = block_on_two(
+            async { Ok::<(), SyncError>(()) },
+            a.sync_session(&mut eof, TrustLevel::Paired, false),
+        )
+        .1
+        .unwrap_err();
+        assert!(
+            matches!(err, SyncError::Transport(_)),
+            "wrong error: {err:?}"
+        );
+    }
+
+    /// Pseudo-random hex of at least `len` chars. Incompressible
+    /// by construction, unlike a repeated character.
+    fn incompressible_string(len: usize) -> String {
+        let mut state: u64 = 0x9e37_79b9_7f4a_7c15;
+        let mut out = String::with_capacity(len);
+        while out.len() < len {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            out.push_str(&format!("{state:016x}"));
+        }
+        out.truncate(len);
+        out
+    }
+}
+```
+
 ## `Cargo.toml`
 
 ```toml
@@ -5911,10 +11754,16 @@ serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 thiserror = "2.0"
 reqwest = { version = "0.12", features = ["blocking", "json"], default-features = false, optional = true }
+mistralrs = { version = "0.8", optional = true }
+tokio = { version = "1", features = ["rt-multi-thread", "time", "net"], optional = true }
 
 [features]
 default = ["ollama"]
 ollama = ["dep:reqwest"]
+# In-process LLM inference via mistral.rs (pure Rust, CPU by default).
+# Off by default: the engine is a very large dependency tree, and it
+# only makes sense on a machine that actually has a local model file.
+mistral = ["dep:mistralrs", "dep:tokio"]
 
 [dev-dependencies]
 proptest = "1.0"
@@ -5951,9 +11800,12 @@ edition = "2021"
 
 [dependencies]
 acm-core = { path = "../acm-core" }
+iroh = "1.6"
 mdns-sd = "0.14"
+rand = "0.8"
 serde = { version = "1", features = ["derive"] }
 thiserror = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
 ```
 
 ## `acm-node/Cargo.toml`
@@ -5973,6 +11825,7 @@ acm-twin = { path = "../acm-twin" }
 mdns-sd = "0.14"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
 ```
 
 ## `acm-twin/Cargo.toml`
@@ -5990,6 +11843,8 @@ acm-core = { path = "../acm-core" }
 argon2 = "0.5"
 chacha20poly1305 = "0.10"
 ed25519-dalek = { version = "2", features = ["rand_core"] }
+keyring = "4"
+loro = "1"
 rand = "0.8"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

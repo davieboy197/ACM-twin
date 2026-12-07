@@ -10,6 +10,10 @@
 //!   `http://localhost:11434`. No cloud, no API key. Behind the
 //!   `ollama` feature (on by default). If Ollama is not running it
 //!   returns `AiError::Unavailable` instead of hanging.
+//! - [`MistralBackend`] — a real local model, in-process via
+//!   mistral.rs (pure Rust, no server). Behind the `mistral`
+//!   feature (off by default). Needs a local model directory; if
+//!   there is none it returns `AiError::Unavailable`.
 //! - [`AiTask`] / [`run_ai_task`] — an AI task routed by the Twin
 //!   *before* any prompt is sent. A private AI task only ever runs
 //!   on a paired device, even if an untrusted device has the
@@ -44,6 +48,9 @@ pub mod memory;
 pub mod persist;
 pub mod task;
 
+#[cfg(feature = "mistral")]
+pub mod mistral;
+
 #[cfg(feature = "ollama")]
 pub mod ollama;
 
@@ -54,6 +61,9 @@ pub use local::LocalBackend;
 pub use memory::{ask_with_memory, cosine_similarity, MemoryEntry, MemoryStore, ScoredMemory};
 pub use persist::{load_assistant, save_assistant, PersistError};
 pub use task::{run_ai_task, AiKind, AiResult, AiTask, AiTaskError};
+
+#[cfg(feature = "mistral")]
+pub use mistral::MistralBackend;
 
 #[cfg(feature = "ollama")]
 pub use ollama::OllamaBackend;
