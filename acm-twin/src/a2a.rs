@@ -233,11 +233,18 @@ fn write_canonical(v: &serde_json::Value, out: &mut String) -> Result<(), A2aErr
             out.push(']');
         }
         serde_json::Value::Object(map) => {
-            // serde_json::Map iterates in byte-lexicographic key order
-            // (BTreeMap); that equals RFC 8785's UTF-16 code-unit
-            // order for ASCII keys, which is all we emit.
+            // Sort the keys explicitly. serde_json::Map only
+            // iterates in sorted order when it is backed by a
+            // BTreeMap; with the `preserve_order` feature it keeps
+            // insertion order instead, and any crate in this
+            // workspace enabling that feature (e.g. via
+            // --all-features) would silently break canonical
+            // output. Byte order equals RFC 8785's UTF-16
+            // code-unit order for ASCII keys, which is all we emit.
+            let mut entries: Vec<(&String, &serde_json::Value)> = map.iter().collect();
+            entries.sort_by(|(a, _), (b, _)| a.as_bytes().cmp(b.as_bytes()));
             out.push('{');
-            for (i, (k, val)) in map.iter().enumerate() {
+            for (i, (k, val)) in entries.into_iter().enumerate() {
                 if i > 0 {
                     out.push(',');
                 }

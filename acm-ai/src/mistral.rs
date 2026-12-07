@@ -15,11 +15,10 @@ use crate::backend::{AiBackend, AiError};
 ///
 /// The model is loaded lazily, on first use. Constructing the backend
 /// downloads nothing and touches no network. A model file is required
-/// and none is bundled or downloaded by this crate: bring your own
-/// model directory, for example by downloading one once with
-/// `huggingface-cli download Qwen/Qwen3-0.6B`, or with
-/// `mistralrs download -m Qwen/Qwen3-0.6B`, then pointing this backend
-/// at the directory.
+/// and none is bundled or downloaded by this crate: install the
+/// default model once with `bash scripts/download-model.sh` (from
+/// the repo root; see `acm-ai/MODEL.md`), or bring your own model
+/// directory, then point this backend at the directory.
 ///
 /// If the directory does not exist, is not a readable model directory,
 /// or the model cannot be loaded, `generate` returns
@@ -47,6 +46,13 @@ pub struct MistralBackend {
     model_dir: PathBuf,
     /// The model identifier shown by `model()`: the directory path.
     model_id: String,
+    /// In-situ quantisation bits applied at load (`4` or `8`),
+    /// or `None` to load the model as downloaded. The default
+    /// model ships as BF16; on a CPU-only machine 4-bit ISQ
+    /// roughly quarters the memory and runs noticeably faster,
+    /// for a small quality loss at 0.6B. Set with
+    /// [`MistralBackend::with_isq_bits`]; off unless asked.
+    isq_bits: Option<u8>,
     state: Mutex<State>,
 }
 
@@ -66,11 +72,29 @@ impl MistralBackend {
         Self {
             model_dir,
             model_id,
+            isq_bits: None,
             state: Mutex::new(State {
                 runtime: None,
                 model: None,
             }),
         }
+    }
+
+    /// Apply in-situ quantisation at load: `4` or `8` bits.
+    /// Any other value is ignored (the model loads as
+    /// downloaded) — a bad value must not break loading.
+    /// Builder-style: returns the backend.
+    pub fn with_isq_bits(mut self, bits: u8) -> Self {
+        self.isq_bits = match bits {
+            4 | 8 => Some(bits),
+            _ => None,
+        };
+        self
+    }
+
+    /// The ISQ bits in effect, if any.
+    pub fn isq_bits(&self) -> Option<u8> {
+        self.isq_bits
     }
 
     /// The local model directory this backend will load from.
@@ -93,7 +117,10 @@ impl MistralBackend {
         }
         if !self.model_dir.is_dir() {
             return Err(AiError::Unavailable(format!(
-                "mistral.rs model directory not found: {}",
+                "No local model installed at {}. To get the default model (Qwen3-0.6B, about 1.5 GB), \
+                 run this one command from the ACM-twin folder: bash scripts/download-model.sh — \
+                 it downloads the model once, checks it, and puts it in place. See acm-ai/MODEL.md. \
+                 No model means no answers: the assistant will not pretend otherwise, and there is no cloud fallback.",
                 self.model_dir.display()
             )));
         }
@@ -115,8 +142,20 @@ impl MistralBackend {
             // `Model`. A local directory path is accepted as the
             // model id and read straight from disk, like `-m
             // /path/to/model-dir` on the mistral.rs CLI.
+            // `with_auto_isq(IsqBits::Four | Eight)` is the
+            // documented in-situ quantisation switch, from the
+            // same quick start.
+            let isq_bits = self.isq_bits;
             runtime
-                .block_on(mistralrs::ModelBuilder::new(self.model_id.as_str()).build())
+                .block_on(async move {
+                    let builder = mistralrs::ModelBuilder::new(self.model_id.as_str());
+                    let builder = match isq_bits {
+                        Some(4) => builder.with_auto_isq(mistralrs::IsqBits::Four),
+                        Some(8) => builder.with_auto_isq(mistralrs::IsqBits::Eight),
+                        _ => builder,
+                    };
+                    builder.build().await
+                })
                 .map_err(|e| {
                     AiError::Unavailable(format!(
                         "mistral.rs could not load model from {}: {e}",
@@ -233,8 +272,12 @@ mod tests {
         match &err {
             AiError::Unavailable(msg) => {
                 assert!(
-                    msg.contains("not found"),
-                    "message should say the directory was not found: {msg}"
+                    msg.contains("No local model installed"),
+                    "message should say no model is installed: {msg}"
+                );
+                assert!(
+                    msg.contains("bash scripts/download-model.sh"),
+                    "message should give the one command to get a model: {msg}"
                 );
                 assert!(
                     msg.contains(&missing_dir().to_string_lossy().into_owned()),
@@ -270,5 +313,30 @@ mod tests {
         let backend = MistralBackend::new(missing_dir());
         let err = backend.embed("hello").unwrap_err();
         assert!(matches!(err, AiError::Unavailable(_)));
+    }
+
+    #[test]
+    fn isq_bits_only_accepts_4_or_8() {
+        assert_eq!(MistralBackend::new(missing_dir()).isq_bits(), None);
+        assert_eq!(
+            MistralBackend::new(missing_dir())
+                .with_isq_bits(4)
+                .isq_bits(),
+            Some(4)
+        );
+        assert_eq!(
+            MistralBackend::new(missing_dir())
+                .with_isq_bits(8)
+                .isq_bits(),
+            Some(8)
+        );
+        // Anything else is ignored, not an error: a bad value
+        // must never break loading.
+        assert_eq!(
+            MistralBackend::new(missing_dir())
+                .with_isq_bits(2)
+                .isq_bits(),
+            None
+        );
     }
 }

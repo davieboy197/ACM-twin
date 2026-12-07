@@ -9,7 +9,8 @@ acm-ai = { path = "../acm-ai" }
 acm-core = { path = "../acm-core" }
 acm-net = { path = "../acm-net" }
 acm-twin = { path = "../acm-twin" }
+libc = "0.2"
 mdns-sd = "0.14"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "time"] }

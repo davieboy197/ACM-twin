@@ -1,0 +1,222 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ACM Twin — your personal assistant</title>
+<link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+<div class="app">
+  <aside class="sidebar">
+    <div class="brand">
+      <div class="brand-mark">AT</div>
+      <div>
+        <div class="brand-name">ACM Twin</div>
+        <div class="brand-sub">your personal assistant</div>
+      </div>
+    </div>
+    <nav id="nav">
+      <button data-page="assistant" class="active">Assistant</button>
+      <button data-page="twin">Twin &amp; setup</button>
+      <button data-page="devices">Devices</button>
+      <button data-page="memory">Memory</button>
+      <button data-page="tasks">Tasks</button>
+      <button data-page="card">Agent Card</button>
+      <button data-page="settings">Settings</button>
+    </nav>
+    <div class="sidebar-foot">
+      <div class="twin-chip"><span class="dot ok"></span><span id="twin-short">Twin …</span></div>
+      <div class="muted small" id="backend-label">Backend …</div>
+      <div class="muted small">Local only — no cloud, no account.</div>
+    </div>
+  </aside>
+
+  <main class="main">
+    <div id="error-bar" class="error-bar hidden"></div>
+
+    <!-- Assistant -->
+    <section class="page active" id="page-assistant">
+      <header class="page-head">
+        <div class="assistant-id">
+          <div class="avatar">G</div>
+          <div>
+            <h1>Guy</h1>
+            <p class="muted" id="assistant-sub">Your Twin assistant — talking to you from this device.</p>
+          </div>
+        </div>
+        <span class="pill" id="chat-backend-pill">local backend</span>
+      </header>
+      <p class="lede">Ask in plain words. Guy can answer from what you have told it, look things up in Twin Memory, set reminders, and send work to the best device in your home. When it cannot do something, it says so.</p>
+      <div id="chat" class="chat" aria-live="polite"></div>
+      <div id="typing" class="typing hidden"><span></span><span></span><span></span> Guy is thinking…</div>
+      <form id="chat-form" class="chat-form">
+        <input id="chat-input" type="text" placeholder="Message Guy…" autocomplete="off" maxlength="4000">
+        <button type="submit" id="chat-send">Send</button>
+      </form>
+      <div class="suggestions" id="suggestions">
+        <button data-msg="What do you remember about me?">What do you remember about me?</button>
+        <button data-msg="What reminders do I have?">What reminders do I have?</button>
+        <button data-msg="Remind me to check the oven in 10 minutes">Remind me to check the oven in 10 minutes</button>
+        <button data-msg="Summarise what Twin Memory is for">Summarise what Twin Memory is for</button>
+      </div>
+      <p class="muted small">Conversation history is saved on this device and kept when you reload. It is not sent anywhere.</p>
+    </section>
+
+    <!-- Twin -->
+    <section class="page" id="page-twin">
+      <header class="page-head"><div><h1>Your Twin</h1><p class="muted">One identity for every device you own. The Twin id is the public key of your signing key — anyone can recompute it, no registry involved.</p></div></header>
+      <div class="cards">
+        <div class="card">
+          <h2>Twin identity</h2>
+          <dl class="kv">
+            <dt>Twin id</dt><dd class="mono" id="twin-id">…</dd>
+            <dt>Assistant</dt><dd id="twin-assistant">…</dd>
+            <dt>Key storage</dt><dd id="twin-storage">…</dd>
+            <dt>OS keychain</dt><dd id="twin-keychain">…</dd>
+            <dt>Key file</dt><dd class="mono small" id="twin-keyfile">…</dd>
+          </dl>
+          <p class="muted small">Your private key never leaves this device and is never shown here. The key file holds it in the clear in this prototype — the OS keychain is used where one is available.</p>
+        </div>
+        <div class="card">
+          <h2>Get started</h2>
+          <ol class="checklist" id="setup-list"></ol>
+        </div>
+      </div>
+      <div class="cards">
+        <div class="card">
+          <h2>At a glance</h2>
+          <dl class="kv">
+            <dt>Paired devices</dt><dd id="stat-paired">…</dd>
+            <dt>Memory entries</dt><dd id="stat-memory">…</dd>
+            <dt>Turn summaries</dt><dd id="stat-summaries">…</dd>
+            <dt>Chat messages</dt><dd id="stat-chat">…</dd>
+            <dt>Reminders pending</dt><dd id="stat-reminders">…</dd>
+            <dt>MCP server</dt><dd id="stat-mcp">…</dd>
+          </dl>
+        </div>
+        <div class="card">
+          <h2>How it fits together</h2>
+          <p>Your Twin lives on this device. Pair another device and the two can find each other on your home network, prove who they are with a pairing code, and pass private work between them. Memory travels with the Twin, signed, and private entries never go to a device you have not paired.</p>
+          <p class="muted small">Nothing here talks to a cloud service. There is no account, no sync server, and no silent fallback.</p>
+        </div>
+      </div>
+    </section>
+
+    <!-- Devices -->
+    <section class="page" id="page-devices">
+      <header class="page-head"><div><h1>Devices</h1><p class="muted">The devices your Twin knows — this one, and the ones you have paired. Private work only ever goes to a paired device.</p></div></header>
+      <div class="cards">
+        <div class="card" id="this-device-card"><h2>This device</h2><div id="this-device">Loading…</div></div>
+        <div class="card">
+          <h2>Pairing</h2>
+          <div id="pairing-live"><p class="muted">Waiting for a device to connect…</p></div>
+          <p class="muted small">When another device dials this node, a fresh 6-digit code appears here. Read it to the person at the other device — they type it to prove they are the one you expect. The code changes on every connection.</p>
+        </div>
+      </div>
+      <div class="card">
+        <h2>Paired devices</h2>
+        <div id="paired-list">Loading…</div>
+      </div>
+      <div class="card">
+        <h2>Pair a device from here</h2>
+        <p class="muted">On the other device, open its Devices page and start the connection, then type the code it shows you here.</p>
+        <form id="pair-form" class="form-grid">
+          <label>Other device's endpoint id (its Twin id)<input name="endpoint_id" required placeholder="hex Twin id"></label>
+          <label>Its socket address<input name="address" required placeholder="192.168.1.20:40000"></label>
+          <label>Pairing code shown on the other device<input name="code" required pattern="[0-9]{6}" maxlength="6" placeholder="123456"></label>
+          <button type="submit">Pair device</button>
+        </form>
+        <p id="pair-result" class="muted small"></p>
+      </div>
+    </section>
+
+    <!-- Memory -->
+    <section class="page" id="page-memory">
+      <header class="page-head"><div><h1>Twin Memory</h1><p class="muted">Signed memories that travel with your Twin. Higher versions win; a same-version conflict is reported, never silently overwritten.</p></div></header>
+      <div class="card">
+        <h2>Add a memory</h2>
+        <form id="memory-form" class="form-grid">
+          <label>Key<input name="key" required placeholder="pref.tone" maxlength="128"></label>
+          <label>Value<input name="value" required placeholder="warm and direct"></label>
+          <label class="check"><input type="checkbox" name="private"> Private — never syncs to an untrusted peer</label>
+          <button type="submit">Save memory</button>
+        </form>
+        <p class="muted small">Writing the same key again bumps its version. Memories are signed by the Twin and saved to <span class="mono">twin-memory.json</span> on this device.</p>
+      </div>
+      <div class="card">
+        <h2>Entries <span class="muted" id="memory-count"></span></h2>
+        <div id="memory-list">Loading…</div>
+      </div>
+      <div class="card">
+        <h2>Conversation summaries</h2>
+        <p class="muted">Finished chat turns are compressed into signed summaries and stored here, so the assistant remembers what was discussed without keeping every word.</p>
+        <div id="summary-list">Loading…</div>
+      </div>
+    </section>
+
+    <!-- Tasks -->
+    <section class="page" id="page-tasks">
+      <header class="page-head"><div><h1>Tasks</h1><p class="muted">Send work to a device in your home. Private tasks only ever run on a paired device — even if another device has the faster hardware.</p></div></header>
+      <div class="card">
+        <h2>Send a task</h2>
+        <form id="task-form" class="form-grid">
+          <label>Run on
+            <select name="device_id" id="task-device"></select>
+          </label>
+          <label>Task<input name="text" required placeholder="Summarise my notes" maxlength="4000"></label>
+          <label>Pairing code (only for another device)<input name="code" pattern="[0-9]{6}" maxlength="6" placeholder="Shown on the other device"></label>
+          <label>Other device's socket address<input name="address" placeholder="192.168.1.20:40000"></label>
+          <button type="submit">Send task</button>
+        </form>
+        <p class="muted small">Tasks to another device need its current socket address and the 6-digit code it is showing — the code proves the device is the one you expect, fresh for that connection.</p>
+        <div id="task-result"></div>
+      </div>
+      <div class="card">
+        <h2>Reminders</h2>
+        <p class="muted">Kept on this device. Nothing wakes the machine to fire a reminder — this list shows what is set and what is due.</p>
+        <div id="reminder-list">Loading…</div>
+      </div>
+    </section>
+
+    <!-- Agent Card -->
+    <section class="page" id="page-card">
+      <header class="page-head"><div><h1>Agent Card</h1><p class="muted">Your Twin's A2A Agent Card, signed by the Twin key. Other agents check this card — and its signature — before they talk to your Twin.</p></div></header>
+      <div class="card">
+        <div id="card-view">Loading…</div>
+      </div>
+    </section>
+
+    <!-- Settings -->
+    <section class="page" id="page-settings">
+      <header class="page-head"><div><h1>Settings</h1><p class="muted">The app, the MCP server, and how to reach the app from another device on your home network.</p></div></header>
+      <div class="cards">
+        <div class="card">
+          <h2>MCP server</h2>
+          <p>The Twin as an MCP server (JSON-RPC 2.0 on stdio): verify identity, route a task, read and write Twin Memory, attest presence — every call through the Twin gate first.</p>
+          <div class="row"><button id="mcp-toggle">Turn MCP on</button><span class="muted" id="mcp-state">Off</span></div>
+          <pre id="mcp-log" class="log hidden"></pre>
+        </div>
+        <div class="card">
+          <h2>Open from another device</h2>
+          <p id="lan-help">This app is on localhost only right now.</p>
+          <p class="muted small"><strong>Trust implication:</strong> the app has no account and no password. Anyone on your home network who can reach the port can use it, so only open it to the network when you need to — for example to use it from a phone on the same Wi-Fi — and keep it on localhost the rest of the time.</p>
+        </div>
+      </div>
+      <div class="card">
+        <h2>About this app</h2>
+        <dl class="kv">
+          <dt>Version</dt><dd id="about-version">…</dd>
+          <dt>Chat backend</dt><dd id="about-backend">…</dd>
+          <dt>Ollama reachable</dt><dd id="about-ollama">…</dd>
+          <dt>Peer listener</dt><dd id="about-iroh">…</dd>
+          <dt>Uptime</dt><dd id="about-uptime">…</dd>
+        </dl>
+        <p class="muted small">Developer tools (the demo and the raw command line) are not part of this app and are not shown here. Honest limits: no GPU is probed or claimed here; a capability claim only counts when it arrives in a Twin-signed manifest. Two real machines, a real local model, and phone access over the LAN are still to be proven on real hardware.</p>
+      </div>
+    </section>
+  </main>
+</div>
+<script src="/app.js"></script>
+</body>
+</html>

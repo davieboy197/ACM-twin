@@ -28,6 +28,21 @@
 //!   history + memory + local model, routed by the Twin first.
 //!   A private turn with only untrusted devices is an error,
 //!   not a leak.
+//! - [`ChatSession`] / [`ChatRequest`] / [`ChatReply`] — the
+//!   complete assistant in one object, for the UI to call:
+//!   persona + cross-session Twin Memory recall + built-in
+//!   tools (reminders, memory search, device routing) + the
+//!   resolved backend. Tools work with no model; chat without
+//!   a model is refused with the no-model message and the one
+//!   command that fixes it.
+//! - [`Persona`] — how the assistant talks: warm, direct, honest,
+//!   plain-spoken. One module, as data, so it can be reviewed
+//!   and changed in one place.
+//! - [`AiConfig`] / [`BackendChoice`] — backend selection, done
+//!   once and explicitly (mistral.rs by default, Ollama if
+//!   configured, `LocalBackend` only as an explicit opt-in).
+//!   No model installed resolves to [`BackendChoice::NoModel`],
+//!   whose message tells the user exactly how to get one.
 //! - [`save_assistant`] / [`load_assistant`] — persistence:
 //!   the assistant's memory and conversation saved to a local
 //!   JSON file, so they survive a restart. A local file store,
@@ -41,21 +56,28 @@
 //!   API key, no cloud.
 //!
 //! What this is NOT: a model, or a cloud API. It is the full
-//! assistant layer in front of a local model. Bring your own
-//! model (Ollama), or use the local backend for tests and demos.
+//! assistant layer in front of a local model. The default model
+//! is Qwen3-0.6B via mistral.rs — install it once with
+//! `bash scripts/download-model.sh` (see `acm-ai/MODEL.md`) —
+//! or use Ollama instead. `LocalBackend` is for tests and demos
+//! only, never a silent stand-in for a real model.
 //! Capacity is limited by the model and the hardware it runs on:
 //! a small local model is not a cloud model, and this crate does
 //! not pretend otherwise.
 
 pub mod assistant;
 pub mod backend;
+pub mod chat;
+pub mod config;
 pub mod conversation;
 pub mod local;
 pub mod mcp;
 pub mod memory;
 pub mod persist;
+pub mod persona;
 pub mod summarise;
 pub mod task;
+pub mod tools;
 
 #[cfg(feature = "mistral")]
 pub mod mistral;
@@ -65,6 +87,15 @@ pub mod ollama;
 
 pub use assistant::{run_assistant_turn, Assistant, AssistantTurn};
 pub use backend::{AiBackend, AiError};
+pub use chat::{
+    parse_tool_intent, parse_tool_intent_at, ChatError, ChatReply, ChatRequest, ChatSession,
+    ToolIntent,
+};
+pub use config::{
+    default_model_dir, model_status, AiConfig, BackendChoice, BackendKind, ConfigError,
+    ModelStatus, DEFAULT_MODEL_BYTES, DEFAULT_MODEL_NAME, DEFAULT_MODEL_REPO, MODEL_SETUP_COMMAND,
+    REQUIRED_MODEL_FILES,
+};
 pub use conversation::{Conversation, Message, Role};
 pub use local::LocalBackend;
 pub use mcp::{
@@ -73,7 +104,16 @@ pub use mcp::{
 };
 pub use memory::{ask_with_memory, cosine_similarity, MemoryEntry, MemoryStore, ScoredMemory};
 pub use persist::{load_assistant, save_assistant, PersistError};
+pub use persona::{Persona, ASSISTANT_NAME};
+pub use summarise::{
+    load_past_summaries, past_context_block, summarise_turn, TurnSummariser, TurnSummary,
+};
 pub use task::{run_ai_task, AiKind, AiResult, AiTask, AiTaskError};
+pub use tools::{
+    complete_reminder, create_reminder, list_due_reminders, list_reminders, route_work,
+    route_work_with_gpu, search_twin_memory, MemoryHit, Reminder, RouteDecision, ToolError,
+    ToolGate,
+};
 
 #[cfg(feature = "mistral")]
 pub use mistral::MistralBackend;

@@ -96,6 +96,15 @@ use serde_json::json;
 #[path = "mcp_wiring/mod.rs"]
 mod mcp_wiring;
 
+// --- BEGIN: UI subcommand (workstream 2, v0.1.0) ---
+// The local web UI lives in `src/http.rs` (plus static assets in
+// `acm-node/ui/`). It is a child module of this binary so it can reuse
+// the pairing, key and store helpers above. Nothing else in this file
+// was restructured for it.
+// --- END: UI subcommand (workstream 2, v0.1.0) ---
+#[path = "../http.rs"]
+mod http;
+
 const KEY_BYTES: usize = 64;
 
 /// Path of the Twin key file: `$ACM_TWIN_KEY`, else `twin.key` here.
@@ -188,6 +197,12 @@ fn usage() -> ! {
     );
     eprintln!("  node a2a-send <endpoint-id> <socket-addr> <message words...>");
     eprintln!("  node mcp-serve                           Twin as MCP server on stdio");
+    // --- BEGIN: UI subcommand (workstream 2, v0.1.0) ---
+    eprintln!(
+        "  node ui [port]                             local web app (default 127.0.0.1:8080)"
+    );
+    eprintln!("                                             ACM_UI_HOST=0.0.0.0 to reach it from the home network");
+    // --- END: UI subcommand (workstream 2, v0.1.0) ---
     eprintln!();
     eprintln!("Twin key file: $ACM_TWIN_KEY, else ./twin.key (created on first run).");
     eprintln!("Paired peers: $ACM_TWIN_PAIRED, else ./paired.json (written by listen).");
@@ -300,6 +315,21 @@ async fn main() {
             run_a2a_send(peer_id, addr, args[3..].join(" ")).await
         }
         Some("mcp-serve") => run_mcp_serve(),
+        // --- BEGIN: UI subcommand (workstream 2, v0.1.0) ---
+        Some("ui") => {
+            let port = match args.get(1) {
+                Some(p) => match p.parse::<u16>() {
+                    Ok(n) => n,
+                    Err(_) => {
+                        eprintln!("bad port: {p}");
+                        usage();
+                    }
+                },
+                None => http::ui_port_from_env(),
+            };
+            http::run_ui(port, http::ui_host_from_env()).await
+        }
+        // --- END: UI subcommand (workstream 2, v0.1.0) ---
         _ => usage(),
     };
     if let Err(e) = result {

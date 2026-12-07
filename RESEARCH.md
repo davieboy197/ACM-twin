@@ -309,6 +309,66 @@ not depend on a model being installed.
     here probes hardware, runs a model, or moves work across a
     network.
 
+### The complete assistant, wired to the app (v0.1.0)
+
+51. **Chat without a model is refused with the fix, never
+    answered as if a model were there.** `ChatSession::chat`
+    returns `ChatError::NoModel` carrying the full user-facing
+    message (what is missing, the one command that installs it);
+    the UI returns it as the answer with `"ok": false` and
+    records nothing in the conversation history. Hand tests in
+    `acm-ai/src/chat.rs`, plus the UI test
+    `chat_without_model_refuses_with_the_fix` driving the real
+    server over a socket.
+52. **The three tools run with no model.** Reminders, memory
+    search and device routing need no backend — the same UI
+    test proves a reminder is created while chat is refused.
+53. **Backend selection is explicit and never silently swaps.**
+    `AiConfig::resolve` decides once (config file, then
+    environment); `build_backend` returns `None` for `NoModel`,
+    never another backend; an Ollama backend that is not
+    running fails the turn with `AiError::Unavailable`, it does
+    not fall back to the local backend. The UI names the
+    resolved backend on every reply and on the status page.
+54. **The UI session owns the conversation; Twin Memory is
+    handed fresh each turn and written back.** `do_chat` clones
+    the shared store into the session before the turn and takes
+    the session's copy back afterwards, so Memory-page writes
+    are visible to chat and turn summaries land in the shared
+    store. Proven by break-and-repair: dropping the write-back
+    fails both UI end-to-end tests (turn summaries vanish from
+    `/api/memory`).
+55. **Chat reminders are signed Twin Memory entries, listed
+    with page-created ones.** The Reminders page merges both
+    stores (distinct id namespaces, sorted by due time) and
+    "mark done" works for either through the same endpoint.
+    Hand tests in the UI end-to-end test.
+56. **Bare questions list, they do not search for a word.**
+    "What do you remember about me?" lists Twin Memory instead
+    of searching for "me" and finding nothing; "What reminders
+    do I have?" lists pending reminders, not just the due ones.
+    Hand tests in `acm-ai/src/chat.rs`.
+57. **A reminder intent fires wherever it appears in the
+    message.** "Quick one: remind me to file the report in 5
+    minutes" creates the reminder, not just a message that
+    starts "Remind me to …". Found during the release smoke
+    test: a lead-in before the intent silently turned the turn
+    into a model answer with no reminder. Hand test
+    `intent_parser_reminder_with_lead_in` in
+    `acm-ai/src/chat.rs`. The bare-memory list (56) stays
+    exact-match on purpose — "do you remember the oven?" is a
+    search for "the oven", not a list.
+58. **Canonical JSON sorts keys itself; it never trusts the
+    map's iteration order.** `canonical_json` (RFC 8785) used
+    to rely on `serde_json::Map` iterating in sorted order,
+    which is only true without the `preserve_order` feature —
+    with `--all-features` another crate enables it, the map
+    keeps insertion order, and the A2A canonicalization test
+    fails. `write_canonical` now sorts the keys explicitly
+    (byte order, which equals UTF-16 code-unit order for the
+    ASCII keys we emit). Caught by `cargo test
+    --all-features`; the plain workspace run passed and hid it.
+
 ### 6G — a future direction, not a build
 
 Direct device-to-device radio links, when they arrive, would
@@ -377,11 +437,11 @@ Known gaps, stated in `COGNITIVE_TWIN.md`:
 ## How to reproduce
 
 ```bash
-cargo test          # 188 tests: unit + property tests
-cargo test -p acm-ai --features mistral   # 4 more (37 in acm-ai)
+cargo test          # 363 tests: unit + property tests
+cargo test -p acm-ai --features mistral   # 5 more (145 in acm-ai)
 cargo fmt --check
 cargo clippy --all-targets
-cargo run -p acm-node --bin demo    # two-device scenario, end to end
+cargo run -p acm-node --bin demo    # two-device scenario, end to end (22 steps)
 cargo run --release -p acm-node --bin bench
 ```
 

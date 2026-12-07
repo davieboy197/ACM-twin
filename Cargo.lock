@@ -60,6 +60,7 @@ dependencies = [
  "acm-core",
  "acm-net",
  "acm-twin",
+ "libc",
  "mdns-sd",
  "serde",
  "serde_json",

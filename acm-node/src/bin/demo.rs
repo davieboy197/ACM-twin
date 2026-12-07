@@ -747,5 +747,136 @@ fn main() {
     assert_eq!(model_choice.id.0, "gpu-box");
     assert_eq!(bg_choice.id.0, "desktop");
 
+    // 21. The complete assistant as the app uses it: the
+    //    ChatSession the UI calls — persona, history, Twin Memory
+    //    recall and the three tools in one object, with the Twin
+    //    attached. The same session answers a chat turn, sets a
+    //    reminder, remembers across a restart (state file + signed
+    //    summaries in Twin Memory), and routes work.
+    use acm_ai::{AiConfig, BackendKind, ChatRequest, ChatSession};
+    let local_config = AiConfig {
+        backend: Some(BackendKind::Local),
+        ..AiConfig::default()
+    };
+    let chat_twin = TwinIdentity::from_private_keys(
+        &twin.signing_private_key_bytes(),
+        &twin.recovery_private_key_bytes(),
+    )
+    .unwrap();
+    let chat_store = TwinMemoryStore::new(&chat_twin);
+    let chat_state_path = std::env::temp_dir().join("acm-demo-chat-state.json");
+    let _ = std::fs::remove_file(&chat_state_path);
+    let mut session = ChatSession::new(
+        local_config.clone(),
+        known.clone(),
+        DeviceId("desktop".into()),
+    )
+    .unwrap()
+    .with_twin(chat_twin, chat_store)
+    .with_state_path(chat_state_path.clone());
+    session.restore_state().unwrap();
+    println!("\n21. The complete assistant (ChatSession — what the UI calls)");
+    println!(
+        "    greeting: {}",
+        session.greeting().lines().next().unwrap_or("")
+    );
+    let c1 = session
+        .chat(ChatRequest::private(
+            "My favourite colour is blue.",
+            "demo-1",
+        ))
+        .unwrap();
+    println!("    turn 1 ran on: {}", c1.device.as_ref().unwrap().0);
+    println!("    turn 1 answer: {}", c1.answer);
+    println!(
+        "    turn 1 summary recorded: {}",
+        c1.summary_report.is_some()
+    );
+    assert_eq!(c1.device.as_ref().unwrap().0, "desktop");
+    assert!(c1.summary_report.is_some());
+    // Restart: a new session, the same Twin store and state file.
+    let chat_twin2 = TwinIdentity::from_private_keys(
+        &twin.signing_private_key_bytes(),
+        &twin.recovery_private_key_bytes(),
+    )
+    .unwrap();
+    let chat_store2 = session.memory_store().unwrap().clone();
+    let mut session2 = ChatSession::new(
+        local_config.clone(),
+        known.clone(),
+        DeviceId("desktop".into()),
+    )
+    .unwrap()
+    .with_twin(chat_twin2, chat_store2)
+    .with_state_path(chat_state_path.clone());
+    session2.restore_state().unwrap();
+    let c2 = session2
+        .chat(ChatRequest::private(
+            "What is my favourite colour?",
+            "demo-2",
+        ))
+        .unwrap();
+    println!(
+        "    turn 2 past summaries used: {:?}",
+        c2.past_summaries_used
+    );
+    println!("    turn 2 memories used: {:?}", c2.memories_used);
+    println!("    turn 2 answer: {}", c2.answer);
+    assert!(c2.past_summaries_used.iter().any(|s| s.contains("blue")));
+    assert!(c2.memories_used.iter().any(|m| m.contains("blue")));
+    // The local backend's answer is a deterministic summary of the
+    // prompt's first words (here, the persona prompt) — it does not
+    // compose an answer from the recalled memory. A real model
+    // would. What this step proves is the recall: the past summary
+    // and the local memory carrying "blue" were both in context.
+    // Tools need no model: a reminder, then routing.
+    let c3 = session2
+        .chat(ChatRequest::private(
+            "Remind me to water the plants in 30 minutes",
+            "demo-3",
+        ))
+        .unwrap();
+    println!("    reminder tool: {:?} — {}", c3.tools_used, c3.answer);
+    assert_eq!(c3.tools_used, vec!["reminder".to_string()]);
+    let c4 = session2
+        .chat(ChatRequest::private(
+            "Which device should run this model summary?",
+            "demo-4",
+        ))
+        .unwrap();
+    println!("    routing tool: {:?} — {}", c4.tools_used, c4.answer);
+    assert_eq!(c4.tools_used, vec!["route_work".to_string()]);
+    assert!(c4.answer.contains("desktop"));
+
+    // 22. No model installed: the same session refuses plain chat
+    //    with the fix, and still runs the tools.
+    let no_model_config = AiConfig {
+        model_dir: Some(std::env::temp_dir().join("acm-demo-no-model")),
+        ..AiConfig::default()
+    };
+    let mut bare =
+        ChatSession::new(no_model_config, known.clone(), DeviceId("desktop".into())).unwrap();
+    println!("\n22. No model installed: chat refused, tools still work");
+    println!("    session has a model: {}", bare.has_model());
+    let refused = bare
+        .chat(ChatRequest::private("Hello", "demo-5"))
+        .unwrap_err();
+    println!(
+        "    refusal names the fix: {}",
+        refused
+            .to_string()
+            .contains("bash scripts/download-model.sh")
+    );
+    assert!(matches!(refused, acm_ai::ChatError::NoModel(_)));
+    let c5 = bare
+        .chat(ChatRequest::private(
+            "Which device should run the backup?",
+            "demo-6",
+        ))
+        .unwrap();
+    println!("    routing tool still answers: {:?}", c5.tools_used);
+    assert_eq!(c5.tools_used, vec!["route_work".to_string()]);
+    let _ = std::fs::remove_file(&chat_state_path);
+
     println!("\n=== demo complete ===");
 }

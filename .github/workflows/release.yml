@@ -1,0 +1,87 @@
+# Release builds for ACM-twin v0.1.0.
+#
+# Each OS builds natively on its own runner — Windows and macOS
+# binaries are NOT cross-compiled from Linux (no MinGW here, and
+# no macOS SDK on Linux). A run produces one archive per OS plus
+# SHA256SUMS.txt, attached to the GitHub Release for the tag.
+#
+# This workflow has not run yet: no release has been published
+# from it. The first tagged run is what produces the first real
+# Windows and macOS binaries.
+name: release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+jobs:
+  build:
+    name: build (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            archive: acm-twin-${{ github.ref_name }}-linux-x86_64.tar.gz
+          - os: windows-latest
+            archive: acm-twin-${{ github.ref_name }}-windows-x86_64.zip
+          - os: macos-latest
+            archive: acm-twin-${{ github.ref_name }}-macos-arm64.tar.gz
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Build release binaries
+        # --features acm-ai/mistral: the shipped app must be able
+        # to run its default model (Qwen3-0.6B, in-process).
+        # Without it the node starts but chat refuses every turn,
+        # even with a model installed, because the binary cannot
+        # load one.
+        run: cargo build --release --features acm-ai/mistral
+
+      - name: Package (Linux / macOS)
+        if: runner.os != 'Windows'
+        run: |
+          cd target/release
+          sha256sum acm-setup node twin demo bench acm-node > SHA256SUMS.txt
+          tar -czf "${{ matrix.archive }}" acm-setup node twin demo bench acm-node SHA256SUMS.txt
+
+      - name: Package (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          cd target/release
+          Get-ChildItem acm-setup.exe, node.exe, twin.exe, demo.exe, bench.exe, acm-node.exe |
+            ForEach-Object { "$((Get-FileHash -Algorithm SHA256 $_.FullName).Hash.ToLower())  $($_.Name)" } |
+            Out-File -Encoding utf8 SHA256SUMS.txt
+          Compress-Archive -Path acm-setup.exe, node.exe, twin.exe, demo.exe, bench.exe, acm-node.exe, SHA256SUMS.txt `
+            -DestinationPath "${{ matrix.archive }}"
+
+      - name: Upload archive
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.archive }}
+          path: target/release/${{ matrix.archive }}
+
+  release:
+    name: publish release
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download archives
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*
+          generate_release_notes: true

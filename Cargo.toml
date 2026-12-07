@@ -1,3 +1,13 @@
 [workspace]
 resolver = "2"
 members = ["acm-ai", "acm-core", "acm-net", "acm-node", "acm-twin"]
+
+[profile.release]
+# v0.1.0 release profile: optimised, symbols stripped so the
+# download stays small. LTO is intentionally off: the iroh /
+# mistral.rs trees make fat LTO very slow for little gain at
+# this size. `cargo build --release` is the release build;
+# see scripts/build-release.sh for the per-OS story.
+opt-level = 3
+debug = false
+strip = true

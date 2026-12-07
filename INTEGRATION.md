@@ -440,3 +440,101 @@ capability and workload routing (16 acm-core, 6 acm-twin
 memory, 3 acm-twin manifest), MCP wiring with the real signed
 store and verifier (4 acm-node).
 The demo binary now runs through 20 steps.
+
+## 9. v0.1.0 — the app: release packaging, web UI, default model, complete assistant
+
+Four workstreams, one release. Nothing here is a dependency
+taken from another project — it is the productisation of the
+pieces above — except where noted.
+
+- **Release packaging:** `[profile.release]` (opt-level 3,
+  symbols stripped, no LTO), `scripts/build-release.sh` +
+  `build-release.ps1`, `.github/workflows/release.yml`,
+  `RELEASE.md`, `GETTING_STARTED.md`, and the `acm-setup`
+  binary — Twin creation, keychain / encrypted-file storage,
+  re-run safe, pairing walkthrough, `--export-node-key`
+  bridge because `node` still reads `twin.key`. 11 tests.
+- **Full web UI:** `node ui` — a local web app on
+  `127.0.0.1:8080`, std + tokio, static assets embedded:
+  Assistant chat, Twin & setup, Devices, Memory, Tasks,
+  Agent Card, MCP on/off. 8 tests, all driving the real
+  server over a socket.
+- **Default model + complete assistant:** Qwen3-0.6B
+  (Qwen/Qwen3-0.6B, ~1.5 GB, Apache-2.0) via mistral.rs,
+  `scripts/download-model.sh` (user-run, checksum-verified),
+  `acm-ai/src/config.rs` (explicit backend selection, no
+  silent fallback), `persona.rs` (persona "Twin",
+  warm/direct/honest), `tools.rs` (reminders, memory search,
+  device/task routing, Twin-gated), `chat.rs`
+  (`ChatSession` — the UI seam: persona + history + Twin
+  Memory recall + tools in one object). No model is ever
+  downloaded by the app or the build.
+- **QA, wiring, docs and polish (this round):** the UI's
+  `/api/chat` is wired to `ChatSession` (`do_chat` in
+  `acm-node/src/http.rs`), so chat uses the persona, the
+  history, the memory recall and the three tools, with the
+  backend named on every reply and tool use visible as
+  activity lines. Two things found while wiring:
+  - The release build shipped without the `mistral` feature,
+    so the release binary could never load its default model
+    — a model installed, chat refused on every turn, with no
+    honest reason. The build scripts and CI now build with
+    `--features acm-ai/mistral`, and the docs say so.
+  - `Box<dyn AiBackend>` is not `Send`, so a session owning a
+    backend could not live in the node's shared state (which
+    crosses threads). The session's backend is now
+    `Box<dyn AiBackend + Send>`; the mistral backend is `Send`
+    (verified by compiling with the feature).
+  - The UI's reminder page now lists both reminder stores
+    (chat-created signed Twin Memory entries and page-created
+    `reminders.json` entries), with "mark done" working for
+    either. The tool parser gained "at HH:MM" reminders, a
+    bare "what do you remember about me?" listing, and a
+    pending-reminders listing — all three were behaviours the
+    UI already offered and the new parser mishandled.
+  - A pre-existing flake in `acm-ai`'s config tests: two
+    tests shared one temp directory by name and corrupted each
+    other's files when run in parallel. Fixed with unique
+    directories per test.
+  - Break-and-repair: dropping the Twin Memory write-back in
+    `do_chat` fails both UI end-to-end tests; restored and
+    green. Demo steps 21–22 cover the wired session and the
+    no-model refusal.
+  - Two things found in final verification, after the release
+    build: the release smoke test showed a reminder intent
+    only fired when the message started with it — a lead-in
+    ("Quick one: remind me to …") silently turned the turn
+    into a plain model answer. The parser now finds
+    "remind me to " anywhere in the message (test added).
+    And `cargo test --all-features` failed the A2A
+    canonical-JSON test while the plain workspace run passed:
+    `canonical_json` trusted `serde_json::Map` to iterate in
+    sorted order, which breaks when any crate enables the
+    `preserve_order` feature. It now sorts the keys itself.
+    Both fixes landed after the release binaries were built,
+    so they are verified by the test suites, not by the
+    release binary — re-run `scripts/build-release.sh`
+    before cutting the release.
+
+**Deliberately left out of v0.1.0:** a live two-machine run
+(sandbox blocks UDP), a real model run through mistral.rs (no
+model downloaded here), Windows/macOS release binaries built
+and run (CI only, not yet run), phone access over the LAN
+(unproven on real hardware), and a real GPU (none here).
+Each is stated as unproven in `README.md`, `RELEASE.md` and
+`GETTING_STARTED.md`, not implied as done.
+
+## Tests after integration (v0.1.0)
+
+`cargo test --workspace`: **363 passed, 0 failed**
+(140 acm-ai, 52 acm-core, 13 acm-net, 53 acm-node across its
+bins and integration test, 105 acm-twin),
+fmt and clippy clean. With the mistral feature:
+`cargo test -p acm-ai --features mistral` gives 145 in
+acm-ai, and `cargo test --all-features` gives 368, green.
+New tests in this round: ChatSession seam, tool intents and
+accessors (8 acm-ai, plus the config temp-dir fix), UI wiring
+— the no-model refusal test and the rewritten end-to-end
+test covering tools, merged reminders and routing
+(acm-node), demo steps 21–22.
+The demo binary now runs through 22 steps.

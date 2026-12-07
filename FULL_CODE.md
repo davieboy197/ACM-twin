@@ -2,21 +2,21 @@
 
 Every Rust file in the project, in one copy-paste document.
 
-17654 lines across 40 files, plus the 6 `Cargo.toml` files at the end.
+24324 lines across 46 files, plus the 6 `Cargo.toml` files at the end.
 
-Latest commit at the time this file was generated: see git log.
+Latest commit at the time this file was generated: 240b89b THINK_TANK.md: remove personal reference from header (plus uncommitted changes).
 
 ## How to use this file
 
-1. Create the folders: `acm-core/src`, `acm-twin/src`, `acm-net/src`, `acm-ai/src`, `acm-node/src/bin`, `acm-node/tests`.
+1. Create the folders: `acm-ai/src`, `acm-core/src`, `acm-net/src`, `acm-node/src`, `acm-node/src/bin`, `acm-node/src/bin/mcp_wiring`, `acm-node/tests`, `acm-twin/src`.
 
 2. For each section below, copy the code between the ```rust fences
    into the file named in the heading.
 
 3. Copy each `Cargo.toml` section into the matching path.
 
-4. Run `cargo test` — 292 tests should pass
-   (`cargo test -p acm-ai --features mistral` adds 4 more).
+4. Run `cargo test` — 363 tests should pass
+   (`cargo test -p acm-ai --features mistral` adds 5 more).
 
 Or clone the repo instead — the files are already laid out there:
 `git clone https://github.com/davieboy197/ACM-twin.git`
@@ -110,13 +110,36 @@ impl Assistant {
         devices: &[KnownDevice],
         backend: &dyn AiBackend,
     ) -> Result<AssistantTurn, AiTaskError> {
+        self.turn_with_context(user_message, task_id, sensitivity, devices, backend, "")
+    }
+
+    /// Run one turn with extra context prepended to the prompt —
+    /// the persona's system prompt and recalled past summaries
+    /// from Twin Memory, supplied by the chat session. The extra
+    /// context is part of the prompt the model sees, so the
+    /// answer is grounded in who the assistant is and what it
+    /// remembers. An empty `extra_context` behaves exactly like
+    /// [`Assistant::turn`].
+    pub fn turn_with_context(
+        &mut self,
+        user_message: &str,
+        task_id: &str,
+        sensitivity: Sensitivity,
+        devices: &[KnownDevice],
+        backend: &dyn AiBackend,
+        extra_context: &str,
+    ) -> Result<AssistantTurn, AiTaskError> {
         self.conversation.add_user(user_message);
 
         // RAG: memories relevant to this message, prepended as context.
         let (rag_prompt, memories_used) =
             ask_with_memory(user_message, &self.memory, backend).map_err(AiTaskError::Backend)?;
         let history = self.conversation.build_prompt();
-        let full_prompt = format!("{rag_prompt}\n\nConversation:\n{history}");
+        let full_prompt = if extra_context.trim().is_empty() {
+            format!("{rag_prompt}\n\nConversation:\n{history}")
+        } else {
+            format!("{extra_context}\n\n{rag_prompt}\n\nConversation:\n{history}")
+        };
 
         // Route first, generate second. run_ai_task owns the routing;
         // the prompt is never handed to a backend before it succeeds.
@@ -536,6 +559,1916 @@ pub trait AiBackend {
 }
 ```
 
+## `acm-ai/src/chat.rs`
+
+```rust
+//! The chat session: the thin seam the UI calls.
+//!
+//! This is the complete assistant in one object, for the UI
+//! member (workstream 2) to call through a node endpoint. It
+//! owns the [`Assistant`], the [`Persona`], the resolved
+//! backend, the known devices, and — when the caller provides
+//! them — the Twin identity and signed Twin Memory store.
+//!
+//! One call, [`ChatSession::chat`], does the whole turn:
+//! 1. Tool intents are checked first, and they work with no
+//!    model installed — reminders, memory search and routing
+//!    do not need a model. A chat message with no model is
+//!    refused with the no-model message, never answered as if
+//!    a model were there.
+//! 2. Past summaries are recalled from Twin Memory and loaded
+//!    into context, so the assistant remembers the user across
+//!    sessions — not just within one conversation.
+//! 3. The turn runs with the persona's system prompt in front
+//!    of it, routed by the Twin's rules first.
+//! 4. The finished turn is summarised into a signed Twin
+//!    Memory entry (when a Twin is attached), and the
+//!    conversation + memory are saved to the state file (when
+//!    one is set), so a restart resumes where it left off.
+//! 5. Due reminders are surfaced in the reply.
+//!
+//! Nothing here edits `acm-node`: the director wires the UI
+//! endpoint to this API after both land. Existing public
+//! signatures in `acm-ai` are untouched — this module only
+//! adds new ones.
+//!
+//! # What this is not
+//!
+//! The session does not run work on other devices itself, does
+//! not send OS notifications for reminders, and does not sync
+//! state between devices — the state file is local to one
+//! device, and Twin Memory sync is the transport's job. All of
+//! that is stated in `MODEL.md`.
+
+use std::path::PathBuf;
+
+use acm_core::capability::WorkloadKind;
+use acm_core::device::{DeviceId, TrustLevel};
+use acm_core::task::{KnownDevice, Sensitivity};
+use acm_twin::memory::{MergeReport, TwinMemoryStore};
+use acm_twin::TwinIdentity;
+use thiserror::Error;
+
+use crate::assistant::{Assistant, AssistantTurn};
+use crate::backend::{AiBackend, AiError};
+use crate::config::{AiConfig, BackendChoice};
+use crate::conversation::Conversation;
+use crate::persist::{load_assistant, save_assistant, PersistError};
+use crate::persona::Persona;
+use crate::summarise::{load_past_summaries, past_context_block, TurnSummariser};
+use crate::task::AiTaskError;
+use crate::tools::{
+    create_reminder, list_due_reminders, now_secs, route_work, search_twin_memory, ToolError,
+    ToolGate,
+};
+
+/// Errors from a chat turn. The no-model case is its own
+/// variant so the UI can show the full fix, not a generic
+/// error line.
+#[derive(Debug, Error)]
+pub enum ChatError {
+    /// No model is installed. The message is the full text to
+    /// show the user — what is missing and the one command
+    /// that fixes it. Not a log line.
+    #[error("{0}")]
+    NoModel(String),
+    #[error("AI backend failed: {0}")]
+    Backend(#[from] AiError),
+    #[error("AI task failed: {0}")]
+    Routing(#[from] AiTaskError),
+    #[error("tool failed: {0}")]
+    Tool(#[from] ToolError),
+}
+
+/// One message to the assistant.
+#[derive(Debug, Clone)]
+pub struct ChatRequest {
+    /// What the user said.
+    pub message: String,
+    /// Unique id for this turn, used for the checkpoint and the
+    /// Twin Memory summary key. Use a fresh id per turn.
+    pub task_id: String,
+    /// The Twin rule for this turn. `Private` is the default
+    /// for anything carrying the user's memory.
+    pub sensitivity: Sensitivity,
+}
+
+impl ChatRequest {
+    pub fn new(message: &str, task_id: &str, sensitivity: Sensitivity) -> Self {
+        Self {
+            message: message.to_string(),
+            task_id: task_id.to_string(),
+            sensitivity,
+        }
+    }
+
+    /// A private turn — the default for personal chat.
+    pub fn private(message: &str, task_id: &str) -> Self {
+        Self::new(message, task_id, Sensitivity::Private)
+    }
+}
+
+/// The result of one chat turn, for the UI to render.
+#[derive(Debug, Clone)]
+pub struct ChatReply {
+    /// The answer to show the user.
+    pub answer: String,
+    /// The device the model turn ran on, if it was a model turn.
+    /// `None` for tool-only turns, which run locally.
+    pub device: Option<DeviceId>,
+    /// Local memory texts the answer was grounded in.
+    pub memories_used: Vec<String>,
+    /// Past Twin Memory summaries loaded into context.
+    pub past_summaries_used: Vec<String>,
+    /// Tools used this turn, by name (`reminder`, `memory_search`,
+    /// `route_work`). Empty for a plain model turn.
+    pub tools_used: Vec<String>,
+    /// The Twin Memory merge report for this turn's summary, if
+    /// one was recorded. `None` means no Twin is attached, or
+    /// the turn had no content to summarise.
+    pub summary_report: Option<MergeReport>,
+    /// Due reminders surfaced with this turn, if any.
+    pub due_reminders: Vec<String>,
+}
+
+/// What the user asked for, when the message is a tool call
+/// rather than chat. Parsed by [`parse_tool_intent`] — small,
+/// explicit patterns, no model involved. Anything it does not
+/// recognise is chat, not a tool call.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ToolIntent {
+    /// "remind me to <text> in <N> minutes/hours".
+    CreateReminder { text: String, due_in_secs: u64 },
+    /// "remind me to ..." without a time the parser can read.
+    UnparseableReminder { text: String },
+    /// "what reminders are due" / "any reminders due".
+    ListDueReminders,
+    /// "what reminders do I have?" / "list my reminders" —
+    /// all pending reminders, not just the due ones.
+    ListReminders,
+    /// "what do you remember about me?" with no topic — list
+    /// everything Twin Memory holds, instead of searching for
+    /// the word "me".
+    ListMemories,
+    /// "what did I say about X" / "search my memory for X".
+    SearchMemory { query: String },
+    /// "run X" / "which device should run X".
+    RouteWork {
+        description: String,
+        sensitivity: Sensitivity,
+        workload: WorkloadKind,
+    },
+}
+
+/// Parse a duration like `30 minutes` or `2 hours` at the end
+/// of a reminder request. Returns seconds, or `None` when the
+/// text has no duration the parser understands. Minutes and
+/// hours only — "tomorrow" and dates are not parsed, and the
+/// caller says so honestly instead of guessing.
+fn parse_duration_secs(text: &str) -> Option<u64> {
+    let lower = text.to_lowercase();
+    // Find " in <n> minute(s)/hour(s)" at the end.
+    let marker = lower.rfind(" in ")?;
+    let tail = lower[marker + 4..].trim();
+    let mut parts = tail.split_whitespace();
+    let n: u64 = parts.next()?.parse().ok()?;
+    let unit = parts.next().unwrap_or("");
+    match unit {
+        "minute" | "minutes" | "min" | "mins" => Some(n * 60),
+        "hour" | "hours" | "hr" | "hrs" => Some(n * 3600),
+        _ => None,
+    }
+}
+
+/// Parse a time like `18:00` at the end of a reminder request.
+/// Returns seconds from `now` until that time today, or tomorrow
+/// if it has passed. `None` when the text has no valid time at
+/// the end — a trailing word after the time is not a time.
+fn parse_absolute_secs(text: &str, now: u64) -> Option<u64> {
+    let marker = text.rfind(" at ")?;
+    let time = text[marker + 4..]
+        .trim()
+        .trim_end_matches(['.', '?'])
+        .trim();
+    let (h, m) = time.split_once(':')?;
+    let h: u64 = h.trim().parse().ok()?;
+    let m: u64 = m.trim().parse().ok()?;
+    if h > 23 || m > 59 {
+        return None;
+    }
+    // Nothing but the time may follow it: "18:00 tomorrow" is
+    // not a time this parser understands.
+    if time.chars().any(|c| !(c.is_ascii_digit() || c == ':')) {
+        return None;
+    }
+    let day_start = now - (now % 86_400);
+    let mut due = day_start + h * 3600 + m * 60;
+    if due <= now {
+        due += 86_400; // tomorrow
+    }
+    Some(due - now)
+}
+
+/// Parse a user message into a tool intent, if it is one.
+/// Returns `None` for ordinary chat. `now` is the current Unix
+/// time, used only for "at HH:MM" reminders.
+pub fn parse_tool_intent_at(message: &str, now: u64) -> Option<ToolIntent> {
+    let trimmed = message.trim();
+    let lower = trimmed.to_lowercase();
+
+    // "remind me to ..." may appear anywhere in the message —
+    // a greeting or a lead-in before it must not stop the tool
+    // from firing ("Quick one: remind me to ... in 10 minutes").
+    if let Some(idx) = lower.find("remind me to ") {
+        let after = idx + "remind me to ".len();
+        let rest = &lower[after..];
+        // Keep the user's original casing for the reminder text:
+        // `rest` is lowercased, so cut the text out of `original`
+        // at the same byte offset (ASCII " in " / " at " marker).
+        let original = &trimmed[after..];
+        if let Some(secs) = parse_duration_secs(rest) {
+            let cut = rest.rfind(" in ").unwrap();
+            let text = original.get(..cut).unwrap_or(original).trim();
+            return Some(ToolIntent::CreateReminder {
+                text: text.to_string(),
+                due_in_secs: secs,
+            });
+        }
+        if let Some(secs) = parse_absolute_secs(rest, now) {
+            let cut = rest.rfind(" at ").unwrap();
+            let text = original.get(..cut).unwrap_or(original).trim();
+            return Some(ToolIntent::CreateReminder {
+                text: text.to_string(),
+                due_in_secs: secs,
+            });
+        }
+        return Some(ToolIntent::UnparseableReminder {
+            text: original.trim().to_string(),
+        });
+    }
+
+    if lower.contains("reminder") {
+        if lower.contains("due") {
+            return Some(ToolIntent::ListDueReminders);
+        }
+        if lower.contains("have i")
+            || lower.contains("do i have")
+            || lower.contains("my reminders")
+            || lower.contains("any")
+            || lower.contains("list")
+            || lower.contains("show")
+            || lower.contains("what")
+        {
+            return Some(ToolIntent::ListReminders);
+        }
+    }
+
+    // A bare "what do you remember about me?" — no topic — lists
+    // everything, instead of searching Twin Memory for the word
+    // "me" and finding nothing.
+    let bare = lower.trim_end_matches(['.', '?']).trim();
+    if matches!(
+        bare,
+        "what do you remember about me"
+            | "what do you remember"
+            | "what did i tell you"
+            | "do you remember"
+    ) {
+        return Some(ToolIntent::ListMemories);
+    }
+
+    for prefix in [
+        "what did i say about ",
+        "what do you remember about ",
+        "search my memory for ",
+        "do you remember ",
+        "look up ",
+    ] {
+        if let Some(query) = lower.strip_prefix(prefix) {
+            let query = query.trim().trim_end_matches(['.', '?']).trim();
+            if !query.is_empty() {
+                return Some(ToolIntent::SearchMemory {
+                    query: query.to_string(),
+                });
+            }
+        }
+    }
+
+    for prefix in ["which device should run ", "run ", "route "] {
+        if let Some(desc) = lower.strip_prefix(prefix) {
+            let desc = desc.trim().trim_end_matches(['.', '?']).trim();
+            if desc.is_empty() {
+                continue;
+            }
+            let sensitivity = if desc.contains("public") {
+                Sensitivity::Public
+            } else {
+                Sensitivity::Private
+            };
+            let workload = if desc.contains("model")
+                || desc.contains("summar")
+                || desc.contains("generat")
+                || desc.contains(" ai ")
+                || desc.starts_with("ai ")
+            {
+                WorkloadKind::Model
+            } else {
+                WorkloadKind::Background
+            };
+            return Some(ToolIntent::RouteWork {
+                description: desc.to_string(),
+                sensitivity,
+                workload,
+            });
+        }
+    }
+
+    None
+}
+
+/// Parse a user message into a tool intent, if it is one.
+/// Returns `None` for ordinary chat.
+pub fn parse_tool_intent(message: &str) -> Option<ToolIntent> {
+    parse_tool_intent_at(message, now_secs())
+}
+
+/// The complete assistant session. See the module docs.
+pub struct ChatSession {
+    assistant: Assistant,
+    persona: Persona,
+    config: AiConfig,
+    backend: Option<Box<dyn AiBackend + Send>>,
+    backend_choice: BackendChoice,
+    devices: Vec<KnownDevice>,
+    device_id: DeviceId,
+    gate: ToolGate,
+    twin: Option<(TwinIdentity, TwinMemoryStore)>,
+    state_path: Option<PathBuf>,
+    last_persist_error: Option<String>,
+}
+
+impl ChatSession {
+    /// Build a session: resolve the backend from `config` and
+    /// build it. A missing model is not an error here — the
+    /// session starts in no-model mode, and [`ChatSession::chat`]
+    /// refuses chat turns with the fix until a model is
+    /// installed. Tools still work.
+    pub fn new(
+        config: AiConfig,
+        devices: Vec<KnownDevice>,
+        device_id: DeviceId,
+    ) -> Result<Self, AiError> {
+        let choice = config.resolve();
+        let backend = config.build_backend(&choice)?;
+        let gate = ToolGate::new(device_id.clone(), TrustLevel::Paired);
+        Ok(Self {
+            assistant: Assistant::new(),
+            persona: Persona::default(),
+            config,
+            backend,
+            backend_choice: choice,
+            devices,
+            device_id,
+            gate,
+            twin: None,
+            state_path: None,
+            last_persist_error: None,
+        })
+    }
+
+    /// Attach the Twin identity and signed memory store. Turns
+    /// are then summarised into signed entries, past summaries
+    /// are recalled into context, and reminders live in the
+    /// real store. Without a Twin, the session still chats —
+    /// it just has no memory across sessions.
+    pub fn with_twin(mut self, identity: TwinIdentity, store: TwinMemoryStore) -> Self {
+        self.twin = Some((identity, store));
+        self
+    }
+
+    /// Set the local state file (conversation + memory). Saved
+    /// after every turn; loaded by [`ChatSession::restore_state`].
+    /// One file per Twin, on one device — it does not sync.
+    pub fn with_state_path(mut self, path: PathBuf) -> Self {
+        self.state_path = Some(path);
+        self
+    }
+
+    /// The persona, for the UI to show or quote.
+    pub fn persona(&self) -> &Persona {
+        &self.persona
+    }
+
+    /// What backend was resolved — mistral, ollama, local, or
+    /// no model. The UI can show this; it never changes
+    /// silently mid-session.
+    pub fn backend_choice(&self) -> &BackendChoice {
+        &self.backend_choice
+    }
+
+    /// Whether a real backend is available for chat turns.
+    pub fn has_model(&self) -> bool {
+        self.backend.is_some()
+    }
+
+    /// The assistant's greeting: introduction, plus the
+    /// no-model message when no model is installed. The UI
+    /// shows this when the chat opens.
+    pub fn greeting(&self) -> String {
+        let intro = self.persona.introduction();
+        match &self.backend_choice {
+            BackendChoice::NoModel { message } => format!("{intro}\n\n{message}"),
+            _ => intro,
+        }
+    }
+
+    /// The last state-save error, if saving after a turn
+    /// failed. A failed save never fails the turn — the turn
+    /// stands, and the error is here for the UI to surface.
+    pub fn last_persist_error(&self) -> Option<&str> {
+        self.last_persist_error.as_deref()
+    }
+
+    /// The conversation history, for the UI to render and count.
+    /// The session owns it: it is loaded from the state file by
+    /// [`ChatSession::restore_state`] and saved after every turn.
+    pub fn conversation(&self) -> &Conversation {
+        &self.assistant.conversation
+    }
+
+    /// The attached Twin Memory store, if a Twin is attached.
+    pub fn memory_store(&self) -> Option<&TwinMemoryStore> {
+        self.twin.as_ref().map(|(_, store)| store)
+    }
+
+    /// Replace the attached Twin Memory store between turns. The
+    /// node UI owns the shared store: it hands the session a
+    /// fresh copy before each turn — so entries written directly
+    /// (the Memory page) are visible to chat — and takes the
+    /// session's copy back afterwards, so the turn's signed
+    /// summary lands in the shared store. No-op without a Twin.
+    pub fn replace_memory_store(&mut self, store: TwinMemoryStore) {
+        if let Some((_, slot)) = self.twin.as_mut() {
+            *slot = store;
+        }
+    }
+
+    /// Load conversation + memory from the state file, if one
+    /// is set and the file exists. A missing file means a fresh
+    /// session, not an error. A damaged file is an error —
+    /// silently treating it as empty would lose memories.
+    pub fn restore_state(&mut self) -> Result<(), PersistError> {
+        let Some(path) = self.state_path.clone() else {
+            return Ok(());
+        };
+        if !path.exists() {
+            return Ok(());
+        }
+        self.assistant = load_assistant(&path)?;
+        Ok(())
+    }
+
+    /// Save conversation + memory to the state file, if one is
+    /// set. No-op without a path.
+    pub fn save_state(&self) -> Result<(), PersistError> {
+        let Some(path) = &self.state_path else {
+            return Ok(());
+        };
+        save_assistant(&self.assistant, path)
+    }
+
+    fn save_best_effort(&mut self) {
+        match self.save_state() {
+            Ok(()) => self.last_persist_error = None,
+            Err(e) => self.last_persist_error = Some(e.to_string()),
+        }
+    }
+
+    fn due_now(&self) -> Vec<String> {
+        let Some((_, store)) = self.twin.as_ref() else {
+            return Vec::new();
+        };
+        match list_due_reminders(store, &self.gate, now_secs()) {
+            Ok(due) => due.into_iter().map(|r| r.text).collect(),
+            Err(_) => Vec::new(),
+        }
+    }
+
+    /// Record a finished turn as a signed Twin Memory entry,
+    /// when a Twin is attached. A failure here never fails the
+    /// turn — the answer already stands.
+    fn record_summary(
+        &mut self,
+        task_id: &str,
+        user_message: &str,
+        answer: &str,
+    ) -> Option<MergeReport> {
+        let (identity, store) = self.twin.as_mut()?;
+        let mut summariser = TurnSummariser::new(
+            identity,
+            store,
+            self.device_id.clone(),
+            true,
+            TrustLevel::Paired,
+        );
+        summariser
+            .record(task_id, user_message, answer)
+            .ok()
+            .flatten()
+    }
+
+    /// Run one turn: tool call or model chat. See the module
+    /// docs for the order. Tools run with no model; chat
+    /// without a model is refused with the fix.
+    pub fn chat(&mut self, request: ChatRequest) -> Result<ChatReply, ChatError> {
+        // 1. Tools first — they work with no model installed.
+        if let Some(intent) = parse_tool_intent(&request.message) {
+            return self.chat_tool(request, intent);
+        }
+
+        // 2. Chat needs a model. Refuse plainly, with the fix.
+        let Some(backend) = self.backend.as_deref() else {
+            let message = match &self.backend_choice {
+                BackendChoice::NoModel { message } => message.clone(),
+                _ => self.persona.no_model_message(&self.config.model_dir()),
+            };
+            return Err(ChatError::NoModel(message));
+        };
+
+        // 3. Recall past summaries from Twin Memory into context.
+        let mut past_summaries_used = Vec::new();
+        let mut extra = self.persona.system_prompt();
+        if let Some((_, store)) = self.twin.as_ref() {
+            let past = load_past_summaries(store, &request.message, 3);
+            if !past.is_empty() {
+                // The summary sentence plus its facts: the facts
+                // are where the remembered detail lives ("blue"),
+                // the summary alone is often generic.
+                past_summaries_used = past
+                    .iter()
+                    .map(|s| {
+                        if s.facts.is_empty() {
+                            s.summary.clone()
+                        } else {
+                            format!("{} ({})", s.summary, s.facts.join("; "))
+                        }
+                    })
+                    .collect();
+                let block = past_context_block(&past);
+                extra.push_str("\n\n");
+                extra.push_str(&block);
+            }
+        }
+
+        // 4. The turn itself: routed by the Twin first, persona
+        //    + past summaries in the prompt.
+        let turn: AssistantTurn = self.assistant.turn_with_context(
+            &request.message,
+            &request.task_id,
+            request.sensitivity,
+            &self.devices,
+            backend,
+            &extra,
+        )?;
+
+        // 5. Summarise the turn into signed Twin Memory.
+        let summary_report = self.record_summary(&request.task_id, &request.message, &turn.answer);
+
+        // 6. Surface due reminders, and save state.
+        let due_reminders = self.due_now();
+        let mut answer = turn.answer.clone();
+        if !due_reminders.is_empty() {
+            answer.push_str("\n\nWhile you're here — you have reminders due:\n");
+            for r in &due_reminders {
+                answer.push_str(&format!("- {r}\n"));
+            }
+            answer = answer.trim_end().to_string();
+        }
+        self.save_best_effort();
+
+        Ok(ChatReply {
+            answer,
+            device: Some(turn.device),
+            memories_used: turn.memories_used,
+            past_summaries_used,
+            tools_used: Vec::new(),
+            summary_report,
+            due_reminders,
+        })
+    }
+
+    /// Run a tool turn. The exchange is recorded in the
+    /// conversation and, when a Twin is attached, summarised
+    /// into Twin Memory — the assistant remembers it did the
+    /// thing, not just that it was asked.
+    fn chat_tool(
+        &mut self,
+        request: ChatRequest,
+        intent: ToolIntent,
+    ) -> Result<ChatReply, ChatError> {
+        self.assistant.conversation.add_user(&request.message);
+        let (answer, tools_used, memories_used) = match intent {
+            ToolIntent::CreateReminder { text, due_in_secs } => {
+                let Some((identity, store)) = self.twin.as_mut() else {
+                    return Err(ChatError::Tool(ToolError::CantDo(
+                        "set reminders — there's no Twin memory attached to keep them in."
+                            .to_string(),
+                    )));
+                };
+                let due = now_secs() + due_in_secs;
+                let (reminder, _) = create_reminder(
+                    identity,
+                    store,
+                    &self.device_id.clone(),
+                    &self.gate.clone(),
+                    &text,
+                    due,
+                )?;
+                let when = if due_in_secs >= 3600 {
+                    format!("{} hour(s)", due_in_secs / 3600)
+                } else {
+                    format!("{} minute(s)", due_in_secs / 60)
+                };
+                (
+                    format!(
+                        "Done — I'll remind you to \"{}\" in {}. \
+                         I'll show it here when it's due. I don't send notifications \
+                         in this build, so check in with me.",
+                        reminder.text, when
+                    ),
+                    vec!["reminder".to_string()],
+                    Vec::new(),
+                )
+            }
+            ToolIntent::UnparseableReminder { text } => (
+                format!(
+                    "I can set that reminder, but I can't work out when — \
+                     I only understand minutes and hours, like \"remind me to {text} \
+                     in 30 minutes\".",
+                    text = text
+                ),
+                vec!["reminder".to_string()],
+                Vec::new(),
+            ),
+            ToolIntent::ListDueReminders => {
+                let due = self.due_now();
+                let answer = if due.is_empty() {
+                    "Nothing due right now.".to_string()
+                } else {
+                    let mut out = String::from("These are due:\n");
+                    for r in &due {
+                        out.push_str(&format!("- {r}\n"));
+                    }
+                    out.trim_end().to_string()
+                };
+                (answer, vec!["reminder".to_string()], Vec::new())
+            }
+            ToolIntent::ListReminders => {
+                let pending: Vec<crate::tools::Reminder> = match self.twin.as_ref() {
+                    Some((_, store)) => crate::tools::list_reminders(store, &self.gate)
+                        .into_iter()
+                        .filter(|r| !r.done)
+                        .collect(),
+                    None => Vec::new(),
+                };
+                let answer = if pending.is_empty() {
+                    "No reminders set. Say \"remind me to … in 30 minutes\" and I'll keep it here."
+                        .to_string()
+                } else {
+                    let now = now_secs();
+                    let mut out = format!(
+                        "You have {} pending reminder{}:\n",
+                        pending.len(),
+                        if pending.len() == 1 { "" } else { "s" }
+                    );
+                    for r in &pending {
+                        let when = if r.due_secs <= now {
+                            "due now".to_string()
+                        } else if r.due_secs - now < 3600 {
+                            format!("in {} minute(s)", (r.due_secs - now) / 60)
+                        } else {
+                            format!("in {} hour(s)", (r.due_secs - now) / 3600)
+                        };
+                        out.push_str(&format!("- {} ({})\n", r.text, when));
+                    }
+                    out.trim_end().to_string()
+                };
+                (answer, vec!["reminder".to_string()], Vec::new())
+            }
+            ToolIntent::ListMemories => {
+                let Some((_, store)) = self.twin.as_ref() else {
+                    return Err(ChatError::Tool(ToolError::CantDo(
+                        "list your memories — there's no Twin memory attached.".to_string(),
+                    )));
+                };
+                let direct: Vec<(&str, &str)> = store
+                    .entries()
+                    .values()
+                    .filter(|e| {
+                        !e.key.starts_with("turn.summary.") && !e.key.starts_with("reminder.")
+                    })
+                    .map(|e| (e.key.as_str(), e.value.as_str()))
+                    .collect();
+                let summaries = store
+                    .entries()
+                    .keys()
+                    .filter(|k| k.starts_with("turn.summary."))
+                    .count();
+                let reminders = crate::tools::list_reminders(store, &self.gate)
+                    .iter()
+                    .filter(|r| !r.done)
+                    .count();
+                let mut notes: Vec<String> = Vec::new();
+                if summaries > 0 {
+                    notes.push(format!(
+                        "{summaries} conversation summar{} from our chats",
+                        if summaries == 1 { "y" } else { "ies" }
+                    ));
+                }
+                if reminders > 0 {
+                    notes.push(format!(
+                        "{reminders} pending reminder{}",
+                        if reminders == 1 { "" } else { "s" }
+                    ));
+                }
+                let answer = if direct.is_empty() && summaries == 0 {
+                    "Twin Memory is empty right now — I haven't stored anything about you yet. Tell me something to remember, or add it on the Memory page.".to_string()
+                } else if direct.is_empty() {
+                    format!(
+                        "No direct memories stored yet — but Twin Memory holds {}. Tell me something to remember, or add it on the Memory page.",
+                        notes.join(" and ")
+                    )
+                } else {
+                    let mut out =
+                        format!("Here's what Twin Memory holds ({} entries): ", direct.len());
+                    out.push_str(
+                        &direct
+                            .iter()
+                            .map(|(k, v)| format!("{k}: {v}"))
+                            .collect::<Vec<_>>()
+                            .join("; "),
+                    );
+                    if !notes.is_empty() {
+                        out.push_str(&format!(" (plus {}).", notes.join(" and ")));
+                    }
+                    out
+                };
+                let used = direct.iter().map(|(k, _)| k.to_string()).collect();
+                (answer, vec!["memory_search".to_string()], used)
+            }
+            ToolIntent::SearchMemory { query } => {
+                let Some((_, store)) = self.twin.as_ref() else {
+                    return Err(ChatError::Tool(ToolError::CantDo(
+                        "search your memory — there's no Twin memory attached.".to_string(),
+                    )));
+                };
+                let hits = search_twin_memory(store, &self.gate, &query, 3)?;
+                if hits.is_empty() {
+                    (
+                        self.persona.nothing_found(&query),
+                        vec!["memory_search".to_string()],
+                        Vec::new(),
+                    )
+                } else {
+                    let mut out = format!("Here's what I found about \"{query}\":\n");
+                    let mut used = Vec::new();
+                    for hit in &hits {
+                        out.push_str(&format!("- {}\n", hit.snippet));
+                        used.push(hit.key.clone());
+                    }
+                    (
+                        out.trim_end().to_string(),
+                        vec!["memory_search".to_string()],
+                        used,
+                    )
+                }
+            }
+            ToolIntent::RouteWork {
+                description,
+                sensitivity,
+                workload,
+            } => {
+                let decision = route_work(&self.devices, &description, sensitivity, workload)?;
+                (
+                    decision.reason.clone(),
+                    vec!["route_work".to_string()],
+                    Vec::new(),
+                )
+            }
+        };
+        self.assistant.conversation.add_assistant(&answer);
+        let summary_report = self.record_summary(&request.task_id, &request.message, &answer);
+        let due_reminders = self.due_now();
+        self.save_best_effort();
+        Ok(ChatReply {
+            answer,
+            device: None,
+            memories_used,
+            past_summaries_used: Vec::new(),
+            tools_used,
+            summary_report,
+            due_reminders,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use acm_core::device::Capability;
+
+    fn dev(name: &str, cores: u32, trust: TrustLevel) -> KnownDevice {
+        KnownDevice {
+            id: DeviceId(name.into()),
+            trust,
+            capability: Capability {
+                device_name: name.into(),
+                cpu_cores: cores,
+                ram_gb: 16.0,
+                has_npu: false,
+                battery_percent: None,
+                plugged_in: true,
+            },
+        }
+    }
+
+    fn paired_devices() -> Vec<KnownDevice> {
+        vec![
+            dev("stranger", 64, TrustLevel::Untrusted),
+            dev("my-laptop", 8, TrustLevel::Paired),
+            dev("desktop", 16, TrustLevel::PairedWithEnclave),
+        ]
+    }
+
+    fn local_config() -> AiConfig {
+        AiConfig {
+            backend: Some(crate::config::BackendKind::Local),
+            ..AiConfig::default()
+        }
+    }
+
+    fn session() -> ChatSession {
+        ChatSession::new(local_config(), paired_devices(), DeviceId("desktop".into())).unwrap()
+    }
+
+    fn session_with_twin() -> ChatSession {
+        let twin = TwinIdentity::generate();
+        let store = TwinMemoryStore::new(&twin);
+        session().with_twin(twin, store)
+    }
+
+    #[test]
+    fn intent_parser_reminders() {
+        assert_eq!(
+            parse_tool_intent("Remind me to water the plants in 30 minutes"),
+            Some(ToolIntent::CreateReminder {
+                text: "water the plants".to_string(),
+                due_in_secs: 1800,
+            })
+        );
+        assert_eq!(
+            parse_tool_intent("remind me to call Alex in 2 hours"),
+            Some(ToolIntent::CreateReminder {
+                text: "call Alex".to_string(),
+                due_in_secs: 7200,
+            })
+        );
+        assert!(matches!(
+            parse_tool_intent("remind me to call Alex tomorrow"),
+            Some(ToolIntent::UnparseableReminder { .. })
+        ));
+        assert_eq!(
+            parse_tool_intent("what reminders are due?"),
+            Some(ToolIntent::ListDueReminders)
+        );
+        // Ordinary chat is not a tool call.
+        assert_eq!(parse_tool_intent("Hello, how are you?"), None);
+        assert_eq!(
+            parse_tool_intent("Remind me of the capital of France"),
+            None
+        );
+    }
+
+    #[test]
+    fn intent_parser_memory_search_and_routing() {
+        assert_eq!(
+            parse_tool_intent("What did I say about my favourite colour?"),
+            Some(ToolIntent::SearchMemory {
+                query: "my favourite colour".to_string(),
+            })
+        );
+        assert_eq!(
+            parse_tool_intent("search my memory for gardening"),
+            Some(ToolIntent::SearchMemory {
+                query: "gardening".to_string(),
+            })
+        );
+        assert!(matches!(
+            parse_tool_intent("Which device should run this model summary?"),
+            Some(ToolIntent::RouteWork {
+                workload: WorkloadKind::Model,
+                ..
+            })
+        ));
+        assert!(matches!(
+            parse_tool_intent("run the backup"),
+            Some(ToolIntent::RouteWork {
+                workload: WorkloadKind::Background,
+                sensitivity: Sensitivity::Private,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn no_model_session_refuses_chat_with_the_fix() {
+        let dir = std::env::temp_dir().join(format!("acm-ai-chat-nomodel-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let config = AiConfig {
+            model_dir: Some(dir),
+            ..AiConfig::default()
+        };
+        let mut s = ChatSession::new(config, paired_devices(), DeviceId("desktop".into())).unwrap();
+        assert!(!s.has_model());
+        assert!(matches!(s.backend_choice(), BackendChoice::NoModel { .. }));
+        assert!(s.greeting().contains("bash scripts/download-model.sh"));
+        let err = s.chat(ChatRequest::private("Hello", "t1")).unwrap_err();
+        match err {
+            ChatError::NoModel(msg) => {
+                assert!(msg.contains("haven't got a model installed"));
+                assert!(msg.contains("bash scripts/download-model.sh"));
+            }
+            other => panic!("expected NoModel, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn no_model_session_still_runs_tools() {
+        let dir = std::env::temp_dir().join(format!("acm-ai-chat-nomodel2-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let config = AiConfig {
+            model_dir: Some(dir),
+            ..AiConfig::default()
+        };
+        let twin = TwinIdentity::generate();
+        let store = TwinMemoryStore::new(&twin);
+        let mut s = ChatSession::new(config, paired_devices(), DeviceId("desktop".into()))
+            .unwrap()
+            .with_twin(twin, store);
+        // Routing needs no model.
+        let reply = s
+            .chat(ChatRequest::private(
+                "Which device should run this model summary?",
+                "t1",
+            ))
+            .unwrap();
+        assert_eq!(reply.tools_used, vec!["route_work".to_string()]);
+        assert!(reply.answer.contains("desktop"));
+        assert!(reply.device.is_none());
+    }
+
+    #[test]
+    fn reminder_tool_round_trip_through_chat() {
+        let mut s = session_with_twin();
+        let reply = s
+            .chat(ChatRequest::private(
+                "Remind me to water the plants in 30 minutes",
+                "t1",
+            ))
+            .unwrap();
+        assert_eq!(reply.tools_used, vec!["reminder".to_string()]);
+        assert!(reply.answer.contains("water the plants"));
+        assert!(reply.answer.contains("don't send notifications"));
+        // The reminder is in the store, and the turn was recorded.
+        let (_, store) = s.twin.as_ref().unwrap();
+        assert_eq!(crate::tools::list_reminders(store, &s.gate).len(), 1);
+        assert!(reply.summary_report.is_some());
+        // Asking what's due (not yet due) says nothing is due.
+        let reply = s
+            .chat(ChatRequest::private("What reminders are due?", "t2"))
+            .unwrap();
+        assert!(reply.answer.contains("Nothing due"));
+    }
+
+    #[test]
+    fn reminder_tool_without_twin_says_so_honestly() {
+        let mut s = session();
+        let err = s
+            .chat(ChatRequest::private(
+                "Remind me to water the plants in 30 minutes",
+                "t1",
+            ))
+            .unwrap_err();
+        assert!(matches!(err, ChatError::Tool(ToolError::CantDo(_))));
+    }
+
+    #[test]
+    fn unparseable_reminder_is_an_honest_reply_not_an_error() {
+        let mut s = session_with_twin();
+        let reply = s
+            .chat(ChatRequest::private(
+                "Remind me to call Alex tomorrow",
+                "t1",
+            ))
+            .unwrap();
+        assert!(reply.answer.contains("can't work out when"));
+        assert!(reply.answer.contains("30 minutes"));
+    }
+
+    #[test]
+    fn model_turn_recalls_past_summaries_from_twin_memory() {
+        let path =
+            std::env::temp_dir().join(format!("acm-ai-chat-recall-{}.json", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let mut s = session_with_twin().with_state_path(path.clone());
+        // First session, first turn: favourite colour is blue.
+        s.chat(ChatRequest::private(
+            "My favourite colour is blue.",
+            "turn-1",
+        ))
+        .unwrap();
+        // Simulate a restart: new session, same Twin store and
+        // same state file.
+        let (identity, store) = s.twin.take().unwrap();
+        let mut s2 = session()
+            .with_twin(identity, store)
+            .with_state_path(path.clone());
+        s2.restore_state().unwrap();
+        let reply = s2
+            .chat(ChatRequest::private(
+                "What is my favourite colour?",
+                "turn-2",
+            ))
+            .unwrap();
+        // The past summary was loaded into context from Twin Memory.
+        assert_eq!(reply.past_summaries_used.len(), 1);
+        assert!(reply.past_summaries_used[0].contains("blue"));
+        // And the local memory, restored from the state file,
+        // answers the question too.
+        assert!(reply
+            .memories_used
+            .iter()
+            .any(|m| m.contains("favourite colour")));
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn intent_parser_absolute_reminder_times() {
+        // 2023-11-14 22:13:20 UTC; 23:30 is still ahead today.
+        let now = 1_700_000_000;
+        assert_eq!(
+            parse_tool_intent_at("Remind me to call back at 23:30", now),
+            Some(ToolIntent::CreateReminder {
+                text: "call back".to_string(),
+                due_in_secs: 23 * 3600 + 30 * 60 - (now % 86_400),
+            })
+        );
+        // 21:00 has passed, so it rolls to tomorrow.
+        assert_eq!(
+            parse_tool_intent_at("remind me to call back at 21:00", now),
+            Some(ToolIntent::CreateReminder {
+                text: "call back".to_string(),
+                due_in_secs: 86_400 + 21 * 3600 - (now % 86_400),
+            })
+        );
+        // Garbage times are not reminders with a time.
+        assert!(matches!(
+            parse_tool_intent_at("remind me to call back at 25:00", now),
+            Some(ToolIntent::UnparseableReminder { .. })
+        ));
+        assert!(matches!(
+            parse_tool_intent_at("remind me to call back at 18:00 tomorrow", now),
+            Some(ToolIntent::UnparseableReminder { .. })
+        ));
+    }
+
+    #[test]
+    fn intent_parser_reminder_with_lead_in() {
+        // The reminder intent may follow a greeting or lead-in;
+        // it must still fire, with the original casing kept.
+        assert_eq!(
+            parse_tool_intent_at(
+                "Quick one: remind me to File the Report in 5 minutes",
+                1_700_000_000
+            ),
+            Some(ToolIntent::CreateReminder {
+                text: "File the Report".to_string(),
+                due_in_secs: 5 * 60,
+            })
+        );
+        // Still anchored behaviour for the plain form.
+        assert_eq!(
+            parse_tool_intent_at("Remind me to stretch in 2 minutes", 1_700_000_000),
+            Some(ToolIntent::CreateReminder {
+                text: "stretch".to_string(),
+                due_in_secs: 2 * 60,
+            })
+        );
+    }
+
+    #[test]
+    fn intent_parser_bare_memory_question_lists_memories() {
+        assert_eq!(
+            parse_tool_intent("What do you remember about me?"),
+            Some(ToolIntent::ListMemories)
+        );
+        assert_eq!(
+            parse_tool_intent("What did I tell you?"),
+            Some(ToolIntent::ListMemories)
+        );
+        // A topic is still a search, not a list.
+        assert_eq!(
+            parse_tool_intent("What did I say about my favourite colour?"),
+            Some(ToolIntent::SearchMemory {
+                query: "my favourite colour".to_string(),
+            })
+        );
+    }
+
+    #[test]
+    fn intent_parser_reminder_listing_is_not_due_only() {
+        assert_eq!(
+            parse_tool_intent("What reminders do I have?"),
+            Some(ToolIntent::ListReminders)
+        );
+        assert_eq!(
+            parse_tool_intent("list my reminders"),
+            Some(ToolIntent::ListReminders)
+        );
+        assert_eq!(
+            parse_tool_intent("What reminders are due?"),
+            Some(ToolIntent::ListDueReminders)
+        );
+        assert_eq!(
+            parse_tool_intent("any reminders due?"),
+            Some(ToolIntent::ListDueReminders)
+        );
+    }
+
+    #[test]
+    fn list_memories_tool_answers_from_twin_memory() {
+        let mut s = session_with_twin();
+        // Seed a direct memory entry through the session's store.
+        {
+            let (identity, store) = s.twin.as_mut().unwrap();
+            store
+                .set(
+                    identity,
+                    "pref.tone",
+                    "warm",
+                    false,
+                    &DeviceId("desktop".into()),
+                )
+                .unwrap();
+        }
+        let reply = s
+            .chat(ChatRequest::private("What do you remember about me?", "t1"))
+            .unwrap();
+        assert_eq!(reply.tools_used, vec!["memory_search".to_string()]);
+        assert!(reply.answer.contains("pref.tone: warm"));
+        assert_eq!(reply.memories_used, vec!["pref.tone".to_string()]);
+    }
+
+    #[test]
+    fn list_memories_tool_is_honest_when_empty() {
+        let mut s = session_with_twin();
+        let reply = s
+            .chat(ChatRequest::private("What do you remember about me?", "t1"))
+            .unwrap();
+        assert!(reply.answer.contains("Twin Memory is empty"));
+    }
+
+    #[test]
+    fn list_reminders_tool_lists_pending_not_just_due() {
+        let mut s = session_with_twin();
+        s.chat(ChatRequest::private(
+            "Remind me to water the plants in 30 minutes",
+            "t1",
+        ))
+        .unwrap();
+        let reply = s
+            .chat(ChatRequest::private("What reminders do I have?", "t2"))
+            .unwrap();
+        assert_eq!(reply.tools_used, vec!["reminder".to_string()]);
+        assert!(reply.answer.contains("water the plants"));
+        assert!(reply.answer.contains("30 minute"));
+    }
+
+    #[test]
+    fn session_accessors_expose_conversation_and_store() {
+        let mut s = session_with_twin();
+        assert_eq!(s.conversation().len(), 0);
+        assert!(s.memory_store().is_some());
+        s.chat(ChatRequest::private("Hello there.", "t1")).unwrap();
+        assert_eq!(s.conversation().len(), 2);
+        // A store handed in between turns replaces the session's copy.
+        let replacement = {
+            let (identity, _) = s.twin.as_ref().unwrap();
+            TwinMemoryStore::new(identity)
+        };
+        s.replace_memory_store(replacement);
+        assert_eq!(s.memory_store().unwrap().len(), 0);
+        // And a session without a Twin has no store to replace.
+        let mut bare = session();
+        assert!(bare.memory_store().is_none());
+        bare.replace_memory_store(TwinMemoryStore::new(&TwinIdentity::generate()));
+        assert!(bare.memory_store().is_none());
+    }
+
+    #[test]
+    fn model_turn_carries_persona_and_history() {
+        let mut s = session();
+        let reply = s.chat(ChatRequest::private("Hello there.", "t1")).unwrap();
+        assert_eq!(reply.device.as_ref().unwrap().0, "desktop");
+        assert!(reply.tools_used.is_empty());
+        assert_eq!(s.assistant.conversation.len(), 2);
+    }
+
+    #[test]
+    fn private_turn_with_only_untrusted_devices_is_an_error() {
+        let mut s = ChatSession::new(
+            local_config(),
+            vec![dev("stranger", 64, TrustLevel::Untrusted)],
+            DeviceId("stranger".into()),
+        )
+        .unwrap();
+        let err = s.chat(ChatRequest::private("Hello", "t1")).unwrap_err();
+        assert!(matches!(err, ChatError::Routing(_)));
+    }
+
+    #[test]
+    fn state_file_round_trip_across_sessions() {
+        let path =
+            std::env::temp_dir().join(format!("acm-ai-chat-state-{}.json", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let mut s = session().with_state_path(path.clone());
+        s.chat(ChatRequest::private("My favourite colour is blue.", "t1"))
+            .unwrap();
+        assert!(path.exists());
+        assert!(s.last_persist_error().is_none());
+        // A new session restores the conversation.
+        let mut s2 = session().with_state_path(path.clone());
+        s2.restore_state().unwrap();
+        assert_eq!(s2.assistant.conversation.len(), 2);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn restore_state_missing_file_is_a_fresh_session() {
+        let path = std::env::temp_dir().join(format!(
+            "acm-ai-chat-state-missing-{}.json",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        let mut s = session().with_state_path(path);
+        assert!(s.restore_state().is_ok());
+        assert!(s.assistant.conversation.is_empty());
+    }
+
+    #[test]
+    fn due_reminders_are_surfacing_in_model_replies() {
+        let mut s = session_with_twin();
+        // A reminder already due: create it directly, due in the past.
+        {
+            let (identity, store) = s.twin.as_mut().unwrap();
+            let gate = s.gate.clone();
+            let device = s.device_id.clone();
+            crate::tools::create_reminder(
+                identity,
+                store,
+                &device,
+                &gate,
+                "Water the plants",
+                now_secs() - 5,
+            )
+            .unwrap();
+        }
+        let reply = s.chat(ChatRequest::private("Hello there.", "t1")).unwrap();
+        assert_eq!(reply.due_reminders, vec!["Water the plants".to_string()]);
+        assert!(reply.answer.contains("Water the plants"));
+    }
+}
+```
+
+## `acm-ai/src/config.rs`
+
+```rust
+//! Backend selection and model configuration for `acm-ai`.
+//!
+//! One place decides which backend the assistant uses, and it is
+//! explicit: the user (or the UI) configures it once, and the
+//! assistant never silently swaps in a different backend —
+//! especially never a cloud one, and never the deterministic
+//! [`LocalBackend`](crate::local::LocalBackend) as a stand-in for
+//! a real model in the user-facing app.
+//!
+//! Precedence, highest first:
+//! 1. Environment variables (`ACM_AI_BACKEND`, `ACM_MODEL_DIR`,
+//!    `ACM_OLLAMA_MODEL`, `ACM_OLLAMA_URL`, `ACM_AI_CONFIG`).
+//! 2. The config file, `$HOME/.config/acm-twin/ai.json`
+//!    (or the path in `ACM_AI_CONFIG`).
+//! 3. Built-in defaults: mistral.rs with the default model
+//!    directory (see [`DEFAULT_MODEL_REPO`] / [`default_model_dir`]).
+//!
+//! The config file is JSON, all fields optional:
+//! ```json
+//! {
+//!   "backend": "mistral",
+//!   "model_dir": "/home/alex/.local/share/acm-twin/models/qwen3-0.6b",
+//!   "ollama_model": "qwen2.5:1.5b",
+//!   "ollama_url": "http://localhost:11434",
+//!   "mistral_isq_bits": 4
+//! }
+//! ```
+//!
+//! The default backend is mistral.rs: the model runs in-process,
+//! no server to install. Ollama is the documented alternative
+//! (see `MODEL.md`). `LocalBackend` is only ever selected when
+//! the user explicitly asks for `"backend": "local"` — it exists
+//! for deterministic tests and demos, and it says so in its own
+//! output (`[local summary]`), so it can never be mistaken for
+//! a real model.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+use crate::backend::{AiBackend, AiError};
+use crate::local::LocalBackend;
+use crate::persona::Persona;
+
+/// The default model: Qwen3-0.6B, the instruct (chat) model from
+/// Qwen, in its original Hugging Face safetensors layout.
+/// Apache-2.0, 0.6B parameters, one 1.5 GB weights file.
+/// See `MODEL.md` for why this one, and `scripts/download-model.sh`
+/// for the one-command setup.
+pub const DEFAULT_MODEL_REPO: &str = "Qwen/Qwen3-0.6B";
+
+/// The default model, in short.
+pub const DEFAULT_MODEL_NAME: &str = "Qwen3-0.6B";
+
+/// Download size of the default model, in bytes, as published on
+/// Hugging Face (the weights file alone; tokenizer and config
+/// files add about 16 MB). The setup script verifies this.
+pub const DEFAULT_MODEL_BYTES: u64 = 1_503_300_328;
+
+/// The command that installs the default model, run from the
+/// ACM-twin repo root. Shown to the user whenever no model is
+/// installed — never just logged.
+pub const MODEL_SETUP_COMMAND: &str = "bash scripts/download-model.sh";
+
+/// Files a mistral.rs model directory must contain before it
+/// counts as an installed model. `model.safetensors` is the
+/// weights; the rest are config and tokenizer.
+pub const REQUIRED_MODEL_FILES: [&str; 6] = [
+    "config.json",
+    "generation_config.json",
+    "model.safetensors",
+    "tokenizer.json",
+    "tokenizer_config.json",
+    "vocab.json",
+];
+
+/// Which backend the assistant should use. Explicit, and
+/// serialisable so it can live in the config file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum BackendKind {
+    /// mistral.rs, in-process, no server. The default.
+    Mistral,
+    /// Ollama on localhost (or another URL the user sets).
+    Ollama,
+    /// The deterministic local backend. Explicit opt-in only,
+    /// for tests and demos — never a silent stand-in for a
+    /// real model.
+    Local,
+}
+
+impl BackendKind {
+    /// Parse the `ACM_AI_BACKEND` values: `mistral`, `ollama`,
+    /// `local`. Anything else is an error, not a guess.
+    pub fn parse(s: &str) -> Result<Self, ConfigError> {
+        match s.trim().to_lowercase().as_str() {
+            "mistral" => Ok(BackendKind::Mistral),
+            "ollama" => Ok(BackendKind::Ollama),
+            "local" => Ok(BackendKind::Local),
+            other => Err(ConfigError::Invalid(format!(
+                "unknown backend {other:?}; use mistral, ollama or local"
+            ))),
+        }
+    }
+}
+
+/// Errors from loading configuration. A corrupt config file is
+/// an error, never silently replaced with defaults — silently
+/// replacing it would hide the user's own settings.
+#[derive(Debug, Error)]
+pub enum ConfigError {
+    #[error("invalid configuration: {0}")]
+    Invalid(String),
+    #[error("cannot read the config file: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("the config file is not valid JSON: {0}")]
+    Corrupt(String),
+}
+
+/// The on-disk / in-memory configuration. All fields optional
+/// on disk; [`AiConfig::load_or_default`] fills the gaps.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AiConfig {
+    /// Which backend to use. Default: mistral.rs.
+    #[serde(default)]
+    pub backend: Option<BackendKind>,
+    /// Local model directory for mistral.rs. Default:
+    /// [`default_model_dir`].
+    #[serde(default)]
+    pub model_dir: Option<PathBuf>,
+    /// Ollama model name. Default: `qwen2.5:1.5b`.
+    #[serde(default)]
+    pub ollama_model: Option<String>,
+    /// Ollama base URL. Default: `http://localhost:11434`.
+    #[serde(default)]
+    pub ollama_url: Option<String>,
+    /// In-situ quantisation bits for mistral.rs (`4` or `8`),
+    /// applied when the BF16 default model is loaded. Default:
+    /// `Some(4)` — the small default model on a CPU-only machine
+    /// runs noticeably faster quantised, and the quality loss
+    /// at 0.6B is small. `None` loads the model as downloaded.
+    #[serde(default = "default_isq_bits")]
+    pub mistral_isq_bits: Option<u8>,
+}
+
+fn default_isq_bits() -> Option<u8> {
+    Some(4)
+}
+
+impl Default for AiConfig {
+    fn default() -> Self {
+        Self {
+            backend: None,
+            model_dir: None,
+            ollama_model: None,
+            ollama_url: None,
+            mistral_isq_bits: default_isq_bits(),
+        }
+    }
+}
+
+/// The default model directory: the user's local data dir for
+/// ACM-twin. Overridden by `ACM_MODEL_DIR` or the config file.
+pub fn default_model_dir() -> PathBuf {
+    if let Ok(dir) = std::env::var("ACM_MODEL_DIR") {
+        if !dir.trim().is_empty() {
+            return PathBuf::from(dir);
+        }
+    }
+    let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
+    PathBuf::from(home)
+        .join(".local")
+        .join("share")
+        .join("acm-twin")
+        .join("models")
+        .join("qwen3-0.6b")
+}
+
+/// Where the config file lives, unless `ACM_AI_CONFIG` says
+/// otherwise.
+pub fn default_config_path() -> PathBuf {
+    if let Ok(path) = std::env::var("ACM_AI_CONFIG") {
+        if !path.trim().is_empty() {
+            return PathBuf::from(path);
+        }
+    }
+    let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
+    PathBuf::from(home)
+        .join(".config")
+        .join("acm-twin")
+        .join("ai.json")
+}
+
+impl AiConfig {
+    /// Load configuration: config file if it exists, then
+    /// environment variables on top. A missing file is fine
+    /// (defaults apply); a corrupt file is an error.
+    pub fn load() -> Result<Self, ConfigError> {
+        let mut cfg = Self::load_file(&default_config_path())?;
+        cfg.apply_env()?;
+        Ok(cfg)
+    }
+
+    /// Load, falling back to plain defaults when the file is
+    /// missing or unreadable. A corrupt file still errors —
+    /// use [`AiConfig::load`] when the caller wants to tell
+    /// the user about it instead.
+    pub fn load_or_default() -> Self {
+        Self::load().unwrap_or_default()
+    }
+
+    /// Load one config file. A missing file means defaults.
+    pub fn load_file(path: &Path) -> Result<Self, ConfigError> {
+        match fs::read_to_string(path) {
+            Ok(text) => {
+                serde_json::from_str(&text).map_err(|e| ConfigError::Corrupt(e.to_string()))
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
+            Err(e) => Err(ConfigError::Io(e)),
+        }
+    }
+
+    /// Environment variables override the file. Called by
+    /// [`AiConfig::load`]; public so tests can drive it.
+    pub fn apply_env(&mut self) -> Result<(), ConfigError> {
+        if let Ok(v) = std::env::var("ACM_AI_BACKEND") {
+            if !v.trim().is_empty() {
+                self.backend = Some(BackendKind::parse(&v)?);
+            }
+        }
+        if let Ok(v) = std::env::var("ACM_MODEL_DIR") {
+            if !v.trim().is_empty() {
+                self.model_dir = Some(PathBuf::from(v));
+            }
+        }
+        if let Ok(v) = std::env::var("ACM_OLLAMA_MODEL") {
+            if !v.trim().is_empty() {
+                self.ollama_model = Some(v);
+            }
+        }
+        if let Ok(v) = std::env::var("ACM_OLLAMA_URL") {
+            if !v.trim().is_empty() {
+                self.ollama_url = Some(v);
+            }
+        }
+        Ok(())
+    }
+
+    /// The backend the user configured, or the default.
+    pub fn backend(&self) -> BackendKind {
+        self.backend.unwrap_or(BackendKind::Mistral)
+    }
+
+    /// The model directory in effect.
+    pub fn model_dir(&self) -> PathBuf {
+        self.model_dir.clone().unwrap_or_else(default_model_dir)
+    }
+
+    /// The Ollama model name in effect.
+    pub fn ollama_model(&self) -> String {
+        self.ollama_model
+            .clone()
+            .unwrap_or_else(|| "qwen2.5:1.5b".to_string())
+    }
+
+    /// The Ollama base URL in effect.
+    pub fn ollama_url(&self) -> String {
+        self.ollama_url
+            .clone()
+            .unwrap_or_else(|| "http://localhost:11434".to_string())
+    }
+
+    /// Resolve the configuration into a concrete choice: which
+    /// backend, and whether the model it needs is actually
+    /// there. This is where the no-model case is caught — before
+    /// any prompt is answered, and with the fix in the message.
+    pub fn resolve(&self) -> BackendChoice {
+        match self.backend() {
+            BackendKind::Mistral => {
+                let dir = self.model_dir();
+                match model_status(&dir) {
+                    ModelStatus::Installed => BackendChoice::Mistral {
+                        model_dir: dir,
+                        isq_bits: self.mistral_isq_bits,
+                    },
+                    ModelStatus::Missing { .. } | ModelStatus::NotADirectory => {
+                        BackendChoice::NoModel {
+                            message: Persona::default().no_model_message(&dir),
+                        }
+                    }
+                }
+            }
+            BackendKind::Ollama => BackendChoice::Ollama {
+                base_url: self.ollama_url(),
+                model: self.ollama_model(),
+            },
+            BackendKind::Local => BackendChoice::LocalExplicit,
+        }
+    }
+
+    /// Build the backend for a resolved choice. `None` means
+    /// there is no backend to build (see [`BackendChoice::NoModel`]);
+    /// the caller must show that message instead of answering.
+    /// The backend is `Send`: the chat session that owns it lives
+    /// in the node's shared state and crosses threads.
+    pub fn build_backend(
+        &self,
+        choice: &BackendChoice,
+    ) -> Result<Option<Box<dyn AiBackend + Send>>, AiError> {
+        match choice {
+            BackendChoice::Mistral {
+                model_dir,
+                isq_bits,
+            } => {
+                #[cfg(feature = "mistral")]
+                {
+                    let mut backend = crate::mistral::MistralBackend::new(model_dir.clone());
+                    if let Some(bits) = isq_bits {
+                        backend = backend.with_isq_bits(*bits);
+                    }
+                    Ok(Some(Box::new(backend)))
+                }
+                #[cfg(not(feature = "mistral"))]
+                {
+                    let _ = (model_dir, isq_bits);
+                    Err(AiError::Unavailable(
+                        "mistral.rs backend was requested but this build was compiled \
+                         without the `mistral` feature; rebuild with \
+                         `cargo build --release --features acm-ai/mistral`, or set \
+                         ACM_AI_BACKEND=ollama"
+                            .to_string(),
+                    ))
+                }
+            }
+            BackendChoice::Ollama { base_url, model } => {
+                #[cfg(feature = "ollama")]
+                {
+                    Ok(Some(Box::new(crate::ollama::OllamaBackend::new(
+                        base_url, model,
+                    ))))
+                }
+                #[cfg(not(feature = "ollama"))]
+                {
+                    let _ = (base_url, model);
+                    Err(AiError::Unavailable(
+                        "Ollama backend was requested but this build was compiled \
+                         without the `ollama` feature; rebuild with \
+                         `cargo build --features acm-ai/ollama`, or set \
+                         ACM_AI_BACKEND=mistral and install the default model"
+                            .to_string(),
+                    ))
+                }
+            }
+            BackendChoice::LocalExplicit => Ok(Some(Box::new(LocalBackend))),
+            BackendChoice::NoModel { .. } => Ok(None),
+        }
+    }
+}
+
+/// What [`AiConfig::resolve`] decided. The UI and the chat
+/// session match on this; there is no other way to pick a
+/// backend, so a backend can never be swapped silently.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BackendChoice {
+    /// mistral.rs, with an installed model directory.
+    Mistral {
+        model_dir: PathBuf,
+        isq_bits: Option<u8>,
+    },
+    /// Ollama at this URL with this model. Availability is
+    /// checked on first use — Ollama may not be running, and
+    /// that surfaces as `AiError::Unavailable`, never as a
+    /// fallback to another backend.
+    Ollama { base_url: String, model: String },
+    /// The deterministic local backend, explicitly chosen.
+    LocalExplicit,
+    /// The configured backend needs a model that is not
+    /// installed. `message` is the full text to show the user:
+    /// what is missing and exactly how to get it. The assistant
+    /// must show this and refuse to answer as if it had a model.
+    NoModel { message: String },
+}
+
+/// Whether a model directory counts as an installed model.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ModelStatus {
+    /// Every file in [`REQUIRED_MODEL_FILES`] is present.
+    Installed,
+    /// The directory exists but files are missing.
+    Missing { missing: Vec<String> },
+    /// The path does not exist or is not a directory.
+    NotADirectory,
+}
+
+/// Check a model directory: every file in
+/// [`REQUIRED_MODEL_FILES`] must exist and be non-empty.
+pub fn model_status(dir: &Path) -> ModelStatus {
+    if !dir.is_dir() {
+        return ModelStatus::NotADirectory;
+    }
+    let missing: Vec<String> = REQUIRED_MODEL_FILES
+        .iter()
+        .filter(|name| {
+            let path = dir.join(name);
+            match fs::metadata(&path) {
+                Ok(meta) => !meta.is_file() || meta.len() == 0,
+                Err(_) => true,
+            }
+        })
+        .map(|name| name.to_string())
+        .collect();
+    if missing.is_empty() {
+        ModelStatus::Installed
+    } else {
+        ModelStatus::Missing { missing }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dir_with_files(files: &[&str]) -> PathBuf {
+        // Unique per call, not just per process: two tests in this
+        // module use the same file set and run in parallel, so a
+        // process-id-only name is one shared directory and they
+        // corrupt each other's files.
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static NEXT_DIR: AtomicUsize = AtomicUsize::new(0);
+        let n = NEXT_DIR.fetch_add(1, Ordering::SeqCst);
+        let dir = std::env::temp_dir().join(format!(
+            "acm-ai-config-test-{}-{}-{}",
+            std::process::id(),
+            files.len(),
+            n
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        for name in files {
+            let _ = std::fs::write(dir.join(name), "x");
+        }
+        dir
+    }
+
+    #[test]
+    fn default_config_resolves_to_mistral_with_default_dir() {
+        let cfg = AiConfig::default();
+        assert_eq!(cfg.backend(), BackendKind::Mistral);
+        assert_eq!(cfg.ollama_model(), "qwen2.5:1.5b");
+        assert_eq!(cfg.ollama_url(), "http://localhost:11434");
+        assert_eq!(cfg.mistral_isq_bits, Some(4));
+        assert!(cfg.model_dir().ends_with("models/qwen3-0.6b"));
+    }
+
+    #[test]
+    fn backend_parse_accepts_all_three_and_rejects_junk() {
+        assert_eq!(BackendKind::parse("mistral").unwrap(), BackendKind::Mistral);
+        assert_eq!(BackendKind::parse("Ollama").unwrap(), BackendKind::Ollama);
+        assert_eq!(BackendKind::parse("LOCAL").unwrap(), BackendKind::Local);
+        assert!(BackendKind::parse("cloud").is_err());
+        assert!(BackendKind::parse("").is_err());
+    }
+
+    #[test]
+    fn missing_model_dir_resolves_to_no_model_with_the_fix() {
+        let dir = std::env::temp_dir().join(format!("acm-ai-no-model-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cfg = AiConfig {
+            model_dir: Some(dir.clone()),
+            ..AiConfig::default()
+        };
+        match cfg.resolve() {
+            BackendChoice::NoModel { message } => {
+                assert!(
+                    message.contains("haven't got a model installed"),
+                    "{message}"
+                );
+                assert!(message.contains(MODEL_SETUP_COMMAND), "{message}");
+                assert!(
+                    message.contains(&dir.to_string_lossy().into_owned()),
+                    "{message}"
+                );
+                assert!(message.contains(DEFAULT_MODEL_NAME), "{message}");
+            }
+            other => panic!("expected NoModel, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn partial_model_dir_is_not_installed() {
+        let dir = dir_with_files(&["config.json", "tokenizer.json"]);
+        assert!(matches!(model_status(&dir), ModelStatus::Missing { .. }));
+        let cfg = AiConfig {
+            model_dir: Some(dir.clone()),
+            ..AiConfig::default()
+        };
+        assert!(matches!(cfg.resolve(), BackendChoice::NoModel { .. }));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn complete_model_dir_resolves_to_mistral() {
+        let dir = dir_with_files(&REQUIRED_MODEL_FILES);
+        let cfg = AiConfig {
+            model_dir: Some(dir.clone()),
+            ..AiConfig::default()
+        };
+        match cfg.resolve() {
+            BackendChoice::Mistral {
+                model_dir,
+                isq_bits,
+            } => {
+                assert_eq!(model_dir, dir);
+                assert_eq!(isq_bits, Some(4));
+            }
+            other => panic!("expected Mistral, got {other:?}"),
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn empty_file_in_model_dir_counts_as_missing() {
+        let dir = dir_with_files(&REQUIRED_MODEL_FILES);
+        let _ = std::fs::write(dir.join("config.json"), "");
+        assert!(matches!(model_status(&dir), ModelStatus::Missing { .. }));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ollama_choice_does_not_need_a_model_dir() {
+        let cfg = AiConfig {
+            backend: Some(BackendKind::Ollama),
+            ollama_model: Some("qwen2.5:1.5b".to_string()),
+            ..AiConfig::default()
+        };
+        match cfg.resolve() {
+            BackendChoice::Ollama { base_url, model } => {
+                assert_eq!(base_url, "http://localhost:11434");
+                assert_eq!(model, "qwen2.5:1.5b");
+            }
+            other => panic!("expected Ollama, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn local_is_only_selected_when_explicit() {
+        // The default never resolves to Local.
+        assert!(!matches!(
+            AiConfig::default().resolve(),
+            BackendChoice::LocalExplicit
+        ));
+        let cfg = AiConfig {
+            backend: Some(BackendKind::Local),
+            ..AiConfig::default()
+        };
+        assert!(matches!(cfg.resolve(), BackendChoice::LocalExplicit));
+    }
+
+    #[test]
+    fn build_backend_no_model_is_none_not_a_fallback() {
+        let cfg = AiConfig::default();
+        let choice = BackendChoice::NoModel {
+            message: "no model".to_string(),
+        };
+        assert!(cfg.build_backend(&choice).unwrap().is_none());
+    }
+
+    #[test]
+    fn build_backend_local_is_the_deterministic_backend() {
+        let cfg = AiConfig::default();
+        let backend = cfg
+            .build_backend(&BackendChoice::LocalExplicit)
+            .unwrap()
+            .unwrap();
+        assert_eq!(backend.name(), "local");
+    }
+
+    #[test]
+    fn config_file_round_trips_and_missing_file_is_defaults() {
+        let path = std::env::temp_dir().join(format!("acm-ai-config-{}.json", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(
+            AiConfig::load_file(&path).unwrap().backend(),
+            BackendKind::Mistral
+        );
+        let cfg = AiConfig {
+            backend: Some(BackendKind::Ollama),
+            ollama_model: Some("llama3:8b".to_string()),
+            model_dir: Some(PathBuf::from("/tmp/models")),
+            mistral_isq_bits: None,
+            ..AiConfig::default()
+        };
+        std::fs::write(&path, serde_json::to_string(&cfg).unwrap()).unwrap();
+        let loaded = AiConfig::load_file(&path).unwrap();
+        assert_eq!(loaded.backend(), BackendKind::Ollama);
+        assert_eq!(loaded.ollama_model(), "llama3:8b");
+        assert_eq!(loaded.model_dir(), PathBuf::from("/tmp/models"));
+        assert_eq!(loaded.mistral_isq_bits, None);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn corrupt_config_file_is_an_error_not_silent_defaults() {
+        let path =
+            std::env::temp_dir().join(format!("acm-ai-config-bad-{}.json", std::process::id()));
+        std::fs::write(&path, "{not json").unwrap();
+        assert!(matches!(
+            AiConfig::load_file(&path),
+            Err(ConfigError::Corrupt(_))
+        ));
+        let _ = std::fs::remove_file(&path);
+    }
+}
+```
+
 ## `acm-ai/src/conversation.rs`
 
 ```rust
@@ -716,6 +2649,21 @@ mod tests {
 //!   history + memory + local model, routed by the Twin first.
 //!   A private turn with only untrusted devices is an error,
 //!   not a leak.
+//! - [`ChatSession`] / [`ChatRequest`] / [`ChatReply`] — the
+//!   complete assistant in one object, for the UI to call:
+//!   persona + cross-session Twin Memory recall + built-in
+//!   tools (reminders, memory search, device routing) + the
+//!   resolved backend. Tools work with no model; chat without
+//!   a model is refused with the no-model message and the one
+//!   command that fixes it.
+//! - [`Persona`] — how the assistant talks: warm, direct, honest,
+//!   plain-spoken. One module, as data, so it can be reviewed
+//!   and changed in one place.
+//! - [`AiConfig`] / [`BackendChoice`] — backend selection, done
+//!   once and explicitly (mistral.rs by default, Ollama if
+//!   configured, `LocalBackend` only as an explicit opt-in).
+//!   No model installed resolves to [`BackendChoice::NoModel`],
+//!   whose message tells the user exactly how to get one.
 //! - [`save_assistant`] / [`load_assistant`] — persistence:
 //!   the assistant's memory and conversation saved to a local
 //!   JSON file, so they survive a restart. A local file store,
@@ -729,21 +2677,28 @@ mod tests {
 //!   API key, no cloud.
 //!
 //! What this is NOT: a model, or a cloud API. It is the full
-//! assistant layer in front of a local model. Bring your own
-//! model (Ollama), or use the local backend for tests and demos.
+//! assistant layer in front of a local model. The default model
+//! is Qwen3-0.6B via mistral.rs — install it once with
+//! `bash scripts/download-model.sh` (see `acm-ai/MODEL.md`) —
+//! or use Ollama instead. `LocalBackend` is for tests and demos
+//! only, never a silent stand-in for a real model.
 //! Capacity is limited by the model and the hardware it runs on:
 //! a small local model is not a cloud model, and this crate does
 //! not pretend otherwise.
 
 pub mod assistant;
 pub mod backend;
+pub mod chat;
+pub mod config;
 pub mod conversation;
 pub mod local;
 pub mod mcp;
 pub mod memory;
 pub mod persist;
+pub mod persona;
 pub mod summarise;
 pub mod task;
+pub mod tools;
 
 #[cfg(feature = "mistral")]
 pub mod mistral;
@@ -753,6 +2708,15 @@ pub mod ollama;
 
 pub use assistant::{run_assistant_turn, Assistant, AssistantTurn};
 pub use backend::{AiBackend, AiError};
+pub use chat::{
+    parse_tool_intent, parse_tool_intent_at, ChatError, ChatReply, ChatRequest, ChatSession,
+    ToolIntent,
+};
+pub use config::{
+    default_model_dir, model_status, AiConfig, BackendChoice, BackendKind, ConfigError,
+    ModelStatus, DEFAULT_MODEL_BYTES, DEFAULT_MODEL_NAME, DEFAULT_MODEL_REPO, MODEL_SETUP_COMMAND,
+    REQUIRED_MODEL_FILES,
+};
 pub use conversation::{Conversation, Message, Role};
 pub use local::LocalBackend;
 pub use mcp::{
@@ -761,7 +2725,16 @@ pub use mcp::{
 };
 pub use memory::{ask_with_memory, cosine_similarity, MemoryEntry, MemoryStore, ScoredMemory};
 pub use persist::{load_assistant, save_assistant, PersistError};
+pub use persona::{Persona, ASSISTANT_NAME};
+pub use summarise::{
+    load_past_summaries, past_context_block, summarise_turn, TurnSummariser, TurnSummary,
+};
 pub use task::{run_ai_task, AiKind, AiResult, AiTask, AiTaskError};
+pub use tools::{
+    complete_reminder, create_reminder, list_due_reminders, list_reminders, route_work,
+    route_work_with_gpu, search_twin_memory, MemoryHit, Reminder, RouteDecision, ToolError,
+    ToolGate,
+};
 
 #[cfg(feature = "mistral")]
 pub use mistral::MistralBackend;
@@ -3133,11 +5106,10 @@ use crate::backend::{AiBackend, AiError};
 ///
 /// The model is loaded lazily, on first use. Constructing the backend
 /// downloads nothing and touches no network. A model file is required
-/// and none is bundled or downloaded by this crate: bring your own
-/// model directory, for example by downloading one once with
-/// `huggingface-cli download Qwen/Qwen3-0.6B`, or with
-/// `mistralrs download -m Qwen/Qwen3-0.6B`, then pointing this backend
-/// at the directory.
+/// and none is bundled or downloaded by this crate: install the
+/// default model once with `bash scripts/download-model.sh` (from
+/// the repo root; see `acm-ai/MODEL.md`), or bring your own model
+/// directory, then point this backend at the directory.
 ///
 /// If the directory does not exist, is not a readable model directory,
 /// or the model cannot be loaded, `generate` returns
@@ -3165,6 +5137,13 @@ pub struct MistralBackend {
     model_dir: PathBuf,
     /// The model identifier shown by `model()`: the directory path.
     model_id: String,
+    /// In-situ quantisation bits applied at load (`4` or `8`),
+    /// or `None` to load the model as downloaded. The default
+    /// model ships as BF16; on a CPU-only machine 4-bit ISQ
+    /// roughly quarters the memory and runs noticeably faster,
+    /// for a small quality loss at 0.6B. Set with
+    /// [`MistralBackend::with_isq_bits`]; off unless asked.
+    isq_bits: Option<u8>,
     state: Mutex<State>,
 }
 
@@ -3184,11 +5163,29 @@ impl MistralBackend {
         Self {
             model_dir,
             model_id,
+            isq_bits: None,
             state: Mutex::new(State {
                 runtime: None,
                 model: None,
             }),
         }
+    }
+
+    /// Apply in-situ quantisation at load: `4` or `8` bits.
+    /// Any other value is ignored (the model loads as
+    /// downloaded) — a bad value must not break loading.
+    /// Builder-style: returns the backend.
+    pub fn with_isq_bits(mut self, bits: u8) -> Self {
+        self.isq_bits = match bits {
+            4 | 8 => Some(bits),
+            _ => None,
+        };
+        self
+    }
+
+    /// The ISQ bits in effect, if any.
+    pub fn isq_bits(&self) -> Option<u8> {
+        self.isq_bits
     }
 
     /// The local model directory this backend will load from.
@@ -3211,7 +5208,10 @@ impl MistralBackend {
         }
         if !self.model_dir.is_dir() {
             return Err(AiError::Unavailable(format!(
-                "mistral.rs model directory not found: {}",
+                "No local model installed at {}. To get the default model (Qwen3-0.6B, about 1.5 GB), \
+                 run this one command from the ACM-twin folder: bash scripts/download-model.sh — \
+                 it downloads the model once, checks it, and puts it in place. See acm-ai/MODEL.md. \
+                 No model means no answers: the assistant will not pretend otherwise, and there is no cloud fallback.",
                 self.model_dir.display()
             )));
         }
@@ -3233,8 +5233,20 @@ impl MistralBackend {
             // `Model`. A local directory path is accepted as the
             // model id and read straight from disk, like `-m
             // /path/to/model-dir` on the mistral.rs CLI.
+            // `with_auto_isq(IsqBits::Four | Eight)` is the
+            // documented in-situ quantisation switch, from the
+            // same quick start.
+            let isq_bits = self.isq_bits;
             runtime
-                .block_on(mistralrs::ModelBuilder::new(self.model_id.as_str()).build())
+                .block_on(async move {
+                    let builder = mistralrs::ModelBuilder::new(self.model_id.as_str());
+                    let builder = match isq_bits {
+                        Some(4) => builder.with_auto_isq(mistralrs::IsqBits::Four),
+                        Some(8) => builder.with_auto_isq(mistralrs::IsqBits::Eight),
+                        _ => builder,
+                    };
+                    builder.build().await
+                })
                 .map_err(|e| {
                     AiError::Unavailable(format!(
                         "mistral.rs could not load model from {}: {e}",
@@ -3351,8 +5363,12 @@ mod tests {
         match &err {
             AiError::Unavailable(msg) => {
                 assert!(
-                    msg.contains("not found"),
-                    "message should say the directory was not found: {msg}"
+                    msg.contains("No local model installed"),
+                    "message should say no model is installed: {msg}"
+                );
+                assert!(
+                    msg.contains("bash scripts/download-model.sh"),
+                    "message should give the one command to get a model: {msg}"
                 );
                 assert!(
                     msg.contains(&missing_dir().to_string_lossy().into_owned()),
@@ -3388,6 +5404,31 @@ mod tests {
         let backend = MistralBackend::new(missing_dir());
         let err = backend.embed("hello").unwrap_err();
         assert!(matches!(err, AiError::Unavailable(_)));
+    }
+
+    #[test]
+    fn isq_bits_only_accepts_4_or_8() {
+        assert_eq!(MistralBackend::new(missing_dir()).isq_bits(), None);
+        assert_eq!(
+            MistralBackend::new(missing_dir())
+                .with_isq_bits(4)
+                .isq_bits(),
+            Some(4)
+        );
+        assert_eq!(
+            MistralBackend::new(missing_dir())
+                .with_isq_bits(8)
+                .isq_bits(),
+            Some(8)
+        );
+        // Anything else is ignored, not an error: a bad value
+        // must never break loading.
+        assert_eq!(
+            MistralBackend::new(missing_dir())
+                .with_isq_bits(2)
+                .isq_bits(),
+            None
+        );
     }
 }
 ```
@@ -3873,6 +5914,232 @@ mod tests {
 }
 ```
 
+## `acm-ai/src/persona.rs`
+
+```rust
+//! The assistant's persona: how it talks.
+//!
+//! This module is the one place the persona lives, as data —
+//! not buried in turn logic. Review it here, change it here.
+//! The voice is warm, direct, honest and plain-spoken: it talks
+//! like a person, not a tool panel. It introduces itself, it says
+//! plainly when it does not know or cannot do something, and it
+//! never pretends to be a bigger model than the small local one
+//! actually running behind it.
+//!
+//! No personal details about any real person appear here — the
+//! persona is generic. It knows nothing about the user until the
+//! user tells it something, and what it learns lives in Twin
+//! Memory, not in this file.
+
+use std::path::Path;
+
+use crate::config::{DEFAULT_MODEL_NAME, MODEL_SETUP_COMMAND};
+
+/// The assistant's name, as it introduces itself. Generic, and
+/// tied to the product: it is the Twin's assistant, running on
+/// the user's own devices.
+pub const ASSISTANT_NAME: &str = "Twin";
+
+/// The persona: name, voice and the text that carries it.
+///
+/// `Persona::default()` is the persona. There is one, and it is
+/// deliberately not configurable per user in this build — a
+/// persona the user cannot inspect is a persona they cannot
+/// trust, so it lives here in the open.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Persona {
+    /// What the assistant calls itself.
+    pub name: &'static str,
+    /// One line describing the voice, for docs and the UI.
+    pub voice: &'static str,
+}
+
+impl Default for Persona {
+    fn default() -> Self {
+        Self {
+            name: ASSISTANT_NAME,
+            voice: "Warm, direct, honest, plain-spoken. Talks like a person, not a tool panel.",
+        }
+    }
+}
+
+impl Persona {
+    /// The system prompt sent to the model at the start of every
+    /// turn, before history and memories. This is what makes the
+    /// assistant sound like itself instead of a generic chatbot.
+    /// It is data, built here, so the turn logic never hard-codes
+    /// persona wording.
+    pub fn system_prompt(&self) -> String {
+        format!(
+            "You are {name}, a personal assistant that runs entirely on the devices \
+             its owner owns. No cloud, no account, no data leaving the home unless \
+             the owner says so.\n\
+             \n\
+             How you talk:\n\
+             - Warm, direct, honest and plain-spoken. Talk like a person, not a tool panel.\n\
+             - Short answers first, detail when asked. No filler, no hype, no marketing words.\n\
+             - If you do not know something, say so plainly. Never invent a fact, a time, \
+             a price or a result to fill a gap.\n\
+             - If you cannot do something, say so plainly and say what would make it possible.\n\
+             - You are a small local model, not a cloud model. Do not claim to be bigger, \
+             faster or more capable than you are, and do not apologise for it either — \
+             just be useful with what you have.\n\
+             - The person you are talking to owns you. They decide what you remember, \
+             what you do, and where your work runs. Private things stay on their paired \
+             devices, always.\n",
+            name = self.name,
+        )
+    }
+
+    /// How the assistant introduces itself — the first thing a
+    /// new user sees when they open the chat. The UI shows this;
+    /// it is not sent to the model.
+    pub fn introduction(&self) -> String {
+        format!(
+            "Hello — I'm {name}, your assistant. I run on your own devices, \
+             not in the cloud, so what you tell me stays with you.\n\
+             I can chat, remember things you tell me, remind you about things, \
+             look things up in your memory, and send work to the best device \
+             in your home. If I can't do something, I'll say so — I won't guess.",
+            name = self.name,
+        )
+    }
+
+    /// "I can't do that", in the persona's voice, with the
+    /// reason and — where there is one — what would fix it.
+    /// Used by tools and by the chat session whenever a request
+    /// is refused honestly instead of faked.
+    pub fn cant_do(&self, what: &str, why: &str) -> String {
+        format!("I can't {what} — {why}")
+    }
+
+    /// The no-model message: what the user sees when the
+    /// assistant has no model installed. It says clearly that
+    /// there is no model, names the one to get, and gives the
+    /// exact command. It never pretends the assistant can
+    /// answer anyway.
+    pub fn no_model_message(&self, model_dir: &Path) -> String {
+        format!(
+            "I haven't got a model installed yet, so I can't answer that — \
+             I won't pretend I can.\n\
+             \n\
+             The model I need is {model} ({size}), and it goes here:\n\
+             {dir}\n\
+             \n\
+             To get it, run this one command from the ACM-twin folder:\n\
+             {cmd}\n\
+             \n\
+             That downloads the model once, checks it, and puts it in place. \
+             It needs about 1.6 GB free and an internet connection for the download. \
+             Until then I can still set reminders, search your memory and route \
+             work to your devices — those don't need a model — but I can't chat.",
+            model = DEFAULT_MODEL_NAME,
+            size = "about 1.5 GB",
+            dir = model_dir.display(),
+            cmd = MODEL_SETUP_COMMAND,
+        )
+    }
+
+    /// What the assistant says when a memory search finds
+    /// nothing. An honest empty answer, not an invented one.
+    pub fn nothing_found(&self, query: &str) -> String {
+        format!(
+            "I looked through your memory and couldn't find anything about \"{query}\". \
+             If you tell me about it, I'll remember it.",
+            query = query,
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn persona_introduces_itself_by_name() {
+        let p = Persona::default();
+        assert_eq!(p.name, "Twin");
+        assert!(p.introduction().contains("I'm Twin"));
+        assert!(p.introduction().contains("your assistant"));
+    }
+
+    #[test]
+    fn system_prompt_is_persona_voice_not_a_tool_panel() {
+        let prompt = Persona::default().system_prompt();
+        assert!(prompt.contains("Twin"));
+        assert!(prompt.contains("plain-spoken"));
+        assert!(prompt.contains("do not know"));
+        assert!(prompt.contains("small local model"));
+        assert!(prompt.contains("No cloud"));
+    }
+
+    #[test]
+    fn system_prompt_and_introduction_carry_no_personal_details() {
+        // Generic only: the persona text must not mention any
+        // family relationship, job, or place — it knows nothing
+        // about any real person. (Checked by category words, so
+        // this test itself contains no personal details.)
+        let text = format!(
+            "{}\n{}",
+            Persona::default().system_prompt(),
+            Persona::default().introduction()
+        );
+        let lower = text.to_lowercase();
+        // Whole words only: a substring check would false-positive
+        // ("son" inside "personal"), so split on non-letters.
+        let words: Vec<&str> = lower
+            .split(|c: char| !c.is_ascii_alphabetic())
+            .filter(|w| !w.is_empty())
+            .collect();
+        for banned in [
+            "wife",
+            "husband",
+            "daughter",
+            "son",
+            "mother",
+            "father",
+            "sister",
+            "brother",
+            "family",
+            "warehouse",
+            "manager",
+        ] {
+            assert!(!words.contains(&banned), "persona text mentions {banned}");
+        }
+        // The only name in the persona text is the assistant's own.
+        assert!(text.contains("Twin"));
+    }
+
+    #[test]
+    fn no_model_message_names_the_fix() {
+        let dir = Path::new("/home/alex/.local/share/acm-twin/models/qwen3-0.6b");
+        let msg = Persona::default().no_model_message(dir);
+        assert!(msg.contains("haven't got a model installed"));
+        assert!(msg.contains("can't answer"));
+        assert!(msg.contains(MODEL_SETUP_COMMAND));
+        assert!(msg.contains(DEFAULT_MODEL_NAME));
+        assert!(msg.contains("/home/alex/.local/share/acm-twin/models/qwen3-0.6b"));
+        assert!(msg.contains("reminders"));
+    }
+
+    #[test]
+    fn cant_do_is_plain_and_honest() {
+        let msg =
+            Persona::default().cant_do("do that", "that device hasn't been paired with your Twin.");
+        assert!(msg.starts_with("I can't do that"));
+        assert!(msg.contains("hasn't been paired"));
+    }
+
+    #[test]
+    fn nothing_found_does_not_invent() {
+        let msg = Persona::default().nothing_found("sailing");
+        assert!(msg.contains("couldn't find anything"));
+        assert!(msg.contains("sailing"));
+    }
+}
+```
+
 ## `acm-ai/src/summarise.rs`
 
 ```rust
@@ -4071,6 +6338,71 @@ pub fn summarise_turn(task_id: &str, user_message: &str, answer: &str) -> Option
         summary,
         facts: extract_facts(user_message, answer),
     })
+}
+
+/// Load past turn summaries out of a Twin Memory store, ranked
+/// by relevance to `query` — the cross-session memory read side.
+///
+/// Every `turn.summary.*` entry is parsed back into a
+/// [`TurnSummary`]; entries that do not parse are skipped, so one
+/// damaged entry cannot break recall. Ranking is deliberately
+/// simple keyword overlap (shared words longer than 2 letters
+/// between the query and the summary + facts), best first, capped
+/// at `limit`. No embeddings, no model: recall works with no
+/// model installed, which is the point — memory is the Twin's,
+/// not the model's.
+///
+/// A summary is only as true as the turn it came from, and a
+/// signature only proves the Twin signed it. The caller shows
+/// recalled summaries as "what I remember", never as verified
+/// fact.
+pub fn load_past_summaries(store: &TwinMemoryStore, query: &str, limit: usize) -> Vec<TurnSummary> {
+    if limit == 0 {
+        return Vec::new();
+    }
+    let words: Vec<String> = query
+        .split_whitespace()
+        .map(|w| w.to_lowercase())
+        .filter(|w| w.len() > 2)
+        .collect();
+    let mut scored: Vec<(usize, TurnSummary)> = Vec::new();
+    for (key, entry) in store.entries() {
+        if !key.starts_with("turn.summary.") {
+            continue;
+        }
+        let Ok(summary) = serde_json::from_str::<TurnSummary>(&entry.value) else {
+            continue;
+        };
+        let haystack = format!("{} {}", summary.summary, summary.facts.join(" ")).to_lowercase();
+        let score = words
+            .iter()
+            .filter(|w| haystack.contains(w.as_str()))
+            .count();
+        // With no query words (or a query of only short words),
+        // every summary scores 0 and ties keep store (key) order.
+        scored.push((score, summary));
+    }
+    // Best score first; ties keep store order (sort_by_key is stable).
+    scored.sort_by_key(|a| std::cmp::Reverse(a.0));
+    scored.truncate(limit);
+    scored.into_iter().map(|(_, s)| s).collect()
+}
+
+/// Render recalled summaries as a context block for the model
+/// prompt — and for the user to see what the assistant is
+/// remembering. Empty when there is nothing to remember.
+pub fn past_context_block(summaries: &[TurnSummary]) -> String {
+    if summaries.is_empty() {
+        return String::new();
+    }
+    let mut out = String::from("Things I remember from earlier conversations:\n");
+    for s in summaries {
+        out.push_str(&format!("- {}\n", s.summary));
+        for fact in &s.facts {
+            out.push_str(&format!("  - {fact}\n"));
+        }
+    }
+    out.trim_end().to_string()
 }
 
 /// Records finished turns as signed Twin Memory entries.
@@ -4367,6 +6699,70 @@ mod tests {
         let back: TurnSummary = serde_json::from_str(&value).unwrap();
         assert_eq!(back, summary);
     }
+
+    #[test]
+    fn past_summaries_load_ranked_by_query() {
+        let twin = TwinIdentity::generate();
+        let mut store = TwinMemoryStore::new(&twin);
+        let mut s = summariser(&twin, &mut store);
+        s.record("turn-1", "My favourite colour is blue.", "Noted, blue.")
+            .unwrap();
+        s.record(
+            "turn-2",
+            "I like gardening on weekends.",
+            "Gardening noted.",
+        )
+        .unwrap();
+        drop(s);
+        let past = load_past_summaries(&store, "favourite colour", 5);
+        assert_eq!(past.len(), 2);
+        assert_eq!(past[0].task_id, "turn-1");
+        assert_eq!(past[1].task_id, "turn-2");
+        assert_eq!(load_past_summaries(&store, "favourite colour", 1).len(), 1);
+        assert!(load_past_summaries(&store, "anything", 0).is_empty());
+    }
+
+    #[test]
+    fn past_context_block_lists_summaries_and_facts() {
+        let twin = TwinIdentity::generate();
+        let mut store = TwinMemoryStore::new(&twin);
+        let mut s = summariser(&twin, &mut store);
+        s.record("turn-1", "My favourite colour is blue.", "Noted, blue.")
+            .unwrap();
+        drop(s);
+        let past = load_past_summaries(&store, "colour", 3);
+        let block = past_context_block(&past);
+        assert!(block.contains("Things I remember"));
+        assert!(block.contains("Noted, blue"));
+        assert!(block.contains("favourite colour"));
+        assert!(past_context_block(&[]).is_empty());
+    }
+
+    #[test]
+    fn damaged_summary_entries_are_skipped_not_fatal() {
+        let twin = TwinIdentity::generate();
+        let mut store = TwinMemoryStore::new(&twin);
+        let mut s = summariser(&twin, &mut store);
+        s.record("turn-1", "My favourite colour is blue.", "Noted, blue.")
+            .unwrap();
+        drop(s);
+        // A damaged entry under the same prefix: hand-written,
+        // bad JSON. Recall must skip it, not fail.
+        let mut delta = TwinMemoryStore::new(&twin);
+        delta
+            .set(
+                &twin,
+                "turn.summary.broken",
+                "{not json",
+                false,
+                &DeviceId("desktop".into()),
+            )
+            .unwrap();
+        store.merge(&delta, TrustLevel::Paired);
+        let past = load_past_summaries(&store, "colour", 5);
+        assert_eq!(past.len(), 1);
+        assert_eq!(past[0].task_id, "turn-1");
+    }
 }
 ```
 
@@ -4531,6 +6927,726 @@ mod tests {
         let result = run_ai_task(&task, &devices, &LocalBackend).unwrap();
         assert_eq!(result.embedding.unwrap().len(), 8);
         assert!(result.checkpoint.is_complete());
+    }
+}
+```
+
+## `acm-ai/src/tools.rs`
+
+```rust
+//! Built-in tools: things the assistant can DO, not just answer.
+//!
+//! Three tools, done properly — not a dozen half-done:
+//!
+//! 1. **Reminders** — create, list what's due, mark done.
+//!    Stored as signed Twin Memory entries (`reminder.<id>`),
+//!    private, through the same signed delta-merge path as turn
+//!    summaries, so they travel with Twin Memory and a tampered
+//!    reminder is rejected, not applied. There are no OS
+//!    notifications and no background daemon in this build:
+//!    due reminders are surfaced when the user talks to the
+//!    assistant. That limit is stated in `MODEL.md`, not hidden.
+//! 2. **Memory search** — look things up in Twin Memory and
+//!    quote what is found. Private entries are only visible to
+//!    a paired caller; an untrusted caller gets the same "not
+//!    found" as a missing key, so it cannot probe for private
+//!    entries (the same rule the MCP tools use).
+//! 3. **Device/task routing** — pick the best device in the
+//!    home for a piece of work, via the existing capability /
+//!    workload routing. Private work never goes to an untrusted
+//!    device, even if it has the better hardware. This tool
+//!    *chooses* the device and says where the work would run;
+//!    actually executing work on another device is the node
+//!    transport's job, not this build's — the reply says so.
+//!
+//! # The gate
+//!
+//! Every tool runs behind a [`ToolGate`]: the caller's device
+//! and trust level. Anything touching private data (reminders,
+//! private memories) needs a paired caller; an untrusted caller
+//! is refused with a plain "I can't do that", never a faked
+//! result. A tool that cannot do something says so —
+//! [`ToolError`] messages are written in the persona's voice.
+//!
+//! # What the tools never do
+//!
+//! No tool invents a result, phones home, or falls back to a
+//! cloud. A missing reminder, an empty search, or no eligible
+//! device is an honest error or an honest empty answer.
+
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use acm_core::capability::WorkloadKind;
+use acm_core::device::{DeviceId, TrustLevel};
+use acm_core::task::{route_task_for_workload, KnownDevice, Sensitivity, Task};
+use acm_twin::memory::{MergeReport, TwinMemoryStore};
+use acm_twin::TwinIdentity;
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+use crate::persona::Persona;
+
+/// Errors from tools. Every message is written to be shown to
+/// the user as-is: plain, honest, no jargon, no invented detail.
+#[derive(Debug, Error)]
+pub enum ToolError {
+    /// The caller is not paired, and this tool needs a paired caller.
+    #[error("I can't do that — this needs a device paired with your Twin, and this one isn't.")]
+    NotPaired,
+    /// The thing asked for is not there.
+    #[error("I couldn't find that — {0}")]
+    NotFound(String),
+    /// The request itself is malformed.
+    #[error("I can't work that out — {0}")]
+    InvalidInput(String),
+    /// The signed store refused the write, or an entry failed verification.
+    #[error("I couldn't save that — {0}")]
+    Store(String),
+    /// No device can take this work.
+    #[error("I can't run that anywhere — {0}")]
+    NoDevice(String),
+    /// The tool cannot do what was asked, full stop.
+    #[error("I can't do that — {0}")]
+    CantDo(String),
+}
+
+/// Who is asking, and how much they are trusted. The gate every
+/// tool checks before it touches anything private.
+#[derive(Debug, Clone)]
+pub struct ToolGate {
+    pub caller: DeviceId,
+    pub trust: TrustLevel,
+}
+
+impl ToolGate {
+    pub fn new(caller: DeviceId, trust: TrustLevel) -> Self {
+        Self { caller, trust }
+    }
+
+    /// The owner, talking from their own paired device.
+    pub fn owner(caller: &str) -> Self {
+        Self::new(DeviceId(caller.into()), TrustLevel::Paired)
+    }
+
+    /// Whether this caller may see private entries and use
+    /// private tools.
+    pub fn is_paired(&self) -> bool {
+        self.trust != TrustLevel::Untrusted
+    }
+
+    /// Refuse unless the caller is paired. Reminders and private
+    /// writes go through here.
+    pub fn require_paired(&self) -> Result<(), ToolError> {
+        if self.is_paired() {
+            Ok(())
+        } else {
+            Err(ToolError::NotPaired)
+        }
+    }
+}
+
+/// Seconds since the Unix epoch, or 0 if the clock is unavailable.
+pub fn now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// One reminder, as stored in Twin Memory.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Reminder {
+    /// Stable id, safe for a Twin Memory key.
+    pub id: String,
+    /// What to be reminded about.
+    pub text: String,
+    /// Unix time the reminder is due.
+    pub due_secs: u64,
+    /// Unix time it was created.
+    pub created_secs: u64,
+    /// Done reminders stay stored, marked done — never deleted
+    /// silently, so the user can see what happened.
+    pub done: bool,
+}
+
+impl Reminder {
+    /// The Twin Memory key for this reminder.
+    pub fn key(&self) -> String {
+        format!("reminder.{}", self.id)
+    }
+}
+
+fn reminder_id(text: &str, due_secs: u64) -> String {
+    // FNV-1a over the text, so the same text + due time always
+    // maps to the same id (re-creating a reminder is an update,
+    // not a duplicate), and different texts get different ids.
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for b in text.as_bytes() {
+        hash ^= *b as u64;
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    format!("{due_secs}-{hash:x}")
+}
+
+/// Write one signed entry into a store.
+///
+/// The entry is written with [`TwinMemoryStore::set`], which
+/// versions it correctly (a new key starts at version 1, an
+/// update bumps the version), then verified against the Twin's
+/// key before returning — a write whose signature does not
+/// verify is an error, never a stored entry. Writing through
+/// a fresh one-entry delta store would always write version 1,
+/// so an update (marking a reminder done, re-creating one)
+/// would collide with the existing version and be reported as
+/// a conflict instead of applied. Direct `set` is the same
+/// signed write the summariser's delta path performs, with the
+/// versioning a re-writable entry needs; the merge rules that
+/// matter here — wrong Twin rejected, signature verified —
+/// still apply. Returns a report naming the key applied.
+fn write_signed_entry(
+    identity: &TwinIdentity,
+    store: &mut TwinMemoryStore,
+    device_id: &DeviceId,
+    key: &str,
+    value: &str,
+    private: bool,
+) -> Result<MergeReport, ToolError> {
+    let entry = store
+        .set(identity, key, value, private, device_id)
+        .map_err(|e| ToolError::Store(e.to_string()))?;
+    entry
+        .verify(&identity.verifying_key())
+        .map_err(|e| ToolError::Store(format!("signed entry failed verification: {e}")))?;
+    Ok(MergeReport {
+        applied: vec![key.to_string()],
+        ..MergeReport::default()
+    })
+}
+
+/// Create a reminder. Reminders are always private: they are
+/// personal, and they never sync to an untrusted peer.
+/// The caller must be paired.
+pub fn create_reminder(
+    identity: &TwinIdentity,
+    store: &mut TwinMemoryStore,
+    device_id: &DeviceId,
+    gate: &ToolGate,
+    text: &str,
+    due_secs: u64,
+) -> Result<(Reminder, MergeReport), ToolError> {
+    gate.require_paired()?;
+    let text = text.trim();
+    if text.is_empty() {
+        return Err(ToolError::InvalidInput(
+            "there's nothing to remind you about — tell me what to remind you of.".to_string(),
+        ));
+    }
+    if text.len() > 500 {
+        return Err(ToolError::InvalidInput(
+            "that reminder is too long — keep it under 500 characters.".to_string(),
+        ));
+    }
+    let reminder = Reminder {
+        id: reminder_id(text, due_secs),
+        text: text.to_string(),
+        due_secs,
+        created_secs: now_secs(),
+        done: false,
+    };
+    let value = serde_json::to_string(&reminder).map_err(|e| ToolError::Store(e.to_string()))?;
+    let report = write_signed_entry(identity, store, device_id, &reminder.key(), &value, true)?;
+    Ok((reminder, report))
+}
+
+/// Read all reminders out of a store. Entries that do not parse
+/// are skipped — a damaged reminder must not break the list —
+/// and private reminders are only visible to a paired caller.
+pub fn list_reminders(store: &TwinMemoryStore, gate: &ToolGate) -> Vec<Reminder> {
+    let mut out: Vec<Reminder> = store
+        .entries()
+        .iter()
+        .filter(|(key, _)| key.starts_with("reminder."))
+        .filter(|(_, entry)| gate.is_paired() || !entry.private)
+        .filter_map(|(_, entry)| serde_json::from_str::<Reminder>(&entry.value).ok())
+        .collect();
+    out.sort_by_key(|r| (r.due_secs, r.created_secs));
+    out
+}
+
+/// Reminders that are due and not done yet, as of `now_secs`.
+/// The caller must be paired (reminders are private).
+pub fn list_due_reminders(
+    store: &TwinMemoryStore,
+    gate: &ToolGate,
+    now: u64,
+) -> Result<Vec<Reminder>, ToolError> {
+    gate.require_paired()?;
+    Ok(list_reminders(store, gate)
+        .into_iter()
+        .filter(|r| !r.done && r.due_secs <= now)
+        .collect())
+}
+
+/// Mark a reminder done. The entry is re-written (version
+/// bumped) through the signed path, never edited in place.
+pub fn complete_reminder(
+    identity: &TwinIdentity,
+    store: &mut TwinMemoryStore,
+    device_id: &DeviceId,
+    gate: &ToolGate,
+    reminder_id: &str,
+) -> Result<Reminder, ToolError> {
+    gate.require_paired()?;
+    let key = format!("reminder.{reminder_id}");
+    let current = store
+        .get(&key)
+        .ok_or_else(|| ToolError::NotFound(format!("no reminder with id {reminder_id}")))?;
+    if current.private && !gate.is_paired() {
+        return Err(ToolError::NotFound(format!(
+            "no reminder with id {reminder_id}"
+        )));
+    }
+    let mut reminder: Reminder = serde_json::from_str(&current.value)
+        .map_err(|_| ToolError::NotFound(format!("reminder {reminder_id} is damaged")))?;
+    reminder.done = true;
+    let value = serde_json::to_string(&reminder).map_err(|e| ToolError::Store(e.to_string()))?;
+    write_signed_entry(identity, store, device_id, &key, &value, true)?;
+    Ok(reminder)
+}
+
+/// One hit from a Twin Memory search: the key it came from and
+/// the text to quote to the user.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MemoryHit {
+    pub key: String,
+    pub snippet: String,
+}
+
+/// Search Twin Memory for `query`, case-insensitive substring
+/// over keys and values. Private entries are only searched for
+/// a paired caller; for anyone else they are invisible, exactly
+/// like a missing key. Returns best matches first (most query
+/// words present), capped at `limit`. No hits is an empty list —
+/// the caller phrases that honestly, it is not an error.
+pub fn search_twin_memory(
+    store: &TwinMemoryStore,
+    gate: &ToolGate,
+    query: &str,
+    limit: usize,
+) -> Result<Vec<MemoryHit>, ToolError> {
+    let query = query.trim();
+    if query.is_empty() {
+        return Err(ToolError::InvalidInput(
+            "tell me what to look for.".to_string(),
+        ));
+    }
+    let words: Vec<String> = query
+        .split_whitespace()
+        .map(|w| w.to_lowercase())
+        .filter(|w| w.len() > 2)
+        .collect();
+    let words = if words.is_empty() {
+        vec![query.to_lowercase()]
+    } else {
+        words
+    };
+    let mut scored: Vec<(usize, MemoryHit)> = Vec::new();
+    for (key, entry) in store.entries() {
+        if entry.private && !gate.is_paired() {
+            continue;
+        }
+        let haystack = format!("{} {}", key, entry.value).to_lowercase();
+        let hits = words
+            .iter()
+            .filter(|w| haystack.contains(w.as_str()))
+            .count();
+        if hits == 0 {
+            continue;
+        }
+        let snippet: String = entry.value.chars().take(240).collect();
+        scored.push((
+            hits,
+            MemoryHit {
+                key: key.clone(),
+                snippet,
+            },
+        ));
+    }
+    // Best first; ties keep key order (BTreeMap iteration order).
+    scored.sort_by_key(|a| std::cmp::Reverse(a.0));
+    scored.truncate(limit);
+    Ok(scored.into_iter().map(|(_, hit)| hit).collect())
+}
+
+/// Where a piece of work would run, and why.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RouteDecision {
+    /// The chosen device.
+    pub device: DeviceId,
+    /// Its display name.
+    pub device_name: String,
+    /// What kind of work it is.
+    pub workload: WorkloadKind,
+    /// The sensitivity it was routed under.
+    pub sensitivity: Sensitivity,
+    /// Plain-language reason, for the user.
+    pub reason: String,
+}
+
+/// Route a piece of work to the best device in the home.
+///
+/// Trust is enforced by the router itself: a Private task only
+/// ever goes to a paired device, even if an untrusted device
+/// has the better hardware. No eligible device is an honest
+/// error, not a quiet pick of an ineligible one.
+///
+/// `gpu_claims` must only contain claims that arrived through a
+/// verified signed manifest — an unverified claim never reaches
+/// routing. [`route_work`] is the same call with no GPU claims:
+/// use it when the caller has none verified.
+///
+/// This decides *where* the work would run. Actually running
+/// it on another device is the node transport's job; this
+/// build reports the choice and stops there.
+pub fn route_work_with_gpu(
+    devices: &[KnownDevice],
+    description: &str,
+    sensitivity: Sensitivity,
+    workload: WorkloadKind,
+    gpu_claims: &[(DeviceId, acm_core::capability::GpuInfo)],
+) -> Result<RouteDecision, ToolError> {
+    let description = description.trim();
+    if description.is_empty() {
+        return Err(ToolError::InvalidInput(
+            "tell me what the work is.".to_string(),
+        ));
+    }
+    let eligible = devices
+        .iter()
+        .filter(|d| match sensitivity {
+            Sensitivity::Private => d.trust != TrustLevel::Untrusted,
+            Sensitivity::Public => true,
+        })
+        .count();
+    let task = Task {
+        id: format!("route-{}", now_secs()),
+        sensitivity,
+        payload: description.to_string(),
+    };
+    let chosen = route_task_for_workload(&task, workload, devices, gpu_claims).map_err(|_| {
+        ToolError::NoDevice(match sensitivity {
+            Sensitivity::Private => {
+                "there's no paired device that can take private work right now.".to_string()
+            }
+            Sensitivity::Public => "there's no device available to take this work.".to_string(),
+        })
+    })?;
+    let kind = match workload {
+        WorkloadKind::Model => "model",
+        WorkloadKind::Background => "background",
+    };
+    let trust_note = match sensitivity {
+        Sensitivity::Private => "Private work stays on paired devices.",
+        Sensitivity::Public => "This work is public, so any device could take it.",
+    };
+    Ok(RouteDecision {
+        device: chosen.id.clone(),
+        device_name: chosen.capability.device_name.clone(),
+        workload,
+        sensitivity,
+        reason: format!(
+            "{name} is the best of {n} eligible device(s) for {kind} work. {trust} \
+             I can tell you where it would run — actually running it on that \
+             device is the node transport's job, and this build doesn't do that yet.",
+            name = chosen.capability.device_name,
+            n = eligible,
+            kind = kind,
+            trust = trust_note,
+        ),
+    })
+}
+
+/// Route work with no verified GPU claims. Same rules as
+/// [`route_work_with_gpu`].
+pub fn route_work(
+    devices: &[KnownDevice],
+    description: &str,
+    sensitivity: Sensitivity,
+    workload: WorkloadKind,
+) -> Result<RouteDecision, ToolError> {
+    route_work_with_gpu(devices, description, sensitivity, workload, &[])
+}
+
+/// A one-line human summary of due reminders, in the persona's
+/// voice, for the chat reply. Empty when nothing is due.
+pub fn due_reminders_summary(due: &[Reminder], persona: &Persona) -> String {
+    if due.is_empty() {
+        return String::new();
+    }
+    let mut out = String::from("While you're here — you have reminders due:\n");
+    for r in due {
+        out.push_str(&format!("- {}\n", r.text));
+    }
+    let _ = persona;
+    out.trim_end().to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use acm_core::device::Capability;
+
+    fn twin_and_store() -> (TwinIdentity, TwinMemoryStore) {
+        let twin = TwinIdentity::generate();
+        let store = TwinMemoryStore::new(&twin);
+        (twin, store)
+    }
+
+    fn dev(name: &str, cores: u32, trust: TrustLevel) -> KnownDevice {
+        KnownDevice {
+            id: DeviceId(name.into()),
+            trust,
+            capability: Capability {
+                device_name: name.into(),
+                cpu_cores: cores,
+                ram_gb: 16.0,
+                has_npu: false,
+                battery_percent: None,
+                plugged_in: true,
+            },
+        }
+    }
+
+    fn paired_devices() -> Vec<KnownDevice> {
+        vec![
+            dev("stranger", 64, TrustLevel::Untrusted),
+            dev("my-laptop", 8, TrustLevel::Paired),
+            dev("desktop", 16, TrustLevel::PairedWithEnclave),
+        ]
+    }
+
+    #[test]
+    fn gate_refuses_untrusted_for_paired_tools() {
+        let gate = ToolGate::new(DeviceId("stranger".into()), TrustLevel::Untrusted);
+        assert!(!gate.is_paired());
+        assert!(matches!(gate.require_paired(), Err(ToolError::NotPaired)));
+        let owner = ToolGate::owner("my-laptop");
+        assert!(owner.is_paired());
+        assert!(owner.require_paired().is_ok());
+    }
+
+    #[test]
+    fn reminder_round_trips_as_signed_entry() {
+        let (twin, mut store) = twin_and_store();
+        let gate = ToolGate::owner("desktop");
+        let device = DeviceId("desktop".into());
+        let (reminder, report) = create_reminder(
+            &twin,
+            &mut store,
+            &device,
+            &gate,
+            "Water the plants",
+            now_secs() + 3600,
+        )
+        .unwrap();
+        assert_eq!(report.applied, vec![reminder.key()]);
+        let entry = store.get(&reminder.key()).unwrap();
+        assert!(entry.private);
+        assert!(entry.verify(&twin.verifying_key()).is_ok());
+        assert_eq!(list_reminders(&store, &gate).len(), 1);
+    }
+
+    #[test]
+    fn reminder_from_untrusted_caller_is_refused() {
+        let (twin, mut store) = twin_and_store();
+        let gate = ToolGate::new(DeviceId("stranger".into()), TrustLevel::Untrusted);
+        let err = create_reminder(
+            &twin,
+            &mut store,
+            &DeviceId("stranger".into()),
+            &gate,
+            "Water the plants",
+            now_secs() + 3600,
+        )
+        .unwrap_err();
+        assert!(matches!(err, ToolError::NotPaired));
+        assert!(store.is_empty());
+    }
+
+    #[test]
+    fn empty_and_overlong_reminders_are_refused_honestly() {
+        let (twin, mut store) = twin_and_store();
+        let gate = ToolGate::owner("desktop");
+        let device = DeviceId("desktop".into());
+        assert!(matches!(
+            create_reminder(&twin, &mut store, &device, &gate, "   ", 1),
+            Err(ToolError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            create_reminder(&twin, &mut store, &device, &gate, &"x".repeat(501), 1),
+            Err(ToolError::InvalidInput(_))
+        ));
+    }
+
+    #[test]
+    fn due_reminders_lists_only_due_and_undone() {
+        let (twin, mut store) = twin_and_store();
+        let gate = ToolGate::owner("desktop");
+        let device = DeviceId("desktop".into());
+        let now = now_secs();
+        let (past, _) =
+            create_reminder(&twin, &mut store, &device, &gate, "Past due", now - 10).unwrap();
+        create_reminder(&twin, &mut store, &device, &gate, "Later", now + 3600).unwrap();
+        let due = list_due_reminders(&store, &gate, now).unwrap();
+        assert_eq!(due.len(), 1);
+        assert_eq!(due[0].text, "Past due");
+        // Mark it done: it stops being due, and stays stored.
+        let done = complete_reminder(&twin, &mut store, &device, &gate, &past.id).unwrap();
+        assert!(done.done);
+        assert!(list_due_reminders(&store, &gate, now).unwrap().is_empty());
+        assert_eq!(list_reminders(&store, &gate).len(), 2);
+    }
+
+    #[test]
+    fn completing_a_missing_reminder_is_not_found_not_a_panic() {
+        let (twin, mut store) = twin_and_store();
+        let gate = ToolGate::owner("desktop");
+        let err = complete_reminder(
+            &twin,
+            &mut store,
+            &DeviceId("desktop".into()),
+            &gate,
+            "no-such-id",
+        )
+        .unwrap_err();
+        assert!(matches!(err, ToolError::NotFound(_)));
+    }
+
+    #[test]
+    fn same_reminder_twice_is_one_entry_not_a_duplicate() {
+        let (twin, mut store) = twin_and_store();
+        let gate = ToolGate::owner("desktop");
+        let device = DeviceId("desktop".into());
+        create_reminder(&twin, &mut store, &device, &gate, "Water the plants", 12345).unwrap();
+        create_reminder(&twin, &mut store, &device, &gate, "Water the plants", 12345).unwrap();
+        assert_eq!(list_reminders(&store, &gate).len(), 1);
+    }
+
+    #[test]
+    fn memory_search_finds_summaries_and_quotes_them() {
+        let (twin, mut store) = twin_and_store();
+        let gate = ToolGate::owner("desktop");
+        // Seed a turn summary through the real summariser path.
+        let mut summariser = crate::summarise::TurnSummariser::new(
+            &twin,
+            &mut store,
+            DeviceId("desktop".into()),
+            false,
+            TrustLevel::Paired,
+        );
+        summariser
+            .record("turn-1", "My favourite colour is blue.", "Noted, blue.")
+            .unwrap();
+        drop(summariser);
+        let hits = search_twin_memory(&store, &gate, "favourite colour", 5).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert!(hits[0].key.contains("turn.summary"));
+        assert!(hits[0].snippet.contains("favourite colour"));
+        // Nothing matching: an empty list, not an error.
+        assert!(search_twin_memory(&store, &gate, "quantum sailing", 5)
+            .unwrap()
+            .is_empty());
+    }
+
+    #[test]
+    fn memory_search_hides_private_entries_from_untrusted_callers() {
+        let (twin, mut store) = twin_and_store();
+        let owner = ToolGate::owner("desktop");
+        let stranger = ToolGate::new(DeviceId("stranger".into()), TrustLevel::Untrusted);
+        let device = DeviceId("desktop".into());
+        create_reminder(
+            &twin,
+            &mut store,
+            &device,
+            &owner,
+            "Secret plan",
+            now_secs() + 60,
+        )
+        .unwrap();
+        assert_eq!(list_reminders(&store, &stranger).len(), 0);
+        assert!(search_twin_memory(&store, &stranger, "Secret plan", 5)
+            .unwrap()
+            .is_empty());
+        assert_eq!(
+            search_twin_memory(&store, &owner, "Secret plan", 5)
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn private_work_never_routes_to_untrusted_device() {
+        let devices = paired_devices();
+        let decision = route_work(
+            &devices,
+            "summarise this",
+            Sensitivity::Private,
+            WorkloadKind::Model,
+        )
+        .unwrap();
+        assert_eq!(decision.device.0, "desktop");
+        assert!(decision
+            .reason
+            .contains("Private work stays on paired devices"));
+        // Only untrusted devices: no eligible device, honest error.
+        let only_stranger = vec![dev("stranger", 64, TrustLevel::Untrusted)];
+        let err = route_work(
+            &only_stranger,
+            "summarise this",
+            Sensitivity::Private,
+            WorkloadKind::Model,
+        )
+        .unwrap_err();
+        assert!(matches!(err, ToolError::NoDevice(_)));
+        // The same work, public, may use the stranger.
+        let decision = route_work(
+            &only_stranger,
+            "summarise this",
+            Sensitivity::Public,
+            WorkloadKind::Model,
+        )
+        .unwrap();
+        assert_eq!(decision.device.0, "stranger");
+    }
+
+    #[test]
+    fn routing_empty_description_is_refused() {
+        let devices = paired_devices();
+        assert!(matches!(
+            route_work(
+                &devices,
+                "   ",
+                Sensitivity::Private,
+                WorkloadKind::Background
+            ),
+            Err(ToolError::InvalidInput(_))
+        ));
+    }
+
+    #[test]
+    fn due_summary_is_empty_when_nothing_due() {
+        let persona = Persona::default();
+        assert!(due_reminders_summary(&[], &persona).is_empty());
+        let due = vec![Reminder {
+            id: "1".to_string(),
+            text: "Water the plants".to_string(),
+            due_secs: 1,
+            created_secs: 0,
+            done: false,
+        }];
+        let summary = due_reminders_summary(&due, &persona);
+        assert!(summary.contains("Water the plants"));
     }
 }
 ```
@@ -7261,6 +10377,1366 @@ mod tests {
 }
 ```
 
+## `acm-node/src/bin/acm-setup.rs`
+
+```rust
+//! `acm-setup` — first-run setup for ACM-twin (v0.1.0).
+//!
+//! One command that turns a fresh machine into a Twin machine:
+//!
+//! 1. Generates a Twin — a long-term Ed25519 identity
+//!    ([`TwinIdentity::generate`]).
+//! 2. Stores the keys in the OS keychain via `acm-twin::keychain`
+//!    (macOS Keychain, Windows Credential Manager, Linux Secret
+//!    Service). Where no keychain exists — headless Linux, for
+//!    example — it uses the encrypted-file fallback instead
+//!    (Argon2id + XChaCha20-Poly1305 over a [`TwinExport`],
+//!    protected by a passphrase the user chooses). The backend
+//!    actually used is recorded in the setup state, so `status`
+//!    can say which one it was.
+//! 3. Signs and saves the Twin's manifest (`twin-manifest.json`)
+//!    and a small state file (`setup.json`) in the ACM data
+//!    directory. The state file holds the Twin id and the backend
+//!    — never a private key.
+//! 4. Walks the user through pairing a second device, using the
+//!    existing pairing-code flow ([`PairingSession`]): a fresh
+//!    6-digit code, a confirm step, and a signed-handshake check
+//!    proving this Twin's key can answer a challenge. That is a
+//!    local rehearsal of the code + handshake — the real
+//!    two-device pairing still happens over iroh with
+//!    `node listen` / `node send`, and `pair` prints the exact
+//!    commands for it.
+//!
+//! Safe to re-run: if a Twin is already set up in the data
+//! directory, `run` says so and changes nothing — keys are never
+//! overwritten silently. If the state file exists but the keys
+//! cannot be loaded, setup refuses and explains why instead of
+//! creating a second Twin on top of the first.
+//!
+//! Usage:
+//! ```text
+//! acm-setup [--data-dir PATH] [--yes] [--name NAME] [run|status|pair]
+//! acm-setup --export-node-key PATH run
+//! ```
+//!
+//! - `run` (default): interactive first-run setup.
+//! - `status`: show the Twin id, backend, and manifest check.
+//! - `pair`: pairing walkthrough (code + handshake rehearsal,
+//!   then the real two-device commands).
+//!
+//! Flags:
+//! - `--data-dir PATH`: use this directory instead of the
+//!   platform data directory (`$ACM_TWIN_HOME` also works).
+//! - `--yes`: non-interactive; defaults are accepted, and the
+//!   fallback passphrase comes from `$ACM_SETUP_PASSPHRASE`
+//!   (required when no keychain is available).
+//! - `--name NAME`: display name for the Twin profile
+//!   (default `Alex`).
+//! - `--export-node-key PATH`: also write the 64-byte `twin.key`
+//!   file the `node` binary reads, mode 0600. This is an interim
+//!   bridge only: `node` in v0.1.0 reads its key from that file
+//!   and cannot read the keychain yet, so without the export the
+//!   node runs under a different Twin. The file holds private
+//!   keys in the clear — keep it on this machine, never share
+//!   it — and a future release removes the need for it once the
+//!   node loads its keys from the keychain.
+//!
+//! Data directory (no `--data-dir` / `$ACM_TWIN_HOME`):
+//! - Linux: `$XDG_DATA_HOME/acm-twin`, else
+//!   `~/.local/share/acm-twin`
+//! - macOS: `~/Library/Application Support/acm-twin`
+//! - Windows: `%LOCALAPPDATA%\acm-twin`
+//!
+//! No cloud anywhere in this flow: keys stay on this machine,
+//! in the keychain or an encrypted file. No model is downloaded.
+//! No face-recognition code, templates or embeddings exist here
+//! — biometric unlock stays OS-gated only (see
+//! `acm-twin::keychain::BiometricGate`).
+
+use std::env;
+use std::fs::{self, OpenOptions};
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use acm_core::{DeviceId, TrustLevel};
+use acm_net::PairingSession;
+use acm_twin::keychain::{
+    detect_backend, load_recovery_key, load_twin_key, load_twin_keys_file, store_recovery_key,
+    store_twin_key, store_twin_keys_file, StorageBackend,
+};
+use acm_twin::{
+    PairedDevice, TwinContext, TwinError, TwinExport, TwinIdentity, TwinManifest, TwinProfile,
+};
+use serde::{Deserialize, Serialize};
+
+/// Keychain service name: groups this app's entries in the
+/// platform credential store.
+const SERVICE: &str = "acm-twin";
+
+const STATE_FILE: &str = "setup.json";
+const MANIFEST_FILE: &str = "twin-manifest.json";
+const FALLBACK_FILE: &str = "twin-keys.acm";
+
+/// Minimum passphrase length for the encrypted-file fallback.
+/// The export module enforces nothing itself; this is setup's
+/// own rule, so a one-character passphrase cannot silently
+/// protect a Twin.
+const MIN_PASSPHRASE_LEN: usize = 8;
+
+/// A Twin is already set up in this data directory.
+const ALREADY_SETUP_HINT: &str =
+    "run `acm-setup status` to see it, or use a fresh --data-dir for a second Twin";
+
+fn now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// Errors from setup. Messages never carry key material.
+#[derive(Debug)]
+enum SetupError {
+    /// A Twin already exists here; setup will not overwrite it.
+    AlreadySetup(String),
+    /// No Twin has been set up in this data directory yet.
+    NoSetup,
+    /// The state file exists but cannot be read as setup state.
+    StateCorrupt(String),
+    /// The state says a Twin exists, but its keys cannot be loaded.
+    KeysMissing(String),
+    PassphraseTooShort,
+    PassphraseMismatch,
+    PairingFailed(String),
+    Io(io::Error),
+    Json(serde_json::Error),
+    Keychain(acm_twin::keychain::KeychainError),
+    Twin(TwinError),
+}
+
+impl std::fmt::Display for SetupError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            SetupError::AlreadySetup(msg) => write!(f, "a Twin is already set up here: {msg}"),
+            SetupError::NoSetup => write!(
+                f,
+                "no Twin is set up in this data directory yet — run `acm-setup` first"
+            ),
+            SetupError::StateCorrupt(msg) => write!(f, "setup state is unreadable: {msg}"),
+            SetupError::KeysMissing(msg) => write!(f, "Twin keys could not be loaded: {msg}"),
+            SetupError::PassphraseTooShort => write!(
+                f,
+                "passphrase is too short: at least {MIN_PASSPHRASE_LEN} characters"
+            ),
+            SetupError::PassphraseMismatch => {
+                write!(f, "passphrases did not match — try again")
+            }
+            SetupError::PairingFailed(msg) => write!(f, "pairing walkthrough failed: {msg}"),
+            SetupError::Io(e) => write!(f, "I/O error: {e}"),
+            SetupError::Json(e) => write!(f, "bad JSON: {e}"),
+            SetupError::Keychain(e) => write!(f, "key storage failed: {e}"),
+            SetupError::Twin(e) => write!(f, "Twin error: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for SetupError {}
+
+impl From<io::Error> for SetupError {
+    fn from(e: io::Error) -> Self {
+        SetupError::Io(e)
+    }
+}
+
+impl From<serde_json::Error> for SetupError {
+    fn from(e: serde_json::Error) -> Self {
+        SetupError::Json(e)
+    }
+}
+
+impl From<acm_twin::keychain::KeychainError> for SetupError {
+    fn from(e: acm_twin::keychain::KeychainError) -> Self {
+        SetupError::Keychain(e)
+    }
+}
+
+impl From<TwinError> for SetupError {
+    fn from(e: TwinError) -> Self {
+        SetupError::Twin(e)
+    }
+}
+
+/// What `run` recorded about this machine's Twin. Holds no keys.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+struct SetupState {
+    version: u32,
+    twin_id: String,
+    /// `"keychain"` or `"encrypted-file"`.
+    backend: String,
+    profile_name: String,
+    created_at_unix: u64,
+    manifest_file: String,
+    fallback_file: Option<String>,
+}
+
+impl SetupState {
+    fn backend(&self) -> StorageBackend {
+        if self.backend == "keychain" {
+            StorageBackend::Keychain
+        } else {
+            StorageBackend::EncryptedFile
+        }
+    }
+}
+
+fn backend_name(backend: StorageBackend) -> &'static str {
+    match backend {
+        StorageBackend::Keychain => "keychain",
+        StorageBackend::EncryptedFile => "encrypted-file",
+    }
+}
+
+// ── Data directory ────────────────────────────────────────────────
+
+/// The ACM data directory: an explicit override, else
+/// `$ACM_TWIN_HOME`, else the platform data directory.
+fn resolve_data_dir(cli_override: Option<&Path>) -> Result<PathBuf, SetupError> {
+    if let Some(p) = cli_override {
+        return Ok(p.to_path_buf());
+    }
+    if let Ok(p) = env::var("ACM_TWIN_HOME") {
+        if !p.trim().is_empty() {
+            return Ok(PathBuf::from(p));
+        }
+    }
+    #[cfg(windows)]
+    {
+        if let Ok(p) = env::var("LOCALAPPDATA") {
+            if !p.is_empty() {
+                return Ok(PathBuf::from(p).join("acm-twin"));
+            }
+        }
+        if let Ok(p) = env::var("APPDATA") {
+            if !p.is_empty() {
+                return Ok(PathBuf::from(p).join("acm-twin"));
+            }
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(home) = env::var("HOME") {
+            return Ok(PathBuf::from(home)
+                .join("Library")
+                .join("Application Support")
+                .join("acm-twin"));
+        }
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        if let Ok(p) = env::var("XDG_DATA_HOME") {
+            if !p.trim().is_empty() {
+                return Ok(PathBuf::from(p).join("acm-twin"));
+            }
+        }
+        if let Ok(home) = env::var("HOME") {
+            return Ok(PathBuf::from(home)
+                .join(".local")
+                .join("share")
+                .join("acm-twin"));
+        }
+    }
+    Err(SetupError::KeysMissing(
+        "cannot find a home directory for ACM-twin data — set --data-dir or $ACM_TWIN_HOME"
+            .to_string(),
+    ))
+}
+
+// ── Passphrase prompting ──────────────────────────────────────────
+
+/// Read one line from stdin, without echoing it, on Unix.
+/// Falls back to a plain (echoing) read when stdin is not a
+/// terminal — for example when piped — and on non-Unix systems,
+/// where it prints a warning first.
+fn read_passphrase(prompt: &str) -> Result<String, SetupError> {
+    print!("{prompt}");
+    let _ = io::stdout().flush();
+    #[cfg(unix)]
+    {
+        let line = read_line_no_echo()?;
+        println!();
+        Ok(line.trim_end_matches(['\r', '\n']).to_string())
+    }
+    #[cfg(not(unix))]
+    {
+        eprintln!("(note: your passphrase will be visible while you type it on this platform)");
+        let mut line = String::new();
+        io::stdin().read_line(&mut line)?;
+        Ok(line.trim_end_matches(['\r', '\n']).to_string())
+    }
+}
+
+#[cfg(unix)]
+fn read_line_no_echo() -> Result<String, SetupError> {
+    use std::os::unix::io::AsRawFd;
+    let fd = io::stdin().as_raw_fd();
+    // SAFETY: tcgetattr/tcsetattr on stdin's fd with a valid
+    // termios struct; the original settings are restored before
+    // this function returns, on every path.
+    unsafe {
+        let mut old: libc::termios = std::mem::zeroed();
+        if libc::tcgetattr(fd, &mut old) != 0 {
+            // Not a terminal (piped input, for example): plain read.
+            let mut line = String::new();
+            io::stdin().read_line(&mut line)?;
+            return Ok(line);
+        }
+        let mut new = old;
+        new.c_lflag &= !libc::ECHO;
+        libc::tcsetattr(fd, libc::TCSANOW, &new);
+        let mut line = String::new();
+        let result = io::stdin().read_line(&mut line);
+        libc::tcsetattr(fd, libc::TCSANOW, &old);
+        result?;
+        Ok(line)
+    }
+}
+
+/// Ask for a passphrase twice and check they match and are long
+/// enough. Used only for the encrypted-file fallback.
+fn prompt_new_passphrase() -> Result<String, SetupError> {
+    let first =
+        read_passphrase("Choose a passphrase to protect your Twin keys (at least 8 characters): ")?;
+    if first.len() < MIN_PASSPHRASE_LEN {
+        return Err(SetupError::PassphraseTooShort);
+    }
+    let second = read_passphrase("Type the passphrase again to confirm: ")?;
+    if first != second {
+        return Err(SetupError::PassphraseMismatch);
+    }
+    Ok(first)
+}
+
+/// The fallback passphrase for non-interactive runs, from the
+/// environment. Deliberately not a CLI flag: a passphrase on a
+/// command line ends up in shell history and process listings.
+fn env_passphrase() -> Option<String> {
+    env::var("ACM_SETUP_PASSPHRASE")
+        .ok()
+        .filter(|p| !p.is_empty())
+}
+
+/// Whether the encrypted-file fallback is forced even when a
+/// keychain exists. Escape hatch for headless servers whose
+/// keychain exists but is unusable unattended.
+fn force_file_fallback() -> bool {
+    env::var("ACM_SETUP_FORCE_FILE")
+        .map(|v| v == "1")
+        .unwrap_or(false)
+}
+
+fn prompt_line(prompt: &str) -> Result<String, SetupError> {
+    print!("{prompt}");
+    let _ = io::stdout().flush();
+    let mut line = String::new();
+    io::stdin().read_line(&mut line)?;
+    Ok(line.trim().to_string())
+}
+
+// ── Setup state ───────────────────────────────────────────────────
+
+fn state_path(dir: &Path) -> PathBuf {
+    dir.join(STATE_FILE)
+}
+
+fn manifest_path(dir: &Path) -> PathBuf {
+    dir.join(MANIFEST_FILE)
+}
+
+fn fallback_path(dir: &Path) -> PathBuf {
+    dir.join(FALLBACK_FILE)
+}
+
+/// Load the setup state, if this data directory has one.
+/// `Ok(None)` means "never set up". A present-but-unreadable
+/// file is an error, never silently treated as "not set up" —
+/// that is what would let a second Twin overwrite the first.
+fn load_state(dir: &Path) -> Result<Option<SetupState>, SetupError> {
+    let path = state_path(dir);
+    if !path.exists() {
+        return Ok(None);
+    }
+    let text = fs::read_to_string(&path)
+        .map_err(|e| SetupError::StateCorrupt(format!("cannot read {}: {e}", path.display())))?;
+    let state: SetupState = serde_json::from_str(&text).map_err(|e| {
+        SetupError::StateCorrupt(format!("{} is not valid setup state: {e}", path.display()))
+    })?;
+    if state.version != 1 {
+        return Err(SetupError::StateCorrupt(format!(
+            "{} has unsupported setup version {}",
+            path.display(),
+            state.version
+        )));
+    }
+    Ok(Some(state))
+}
+
+/// Write the state file, refusing to clobber an existing one.
+/// Callers check for an existing Twin first; this is the second
+/// line of defence against overwriting.
+fn save_state(dir: &Path, state: &SetupState) -> Result<(), SetupError> {
+    let path = state_path(dir);
+    let json = serde_json::to_string_pretty(state)?;
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&path)
+        .map_err(|e| {
+            SetupError::Io(io::Error::new(
+                e.kind(),
+                format!("cannot create {}: {e}", path.display()),
+            ))
+        })?;
+    file.write_all(json.as_bytes())?;
+    Ok(())
+}
+
+/// The device label recorded in the manifest: the machine's
+/// hostname when one is known, else a generic label. This is a
+/// label, not an identity — the Twin id is the key.
+fn this_device_label() -> String {
+    env::var("HOSTNAME")
+        .or_else(|_| env::var("COMPUTERNAME"))
+        .ok()
+        .filter(|h| !h.trim().is_empty())
+        .unwrap_or_else(|| "this-device".to_string())
+}
+
+// ── Storing and loading a Twin ────────────────────────────────────
+
+/// Which backend will hold the keys: the OS keychain when one
+/// is available, else the encrypted-file fallback — unless the
+/// operator forced the file fallback (see `force_file_fallback`).
+fn pick_backend() -> StorageBackend {
+    if force_file_fallback() {
+        StorageBackend::EncryptedFile
+    } else {
+        detect_backend()
+    }
+}
+
+/// Store a Twin's keys under `backend`, and write its signed
+/// manifest next to the state. Returns the manifest, for the
+/// caller to keep or print. The fallback file is refused if one
+/// already exists — storing must never silently replace keys.
+fn store_twin(
+    dir: &Path,
+    twin: &TwinIdentity,
+    profile_name: &str,
+    backend: StorageBackend,
+    passphrase: Option<&str>,
+) -> Result<TwinManifest, SetupError> {
+    let manifest = twin.sign_manifest(
+        TwinProfile::new(profile_name),
+        TwinContext::new(),
+        vec![PairedDevice::new(
+            DeviceId(this_device_label()),
+            TrustLevel::Paired,
+            &this_device_label(),
+        )],
+    )?;
+    match backend {
+        StorageBackend::Keychain => {
+            store_twin_key(SERVICE, &twin.twin_id(), &twin.signing_private_key_bytes())?;
+            store_recovery_key(SERVICE, &twin.twin_id(), &twin.recovery_private_key_bytes())?;
+        }
+        StorageBackend::EncryptedFile => {
+            let passphrase = passphrase.ok_or_else(|| {
+                SetupError::KeysMissing(
+                    "no passphrase supplied for the encrypted-file fallback — \
+                     set $ACM_SETUP_PASSPHRASE or run interactively"
+                        .to_string(),
+                )
+            })?;
+            let path = fallback_path(dir);
+            if path.exists() {
+                return Err(SetupError::AlreadySetup(format!(
+                    "key file {} already exists; {ALREADY_SETUP_HINT}",
+                    path.display()
+                )));
+            }
+            let export = TwinExport {
+                signing_private_key: twin.signing_private_key_bytes(),
+                recovery_private_key: twin.recovery_private_key_bytes(),
+                manifest: manifest.clone(),
+            };
+            store_twin_keys_file(&path, passphrase, &export)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
+            }
+        }
+    }
+    let manifest_json = serde_json::to_string_pretty(&manifest)?;
+    fs::write(manifest_path(dir), manifest_json)?;
+    Ok(manifest)
+}
+
+/// Load the Twin recorded in `state`, if its keys are still
+/// there. `Ok(None)` means "no setup state at all".
+/// Fails — rather than returning a different Twin — when the
+/// state exists but the keys cannot be loaded.
+fn load_existing_twin(
+    dir: &Path,
+    passphrase: Option<&str>,
+) -> Result<Option<TwinIdentity>, SetupError> {
+    let Some(state) = load_state(dir)? else {
+        return Ok(None);
+    };
+    let twin_id = &state.twin_id;
+    let twin = match state.backend() {
+        StorageBackend::Keychain => {
+            let signing =
+                load_twin_key(SERVICE, &acm_twin::TwinId(twin_id.clone())).map_err(|e| {
+                    SetupError::KeysMissing(format!(
+                        "keychain has no signing key for Twin {twin_id}: {e}"
+                    ))
+                })?;
+            let recovery =
+                load_recovery_key(SERVICE, &acm_twin::TwinId(twin_id.clone())).map_err(|e| {
+                    SetupError::KeysMissing(format!(
+                        "keychain has no recovery key for Twin {twin_id}: {e}"
+                    ))
+                })?;
+            TwinIdentity::from_private_keys(&signing, &recovery)?
+        }
+        StorageBackend::EncryptedFile => {
+            let passphrase = passphrase.ok_or_else(|| {
+                SetupError::KeysMissing(
+                    "this Twin's keys are in the encrypted-file fallback — \
+                     supply its passphrase with $ACM_SETUP_PASSPHRASE or run interactively"
+                        .to_string(),
+                )
+            })?;
+            let export = load_twin_keys_file(&fallback_path(dir), passphrase)
+                .map_err(|e| SetupError::KeysMissing(format!("cannot unlock the key file: {e}")))?;
+            TwinIdentity::from_private_keys(
+                &export.signing_private_key,
+                &export.recovery_private_key,
+            )?
+        }
+    };
+    if twin.twin_id().0 != *twin_id {
+        return Err(SetupError::KeysMissing(format!(
+            "stored keys do not match the Twin id in {} — refusing to continue",
+            state_path(dir).display()
+        )));
+    }
+    Ok(Some(twin))
+}
+
+/// Create a Twin in `dir` and store it. Refuses when a Twin is
+/// already set up here — re-running setup must never replace
+/// keys. `passphrase` is required only for the encrypted-file
+/// fallback; it is ignored when the keychain is used.
+fn create_twin(
+    dir: &Path,
+    profile_name: &str,
+    passphrase: Option<&str>,
+) -> Result<SetupState, SetupError> {
+    create_twin_with_backend(dir, profile_name, passphrase, pick_backend())
+}
+
+/// Create a Twin in `dir` and store it, under an explicit
+/// backend. `create_twin` picks the backend from the machine;
+/// tests call this directly so they never depend on whether a
+/// keychain happens to exist on the test machine.
+fn create_twin_with_backend(
+    dir: &Path,
+    profile_name: &str,
+    passphrase: Option<&str>,
+    backend: StorageBackend,
+) -> Result<SetupState, SetupError> {
+    fs::create_dir_all(dir)?;
+    if let Some(existing) = load_state(dir)? {
+        return Err(SetupError::AlreadySetup(format!(
+            "Twin {} ({}) is already set up in {}; {ALREADY_SETUP_HINT}",
+            existing.twin_id,
+            backend_name(existing.backend()),
+            dir.display()
+        )));
+    }
+    if fallback_path(dir).exists() {
+        return Err(SetupError::AlreadySetup(format!(
+            "key file {} exists with no setup state; {ALREADY_SETUP_HINT}",
+            fallback_path(dir).display()
+        )));
+    }
+    let twin = TwinIdentity::generate();
+    store_twin(dir, &twin, profile_name, backend, passphrase)?;
+    let state = SetupState {
+        version: 1,
+        twin_id: twin.twin_id().0.clone(),
+        backend: backend_name(backend).to_string(),
+        profile_name: profile_name.to_string(),
+        created_at_unix: now_secs(),
+        manifest_file: MANIFEST_FILE.to_string(),
+        fallback_file: match backend {
+            StorageBackend::Keychain => None,
+            StorageBackend::EncryptedFile => Some(FALLBACK_FILE.to_string()),
+        },
+    };
+    save_state(dir, &state)?;
+    Ok(state)
+}
+
+// ── Node key export (interim bridge) ──────────────────────────────
+
+/// Write the 64-byte `twin.key` file the `node` binary reads
+/// (signing seed then recovery seed), mode 0600 on Unix.
+/// Opt-in only: this file holds private keys in the clear, and
+/// exists solely because `node` v0.1.0 cannot read the keychain
+/// yet. Callers must print the warning in `export_node_key`.
+fn export_node_key(twin: &TwinIdentity, path: &Path) -> Result<(), SetupError> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)?;
+        }
+    }
+    let mut bytes = Vec::with_capacity(64);
+    bytes.extend_from_slice(&twin.signing_private_key_bytes());
+    bytes.extend_from_slice(&twin.recovery_private_key_bytes());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(path)
+            .map_err(|e| {
+                SetupError::Io(io::Error::new(
+                    e.kind(),
+                    format!("cannot create {}: {e}", path.display()),
+                ))
+            })?;
+        file.write_all(&bytes)?;
+    }
+    #[cfg(not(unix))]
+    {
+        if path.exists() {
+            return Err(SetupError::AlreadySetup(format!(
+                "{} already exists — will not overwrite it",
+                path.display()
+            )));
+        }
+        fs::write(path, &bytes)?;
+    }
+    Ok(())
+}
+
+/// The warning printed whenever a node key file is written.
+/// The file holds private keys in the clear; the user must know
+/// that, and that the export is an interim bridge until the
+/// node loads its keys from the keychain.
+fn print_node_key_warning(path: &Path) {
+    println!();
+    println!("  Wrote node key file: {}", path.display());
+    println!("  WARNING: that file holds private keys in the clear. It exists only so");
+    println!("  the `node` binary (v0.1.0) can use this same Twin — the node cannot read");
+    println!("  the keychain yet. Keep it on this machine, never share it, and run the");
+    println!(
+        "  node with ACM_TWIN_KEY={} if it is not ./twin.key.",
+        path.display()
+    );
+}
+
+// ── Pairing rehearsal ─────────────────────────────────────────────
+
+/// The signed-handshake half of pairing, run against this
+/// Twin's own key: sign a fresh nonce the way a sender would,
+/// then verify it the way a listener would. Proves the stored
+/// Twin key can answer a pairing challenge.
+fn verify_twin_handshake(twin: &TwinIdentity) -> Result<(), SetupError> {
+    use acm_core::{fresh_nonce, SignedHandshake};
+    let nonce = fresh_nonce();
+    let handshake = SignedHandshake {
+        device_id: DeviceId(twin.twin_id().0.clone()),
+        public_key: twin.public_key_bytes(),
+        nonce,
+        signature: twin.sign_bytes(&nonce),
+    };
+    PairingSession::verify_handshake(&handshake)
+        .map_err(|e| SetupError::PairingFailed(format!("own handshake did not verify: {e}")))?;
+    // And a handshake for a different key must NOT verify under
+    // this Twin's id — the negative half of the same check.
+    let other = TwinIdentity::generate();
+    let tampered = SignedHandshake {
+        device_id: DeviceId(twin.twin_id().0.clone()),
+        public_key: other.public_key_bytes(),
+        nonce,
+        signature: other.sign_bytes(&nonce),
+    };
+    if PairingSession::verify_handshake(&tampered).is_ok() {
+        return Err(SetupError::PairingFailed(
+            "a handshake for a different key verified — this must never happen".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+// ── Commands ──────────────────────────────────────────────────────
+
+struct Options {
+    data_dir: Option<PathBuf>,
+    yes: bool,
+    name: Option<String>,
+    export_node_key: Option<PathBuf>,
+    command: Command,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Command {
+    Run,
+    Status,
+    Pair,
+}
+
+fn usage() -> ! {
+    eprintln!("usage:");
+    eprintln!("  acm-setup [--data-dir PATH] [--yes] [--name NAME] [run|status|pair]");
+    eprintln!("  acm-setup --export-node-key PATH run");
+    eprintln!();
+    eprintln!(
+        "  run     first-run setup: create a Twin, store its keys, pair a second device (default)"
+    );
+    eprintln!("  status  show this machine's Twin, backend, and manifest check");
+    eprintln!("  pair    pairing walkthrough: 6-digit code + signed-handshake rehearsal");
+    eprintln!();
+    eprintln!("Data directory: --data-dir, else $ACM_TWIN_HOME, else the platform data directory.");
+    eprintln!("Fallback passphrase (non-interactive): $ACM_SETUP_PASSPHRASE.");
+    std::process::exit(2);
+}
+
+fn parse_args(args: &[String]) -> Options {
+    let mut opts = Options {
+        data_dir: None,
+        yes: false,
+        name: None,
+        export_node_key: None,
+        command: Command::Run,
+    };
+    let mut i = 0;
+    while i < args.len() {
+        let arg = &args[i];
+        match arg.as_str() {
+            "-h" | "--help" => {
+                println!(
+                    "acm-setup — first-run setup for ACM-twin (v{})",
+                    env!("CARGO_PKG_VERSION")
+                );
+                println!();
+                println!("Creates this machine's Twin (Ed25519 identity), stores its keys in the");
+                println!("OS keychain (or an encrypted file where no keychain exists), and walks");
+                println!("you through pairing a second device. Safe to re-run: an existing Twin");
+                println!("is never overwritten.");
+                println!();
+                println!("usage:");
+                println!("  acm-setup [--data-dir PATH] [--yes] [--name NAME] [run|status|pair]");
+                println!("  acm-setup --export-node-key PATH run");
+                std::process::exit(0);
+            }
+            "-V" | "--version" => {
+                println!("acm-setup {}", env!("CARGO_PKG_VERSION"));
+                std::process::exit(0);
+            }
+            "--yes" => opts.yes = true,
+            "--data-dir" => {
+                i += 1;
+                opts.data_dir = Some(PathBuf::from(args.get(i).unwrap_or_else(|| usage())));
+            }
+            "--name" => {
+                i += 1;
+                opts.name = Some(args.get(i).unwrap_or_else(|| usage()).clone());
+            }
+            "--export-node-key" => {
+                i += 1;
+                opts.export_node_key = Some(PathBuf::from(args.get(i).unwrap_or_else(|| usage())));
+            }
+            "run" => opts.command = Command::Run,
+            "status" => opts.command = Command::Status,
+            "pair" => opts.command = Command::Pair,
+            _ if arg.starts_with("--data-dir=") => {
+                opts.data_dir = Some(PathBuf::from(&arg["--data-dir=".len()..]));
+            }
+            _ if arg.starts_with("--name=") => {
+                opts.name = Some(arg["--name=".len()..].to_string());
+            }
+            _ if arg.starts_with("--export-node-key=") => {
+                opts.export_node_key = Some(PathBuf::from(&arg["--export-node-key=".len()..]));
+            }
+            _ => usage(),
+        }
+        i += 1;
+    }
+    opts
+}
+
+/// The passphrase for the encrypted-file fallback in this run:
+/// interactive prompt, or the environment in non-interactive mode.
+fn fallback_passphrase(opts: &Options) -> Result<String, SetupError> {
+    if opts.yes {
+        return env_passphrase().ok_or_else(|| {
+            SetupError::KeysMissing(
+                "no keychain is available and --yes was given, but $ACM_SETUP_PASSPHRASE is not set"
+                    .to_string(),
+            )
+        });
+    }
+    prompt_new_passphrase()
+}
+
+/// Load the Twin for `status` / `pair`, prompting for the
+/// fallback passphrase when one is needed.
+fn load_twin_for_command(dir: &Path, opts: &Options) -> Result<TwinIdentity, SetupError> {
+    let state = load_state(dir)?.ok_or(SetupError::NoSetup)?;
+    let passphrase = match state.backend() {
+        StorageBackend::Keychain => None,
+        StorageBackend::EncryptedFile => {
+            if opts.yes {
+                Some(env_passphrase().ok_or_else(|| {
+                    SetupError::KeysMissing(
+                        "this Twin's keys are in the encrypted-file fallback — \
+                         set $ACM_SETUP_PASSPHRASE to unlock them"
+                            .to_string(),
+                    )
+                })?)
+            } else {
+                Some(read_passphrase("Passphrase for your Twin keys: ")?)
+            }
+        }
+    };
+    load_existing_twin(dir, passphrase.as_deref())?.ok_or(SetupError::NoSetup)
+}
+
+fn print_two_device_instructions() {
+    println!();
+    println!("Pairing a second device for real (needs a second real machine):");
+    println!("  1. On THIS device, start listening:");
+    println!("       node listen");
+    println!("     It prints an endpoint id and an address — keep them.");
+    println!("  2. On the SECOND device, install ACM-twin and run `acm-setup` there.");
+    println!("     Every device has its own Twin; pairing is what trusts them to each other.");
+    println!("  3. On the second device, send a task:");
+    println!("       node send <endpoint-id> <socket-addr> <task words...>");
+    println!("     When it asks, type the 6-digit code shown on THIS device's screen.");
+    println!("     Both sides must confirm the same code within 60 seconds.");
+    println!("  The listener only runs the task after the code matches AND the sender");
+    println!("  proves it holds its Twin key with a signed handshake.");
+}
+
+fn run_setup(opts: &Options) -> Result<(), SetupError> {
+    let dir = resolve_data_dir(opts.data_dir.as_deref())?;
+    fs::create_dir_all(&dir)?;
+
+    // Re-run safety: an existing Twin ends the run here, with
+    // nothing changed. A state file whose keys cannot be loaded
+    // is an error, not an invitation to start over on top of it.
+    if load_state(&dir)?.is_some() {
+        let twin = load_twin_for_command(&dir, opts)?;
+        let state = load_state(&dir)?.expect("state was just loaded");
+        println!("This machine already has a Twin — nothing was changed.");
+        println!("  Twin id: {}", twin.twin_id().0);
+        println!("  backend: {}", backend_name(state.backend()));
+        println!("  data directory: {}", dir.display());
+        println!("  {ALREADY_SETUP_HINT}.");
+        // The export flag still applies on a re-run: the user may
+        // have set the Twin up first and decided to bridge to the
+        // node afterwards. It writes only the key file, and never
+        // touches the stored Twin.
+        if let Some(path) = &opts.export_node_key {
+            export_node_key(&twin, path)?;
+            print_node_key_warning(path);
+        }
+        return Ok(());
+    }
+
+    let name = match &opts.name {
+        Some(n) if !n.trim().is_empty() => n.trim().to_string(),
+        _ if opts.yes => "Alex".to_string(),
+        _ => {
+            let answer = prompt_line("Display name for your Twin [Alex]: ")?;
+            if answer.is_empty() {
+                "Alex".to_string()
+            } else {
+                answer
+            }
+        }
+    };
+
+    let backend = pick_backend();
+    println!("Setting up your Twin…");
+    match backend {
+        StorageBackend::Keychain => {
+            println!("  key storage: OS keychain (macOS Keychain / Windows Credential Manager / Linux Secret Service)");
+        }
+        StorageBackend::EncryptedFile => {
+            println!("  key storage: encrypted file (no OS keychain was found on this machine)");
+            println!("  The file is protected by a passphrase only you know — lose it and the");
+            println!("  keys cannot be recovered. Keep it somewhere safe, never with the file.");
+        }
+    }
+    let passphrase = match backend {
+        StorageBackend::Keychain => None,
+        StorageBackend::EncryptedFile => Some(fallback_passphrase(opts)?),
+    };
+
+    let state = create_twin(&dir, &name, passphrase.as_deref())?;
+    println!();
+    println!("Your Twin is set up.");
+    println!("  Twin id: {}", state.twin_id);
+    println!("  profile name: {}", state.profile_name);
+    println!("  backend: {}", state.backend);
+    println!("  data directory: {}", dir.display());
+    println!("  manifest: {}", manifest_path(&dir).display());
+    if let Some(f) = &state.fallback_file {
+        println!("  encrypted key file: {}", dir.join(f).display());
+    }
+    println!("  Your Twin id is public — it is the hex of your public key.");
+    println!("  Your private keys never left this machine.");
+
+    if let Some(path) = &opts.export_node_key {
+        export_node_key(
+            &load_existing_twin(&dir, passphrase.as_deref())?.expect("Twin was just created"),
+            path,
+        )?;
+        print_node_key_warning(path);
+    } else if !opts.yes {
+        let answer = prompt_line(
+            "Also write a twin.key file so `node` can use this same Twin today? [y/N]: ",
+        )?;
+        if answer.eq_ignore_ascii_case("y") || answer.eq_ignore_ascii_case("yes") {
+            let path_answer = prompt_line("Path for twin.key [twin.key]: ")?;
+            let path = if path_answer.is_empty() {
+                PathBuf::from("twin.key")
+            } else {
+                PathBuf::from(path_answer)
+            };
+            export_node_key(
+                &load_existing_twin(&dir, passphrase.as_deref())?.expect("Twin was just created"),
+                &path,
+            )?;
+            println!("  Wrote node key file: {}", path.display());
+            print_node_key_warning(&path);
+        }
+    }
+
+    if !opts.yes {
+        let answer = prompt_line("Walk through pairing a second device now? [Y/n]: ")?;
+        if !(answer.eq_ignore_ascii_case("n") || answer.eq_ignore_ascii_case("no")) {
+            let twin =
+                load_existing_twin(&dir, passphrase.as_deref())?.expect("Twin was just created");
+            run_pair_rehearsal(&twin)?;
+        } else {
+            println!("  Skipped. Run `acm-setup pair` whenever you are ready.");
+        }
+    } else {
+        println!();
+        println!("Next: run `acm-setup pair` to walk through pairing a second device,");
+        println!("or `node listen` to start this node.");
+    }
+    Ok(())
+}
+
+fn run_status(opts: &Options) -> Result<(), SetupError> {
+    let dir = resolve_data_dir(opts.data_dir.as_deref())?;
+    let state = load_state(&dir)?.ok_or(SetupError::NoSetup)?;
+    println!("Twin: {}", state.twin_id);
+    println!("  profile name: {}", state.profile_name);
+    println!("  backend: {}", state.backend);
+    println!("  created: {} (unix time)", state.created_at_unix);
+    println!("  data directory: {}", dir.display());
+    println!("  manifest: {}", manifest_path(&dir).display());
+    let manifest_text = fs::read_to_string(manifest_path(&dir))
+        .map_err(|e| SetupError::KeysMissing(format!("cannot read the manifest: {e}")))?;
+    let manifest: TwinManifest = serde_json::from_str(&manifest_text)
+        .map_err(|e| SetupError::StateCorrupt(format!("manifest is not valid JSON: {e}")))?;
+    match manifest.verify() {
+        Ok(()) => println!("  manifest signature: OK"),
+        Err(e) => println!("  manifest signature: FAILED ({e})"),
+    }
+    if manifest.twin_id.0 != state.twin_id {
+        println!("  WARNING: manifest Twin id does not match the setup state");
+    }
+    match state.backend() {
+        StorageBackend::Keychain => match load_existing_twin(&dir, None) {
+            Ok(Some(_)) => println!("  keys in keychain: found and loadable"),
+            Ok(None) => println!("  keys in keychain: no setup state (unexpected)"),
+            Err(e) => println!("  keys in keychain: NOT LOADABLE ({e})"),
+        },
+        StorageBackend::EncryptedFile => {
+            let path = fallback_path(&dir);
+            if !path.exists() {
+                println!("  encrypted key file: MISSING ({})", path.display());
+            } else if let Some(passphrase) = env_passphrase() {
+                match load_existing_twin(&dir, Some(&passphrase)) {
+                    Ok(Some(_)) => println!("  keys in encrypted file: unlocked OK"),
+                    Ok(None) => println!("  keys in encrypted file: no setup state (unexpected)"),
+                    Err(e) => println!("  keys in encrypted file: NOT UNLOCKABLE ({e})"),
+                }
+            } else {
+                println!("  encrypted key file: present (set $ACM_SETUP_PASSPHRASE to verify it unlocks)");
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The pairing walkthrough: a fresh 6-digit code the user types
+/// back, then the signed-handshake check, then the real
+/// two-device commands. The code + handshake here are a local
+/// rehearsal — the live pairing runs over iroh in `node`.
+fn run_pair_rehearsal(twin: &TwinIdentity) -> Result<(), SetupError> {
+    println!();
+    println!("Pairing walkthrough — this rehearses the code + handshake the");
+    println!("second device will do, so you know what to expect.");
+    let mut regenerations = 0;
+    let mut attempts = 0;
+    let mut session = PairingSession::start();
+    println!();
+    println!("  Your pairing code is: {}", session.code_display());
+    println!("  (On a real pairing, this code appears on the LISTENER's screen,");
+    println!("   and the sender types it. It expires after 60 seconds.)");
+    loop {
+        let typed = prompt_line("  Type the 6-digit code shown above: ")?;
+        match session.confirm(&typed) {
+            Ok(()) => {
+                println!("  Code confirmed — both sides showed the same code.");
+                break;
+            }
+            Err(e) => {
+                attempts += 1;
+                if e.to_string().contains("expired") {
+                    if regenerations >= 1 {
+                        return Err(SetupError::PairingFailed(
+                            "pairing codes kept expiring — run `acm-setup pair` again when you are ready".to_string(),
+                        ));
+                    }
+                    regenerations += 1;
+                    attempts = 0;
+                    session = PairingSession::start();
+                    println!(
+                        "  That code expired (60 seconds). Fresh code: {}",
+                        session.code_display()
+                    );
+                    continue;
+                }
+                if attempts >= 3 {
+                    return Err(SetupError::PairingFailed(
+                        "wrong code three times — run `acm-setup pair` again for a fresh code"
+                            .to_string(),
+                    ));
+                }
+                println!("  That code did not match — try again (attempt {attempts}/3).");
+            }
+        }
+    }
+    verify_twin_handshake(twin)?;
+    println!("  Signed handshake verified — this Twin's key can answer a pairing challenge.");
+    println!("  (A handshake for a different key was also checked, and correctly rejected.)");
+    print_two_device_instructions();
+    Ok(())
+}
+
+fn run_pair(opts: &Options) -> Result<(), SetupError> {
+    let dir = resolve_data_dir(opts.data_dir.as_deref())?;
+    let twin = load_twin_for_command(&dir, opts)?;
+    println!("Pairing as Twin {}", twin.twin_id().0);
+    run_pair_rehearsal(&twin)
+}
+
+fn main() {
+    let args: Vec<String> = env::args().skip(1).collect();
+    let opts = parse_args(&args);
+    let result = match opts.command {
+        Command::Run => run_setup(&opts),
+        Command::Status => run_status(&opts),
+        Command::Pair => run_pair(&opts),
+    };
+    if let Err(e) = result {
+        eprintln!("acm-setup: {e}");
+        std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use acm_twin::keychain::{load_twin_keys_file, store_twin_keys_file};
+
+    const PASSPHRASE: &str = "correct horse battery staple";
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "acm-setup-test-{tag}-{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn remove_dir(dir: &Path) {
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    /// Create a Twin in a temp dir through the encrypted-file
+    /// fallback — the backend this sandbox has (no keychain) —
+    /// without touching any environment variable.
+    fn create_fallback(dir: &Path) -> SetupState {
+        create_twin_with_backend(dir, "Alex", Some(PASSPHRASE), StorageBackend::EncryptedFile)
+            .unwrap()
+    }
+
+    #[test]
+    fn create_then_rerun_detects_existing_twin() {
+        let dir = temp_dir("rerun");
+        let state = create_fallback(&dir);
+        assert_eq!(state.backend, "encrypted-file");
+        assert_eq!(state.profile_name, "Alex");
+        assert_eq!(state.twin_id.len(), 64);
+        assert!(state_path(&dir).exists());
+        assert!(manifest_path(&dir).exists());
+        assert!(fallback_path(&dir).exists());
+
+        // The manifest on disk verifies and belongs to this Twin.
+        let manifest_text = fs::read_to_string(manifest_path(&dir)).unwrap();
+        let manifest: TwinManifest = serde_json::from_str(&manifest_text).unwrap();
+        assert!(manifest.verify().is_ok());
+        assert_eq!(manifest.twin_id.0, state.twin_id);
+
+        // Re-running setup must refuse, not replace the keys:
+        // the fallback file bytes are identical afterwards.
+        let before = fs::read(fallback_path(&dir)).unwrap();
+        let err = create_twin(&dir, "Alex", Some(PASSPHRASE)).unwrap_err();
+        assert!(matches!(err, SetupError::AlreadySetup(_)));
+        let after = fs::read(fallback_path(&dir)).unwrap();
+        assert_eq!(before, after);
+
+        // The existing Twin still loads with its passphrase.
+        let twin = load_existing_twin(&dir, Some(PASSPHRASE)).unwrap().unwrap();
+        assert_eq!(twin.twin_id().0, state.twin_id);
+        remove_dir(&dir);
+    }
+
+    #[test]
+    fn state_file_never_holds_keys() {
+        let dir = temp_dir("no-keys-in-state");
+        let state = create_fallback(&dir);
+        let twin = load_existing_twin(&dir, Some(PASSPHRASE)).unwrap().unwrap();
+        let signing_hex = acm_twin::identity::hex(&twin.signing_private_key_bytes());
+        let recovery_hex = acm_twin::identity::hex(&twin.recovery_private_key_bytes());
+        for path in [state_path(&dir), manifest_path(&dir)] {
+            let text = fs::read_to_string(&path).unwrap();
+            assert!(
+                !text.contains(&signing_hex),
+                "private key in {}",
+                path.display()
+            );
+            assert!(
+                !text.contains(&recovery_hex),
+                "private key in {}",
+                path.display()
+            );
+        }
+        // The fallback file is encrypted JSON: it must not contain
+        // the Twin id in the clear either.
+        let fallback = fs::read_to_string(fallback_path(&dir)).unwrap();
+        assert!(fallback.contains("argon2id"));
+        assert!(!fallback.contains(&state.twin_id));
+        remove_dir(&dir);
+    }
+
+    #[test]
+    fn wrong_passphrase_and_tamper_fail_then_repair_works() {
+        let dir = temp_dir("break-repair");
+        let state = create_fallback(&dir);
+        // Wrong passphrase: no Twin, no garbled Twin.
+        assert!(matches!(
+            load_existing_twin(&dir, Some("wrong passphrase")),
+            Err(SetupError::KeysMissing(_))
+        ));
+        // Break it: flip a byte in the middle of the file.
+        let backup = fs::read(fallback_path(&dir)).unwrap();
+        let mut broken = backup.clone();
+        let mid = broken.len() / 2;
+        broken[mid] ^= 0x01;
+        fs::write(fallback_path(&dir), &broken).unwrap();
+        assert!(matches!(
+            load_existing_twin(&dir, Some(PASSPHRASE)),
+            Err(SetupError::KeysMissing(_))
+        ));
+        // Repair it: restore the backup, and the same Twin loads.
+        fs::write(fallback_path(&dir), &backup).unwrap();
+        let twin = load_existing_twin(&dir, Some(PASSPHRASE)).unwrap().unwrap();
+        assert_eq!(twin.twin_id().0, state.twin_id);
+        remove_dir(&dir);
+    }
+
+    #[test]
+    fn corrupt_state_is_an_error_not_a_fresh_start() {
+        let dir = temp_dir("corrupt-state");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(state_path(&dir), "this is not json{").unwrap();
+        assert!(matches!(load_state(&dir), Err(SetupError::StateCorrupt(_))));
+        // Setup must not overwrite the corrupt state with a new Twin.
+        assert!(matches!(
+            create_twin(&dir, "Alex", Some(PASSPHRASE)),
+            Err(SetupError::StateCorrupt(_))
+        ));
+        remove_dir(&dir);
+    }
+
+    #[test]
+    fn fallback_file_without_state_refuses() {
+        let dir = temp_dir("orphan-file");
+        let twin = TwinIdentity::generate();
+        let manifest = twin
+            .sign_manifest(TwinProfile::new("Alex"), TwinContext::new(), vec![])
+            .unwrap();
+        let export = TwinExport {
+            signing_private_key: twin.signing_private_key_bytes(),
+            recovery_private_key: twin.recovery_private_key_bytes(),
+            manifest,
+        };
+        store_twin_keys_file(&fallback_path(&dir), PASSPHRASE, &export).unwrap();
+        // A key file with no setup state: setup refuses rather
+        // than silently adopting or overwriting it.
+        assert!(matches!(
+            create_twin(&dir, "Alex", Some(PASSPHRASE)),
+            Err(SetupError::AlreadySetup(_))
+        ));
+        // …and the orphaned file still loads with its passphrase.
+        let restored = load_twin_keys_file(&fallback_path(&dir), PASSPHRASE).unwrap();
+        assert_eq!(restored.manifest.twin_id, twin.twin_id());
+        remove_dir(&dir);
+    }
+
+    #[test]
+    fn fallback_without_passphrase_refuses() {
+        let dir = temp_dir("no-passphrase");
+        assert!(matches!(
+            create_twin_with_backend(&dir, "Alex", None, StorageBackend::EncryptedFile),
+            Err(SetupError::KeysMissing(_))
+        ));
+        remove_dir(&dir);
+    }
+
+    #[test]
+    fn save_state_refuses_to_clobber() {
+        let dir = temp_dir("no-clobber");
+        let state = create_fallback(&dir);
+        assert!(matches!(save_state(&dir, &state), Err(SetupError::Io(_))));
+        remove_dir(&dir);
+    }
+
+    #[test]
+    fn pairing_code_confirm_and_handshake_check() {
+        // The rehearsal's two checks, directly: the code both
+        // sides must show, and the signed handshake.
+        let session = PairingSession::start();
+        let shown = session.code_display().to_string();
+        assert_eq!(shown.len(), 6);
+        assert!(session.confirm(&shown).is_ok());
+        assert!(session.confirm("000000").is_err());
+
+        let twin = TwinIdentity::generate();
+        assert!(verify_twin_handshake(&twin).is_ok());
+    }
+
+    #[test]
+    fn export_node_key_roundtrip_and_no_overwrite() {
+        let dir = temp_dir("export-key");
+        let twin = TwinIdentity::generate();
+        let path = dir.join("twin.key");
+        export_node_key(&twin, &path).unwrap();
+        assert_eq!(fs::metadata(&path).unwrap().len(), 64);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+        let bytes = fs::read(&path).unwrap();
+        let signing: [u8; 32] = bytes[0..32].try_into().unwrap();
+        let recovery: [u8; 32] = bytes[32..64].try_into().unwrap();
+        let rebuilt = TwinIdentity::from_private_keys(&signing, &recovery).unwrap();
+        assert_eq!(rebuilt.twin_id(), twin.twin_id());
+        // Exporting again to the same path refuses — no silent
+        // replacement of a key file.
+        assert!(matches!(
+            export_node_key(&twin, &path),
+            Err(SetupError::Io(_))
+        ));
+        remove_dir(&dir);
+    }
+
+    #[test]
+    fn rerun_with_export_flag_still_exports() {
+        // Regression test: `--export-node-key` used to be silently
+        // ignored when the Twin already existed, so the node ended
+        // up creating a different Twin instead of using setup's.
+        let dir = temp_dir("rerun-export");
+        let state = create_fallback(&dir);
+        std::env::set_var("ACM_SETUP_PASSPHRASE", PASSPHRASE);
+        let opts = Options {
+            data_dir: Some(dir.clone()),
+            yes: true,
+            name: None,
+            export_node_key: Some(dir.join("twin.key")),
+            command: Command::Run,
+        };
+        // The Twin already exists; the export must still happen.
+        run_setup(&opts).unwrap();
+        let path = dir.join("twin.key");
+        assert_eq!(fs::metadata(&path).unwrap().len(), 64);
+        let bytes = fs::read(&path).unwrap();
+        let signing: [u8; 32] = bytes[0..32].try_into().unwrap();
+        let recovery: [u8; 32] = bytes[32..64].try_into().unwrap();
+        let rebuilt = TwinIdentity::from_private_keys(&signing, &recovery).unwrap();
+        assert_eq!(rebuilt.twin_id().0, state.twin_id);
+        // Exporting again to the same path refuses — no silent
+        // replacement of a key file.
+        assert!(run_setup(&opts).is_err());
+        std::env::remove_var("ACM_SETUP_PASSPHRASE");
+        remove_dir(&dir);
+    }
+
+    #[test]
+    fn data_dir_overrides_are_honoured() {
+        let dir = temp_dir("datadir");
+        let explicit = dir.join("custom");
+        assert_eq!(resolve_data_dir(Some(&explicit)).unwrap(), explicit);
+        // $ACM_TWIN_HOME beats the platform default.
+        let home_dir = dir.join("twin-home");
+        std::env::set_var("ACM_TWIN_HOME", &home_dir);
+        assert_eq!(resolve_data_dir(None).unwrap(), home_dir);
+        std::env::remove_var("ACM_TWIN_HOME");
+        // $XDG_DATA_HOME beats ~/.local/share on this platform.
+        let xdg = dir.join("xdg");
+        std::env::set_var("XDG_DATA_HOME", &xdg);
+        assert_eq!(resolve_data_dir(None).unwrap(), xdg.join("acm-twin"));
+        std::env::remove_var("XDG_DATA_HOME");
+        remove_dir(&dir);
+    }
+}
+```
+
 ## `acm-node/src/bin/bench.rs`
 
 ```rust
@@ -8133,6 +12609,137 @@ fn main() {
     assert_eq!(model_choice.id.0, "gpu-box");
     assert_eq!(bg_choice.id.0, "desktop");
 
+    // 21. The complete assistant as the app uses it: the
+    //    ChatSession the UI calls — persona, history, Twin Memory
+    //    recall and the three tools in one object, with the Twin
+    //    attached. The same session answers a chat turn, sets a
+    //    reminder, remembers across a restart (state file + signed
+    //    summaries in Twin Memory), and routes work.
+    use acm_ai::{AiConfig, BackendKind, ChatRequest, ChatSession};
+    let local_config = AiConfig {
+        backend: Some(BackendKind::Local),
+        ..AiConfig::default()
+    };
+    let chat_twin = TwinIdentity::from_private_keys(
+        &twin.signing_private_key_bytes(),
+        &twin.recovery_private_key_bytes(),
+    )
+    .unwrap();
+    let chat_store = TwinMemoryStore::new(&chat_twin);
+    let chat_state_path = std::env::temp_dir().join("acm-demo-chat-state.json");
+    let _ = std::fs::remove_file(&chat_state_path);
+    let mut session = ChatSession::new(
+        local_config.clone(),
+        known.clone(),
+        DeviceId("desktop".into()),
+    )
+    .unwrap()
+    .with_twin(chat_twin, chat_store)
+    .with_state_path(chat_state_path.clone());
+    session.restore_state().unwrap();
+    println!("\n21. The complete assistant (ChatSession — what the UI calls)");
+    println!(
+        "    greeting: {}",
+        session.greeting().lines().next().unwrap_or("")
+    );
+    let c1 = session
+        .chat(ChatRequest::private(
+            "My favourite colour is blue.",
+            "demo-1",
+        ))
+        .unwrap();
+    println!("    turn 1 ran on: {}", c1.device.as_ref().unwrap().0);
+    println!("    turn 1 answer: {}", c1.answer);
+    println!(
+        "    turn 1 summary recorded: {}",
+        c1.summary_report.is_some()
+    );
+    assert_eq!(c1.device.as_ref().unwrap().0, "desktop");
+    assert!(c1.summary_report.is_some());
+    // Restart: a new session, the same Twin store and state file.
+    let chat_twin2 = TwinIdentity::from_private_keys(
+        &twin.signing_private_key_bytes(),
+        &twin.recovery_private_key_bytes(),
+    )
+    .unwrap();
+    let chat_store2 = session.memory_store().unwrap().clone();
+    let mut session2 = ChatSession::new(
+        local_config.clone(),
+        known.clone(),
+        DeviceId("desktop".into()),
+    )
+    .unwrap()
+    .with_twin(chat_twin2, chat_store2)
+    .with_state_path(chat_state_path.clone());
+    session2.restore_state().unwrap();
+    let c2 = session2
+        .chat(ChatRequest::private(
+            "What is my favourite colour?",
+            "demo-2",
+        ))
+        .unwrap();
+    println!(
+        "    turn 2 past summaries used: {:?}",
+        c2.past_summaries_used
+    );
+    println!("    turn 2 memories used: {:?}", c2.memories_used);
+    println!("    turn 2 answer: {}", c2.answer);
+    assert!(c2.past_summaries_used.iter().any(|s| s.contains("blue")));
+    assert!(c2.memories_used.iter().any(|m| m.contains("blue")));
+    // The local backend's answer is a deterministic summary of the
+    // prompt's first words (here, the persona prompt) — it does not
+    // compose an answer from the recalled memory. A real model
+    // would. What this step proves is the recall: the past summary
+    // and the local memory carrying "blue" were both in context.
+    // Tools need no model: a reminder, then routing.
+    let c3 = session2
+        .chat(ChatRequest::private(
+            "Remind me to water the plants in 30 minutes",
+            "demo-3",
+        ))
+        .unwrap();
+    println!("    reminder tool: {:?} — {}", c3.tools_used, c3.answer);
+    assert_eq!(c3.tools_used, vec!["reminder".to_string()]);
+    let c4 = session2
+        .chat(ChatRequest::private(
+            "Which device should run this model summary?",
+            "demo-4",
+        ))
+        .unwrap();
+    println!("    routing tool: {:?} — {}", c4.tools_used, c4.answer);
+    assert_eq!(c4.tools_used, vec!["route_work".to_string()]);
+    assert!(c4.answer.contains("desktop"));
+
+    // 22. No model installed: the same session refuses plain chat
+    //    with the fix, and still runs the tools.
+    let no_model_config = AiConfig {
+        model_dir: Some(std::env::temp_dir().join("acm-demo-no-model")),
+        ..AiConfig::default()
+    };
+    let mut bare =
+        ChatSession::new(no_model_config, known.clone(), DeviceId("desktop".into())).unwrap();
+    println!("\n22. No model installed: chat refused, tools still work");
+    println!("    session has a model: {}", bare.has_model());
+    let refused = bare
+        .chat(ChatRequest::private("Hello", "demo-5"))
+        .unwrap_err();
+    println!(
+        "    refusal names the fix: {}",
+        refused
+            .to_string()
+            .contains("bash scripts/download-model.sh")
+    );
+    assert!(matches!(refused, acm_ai::ChatError::NoModel(_)));
+    let c5 = bare
+        .chat(ChatRequest::private(
+            "Which device should run the backup?",
+            "demo-6",
+        ))
+        .unwrap();
+    println!("    routing tool still answers: {:?}", c5.tools_used);
+    assert_eq!(c5.tools_used, vec!["route_work".to_string()]);
+    let _ = std::fs::remove_file(&chat_state_path);
+
     println!("\n=== demo complete ===");
 }
 ```
@@ -8661,6 +13268,15 @@ use serde_json::json;
 #[path = "mcp_wiring/mod.rs"]
 mod mcp_wiring;
 
+// --- BEGIN: UI subcommand (workstream 2, v0.1.0) ---
+// The local web UI lives in `src/http.rs` (plus static assets in
+// `acm-node/ui/`). It is a child module of this binary so it can reuse
+// the pairing, key and store helpers above. Nothing else in this file
+// was restructured for it.
+// --- END: UI subcommand (workstream 2, v0.1.0) ---
+#[path = "../http.rs"]
+mod http;
+
 const KEY_BYTES: usize = 64;
 
 /// Path of the Twin key file: `$ACM_TWIN_KEY`, else `twin.key` here.
@@ -8753,6 +13369,12 @@ fn usage() -> ! {
     );
     eprintln!("  node a2a-send <endpoint-id> <socket-addr> <message words...>");
     eprintln!("  node mcp-serve                           Twin as MCP server on stdio");
+    // --- BEGIN: UI subcommand (workstream 2, v0.1.0) ---
+    eprintln!(
+        "  node ui [port]                             local web app (default 127.0.0.1:8080)"
+    );
+    eprintln!("                                             ACM_UI_HOST=0.0.0.0 to reach it from the home network");
+    // --- END: UI subcommand (workstream 2, v0.1.0) ---
     eprintln!();
     eprintln!("Twin key file: $ACM_TWIN_KEY, else ./twin.key (created on first run).");
     eprintln!("Paired peers: $ACM_TWIN_PAIRED, else ./paired.json (written by listen).");
@@ -8865,6 +13487,21 @@ async fn main() {
             run_a2a_send(peer_id, addr, args[3..].join(" ")).await
         }
         Some("mcp-serve") => run_mcp_serve(),
+        // --- BEGIN: UI subcommand (workstream 2, v0.1.0) ---
+        Some("ui") => {
+            let port = match args.get(1) {
+                Some(p) => match p.parse::<u16>() {
+                    Ok(n) => n,
+                    Err(_) => {
+                        eprintln!("bad port: {p}");
+                        usage();
+                    }
+                },
+                None => http::ui_port_from_env(),
+            };
+            http::run_ui(port, http::ui_host_from_env()).await
+        }
+        // --- END: UI subcommand (workstream 2, v0.1.0) ---
         _ => usage(),
     };
     if let Err(e) = result {
@@ -10570,6 +15207,2062 @@ mod tests {
 }
 ```
 
+## `acm-node/src/http.rs`
+
+```rust
+//! `node ui` — the ACM Twin app: a local web UI served by the node itself.
+//!
+//! One complete product, not a developer tool: setup → Twin → devices →
+//! assistant → memory → tasks, in one navigation. The UI is plain HTML /
+//! CSS / vanilla JS (in `acm-node/ui/`, embedded at compile time with
+//! `include_str!`), served over HTTP on localhost by default. No new
+//! toolchain, no JavaScript framework, no CDN, no cloud: every number,
+//! list and status the UI shows comes from the real Twin store and node
+//! state on this machine, through the JSON API below.
+//!
+//! Transport: `tokio::net::TcpListener` (tokio is already a workspace
+//! dependency; no new crate). The peer listener that accepts iroh
+//! connections runs alongside it, so pairing and task routing work from
+//! the UI: when a peer dials in, the pairing code for that connection is
+//! stored in shared state and the UI shows it live.
+//!
+//! Binding: localhost (`127.0.0.1`) by default. Bind another interface
+//! only with `ACM_UI_HOST` (e.g. `0.0.0.0` to open it from a phone on
+//! the same home network) — the UI says so on the setup page, and the
+//! trust implication is stated there: same-network only, paired
+//! devices only, no account, no password, anyone on your network who
+//! can reach the port can use the UI.
+//!
+//! Honest limits, shown in the UI rather than papered over:
+//! - A paired device's capability is shown only once the peer has
+//!   advertised it in a signed manifest; until then the UI says so.
+//! - Chat runs through the complete assistant session
+//!   (`acm_ai::ChatSession`): persona, conversation history, Twin
+//!   Memory recall and the three tools (reminders, memory search,
+//!   device routing). It needs a model: by default mistral.rs with
+//!   Qwen3-0.6B, installed once with `bash scripts/download-model.sh`.
+//!   With no model installed, chat is refused with the fix —
+//!   never answered as if a model were there — while the tools
+//!   still work. The UI names the backend that answered (or that
+//!   refused) on every reply.
+//! - Reminders are kept in signed Twin Memory (chat-created) and in
+//!   `reminders.json` next to the Twin key file (created on the
+//!   Reminders page); the Reminders page lists both. They are real,
+//!   persisted reminders — but nothing wakes the machine to fire
+//!   them; the UI lists what is due.
+//! - The MCP toggle starts/stops the real `node mcp-serve` process and
+//!   shows its recent output. The MCP server itself speaks JSON-RPC on
+//!   stdio, as before.
+
+use std::collections::VecDeque;
+use std::fs;
+use std::io::BufRead as _;
+use std::net::{IpAddr, SocketAddr};
+use std::path::PathBuf;
+use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use acm_ai::{
+    complete_reminder, list_reminders, run_ai_task, AiConfig, AiKind, AiTask, BackendChoice,
+    BackendKind, ChatError, ChatRequest, ChatSession, LocalBackend, ToolGate,
+};
+use acm_core::{fresh_nonce, Capability, DeviceId, Sensitivity, SignedHandshake, Task, TrustLevel};
+use acm_net::{EndpointId, FramedChannel, IrohTransport, PairingSession};
+use acm_twin::keychain::{detect_backend, keychain_available, StorageBackend};
+use acm_twin::revocation::RevocationList;
+use acm_twin::{sign_agent_card, TwinIdentity, TwinMemoryStore};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+
+use super::{
+    authenticate, first_ip_addr, key_path, known_devices, lan_ip, load_or_create_memory,
+    load_or_create_twin, load_paired_ids, memory_path, note_paired, paired_path,
+    twin_manifest_for_card,
+};
+
+/// The assistant's display name. Matches the profile name the A2A
+/// Agent Card is built from (`twin_manifest_for_card` in `node.rs`),
+/// so the chat, the card and the Twin all name the same assistant.
+pub const ASSISTANT_NAME: &str = "Guy";
+
+/// Default UI port. Override with `ACM_UI_PORT`.
+const DEFAULT_PORT: u16 = 8080;
+
+/// How long a pairing code shown by the listener stays valid in the
+/// UI before it is cleared as stale (the underlying `PairingCode`
+/// also expires on its own).
+const PENDING_CODE_TTL_SECS: u64 = 600;
+
+/// Cap on a chat message / task / memory value the UI will accept.
+const MAX_BODY_BYTES: usize = 1_000_000;
+
+fn now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// This device's capability, measured here rather than hard-coded:
+/// CPU cores from the OS, total RAM from `/proc/meminfo` on Linux.
+/// `ram_gb` is `None` where the OS does not report it (non-Linux);
+/// the UI renders that as "not reported", never as a made-up number.
+fn local_capability() -> (Capability, Option<f64>) {
+    let cores = std::thread::available_parallelism()
+        .map(|n| n.get() as u32)
+        .unwrap_or(1);
+    let ram_gb = read_total_ram_gb();
+    (
+        Capability {
+            device_name: "this-node".into(),
+            cpu_cores: cores,
+            ram_gb: ram_gb.unwrap_or(0.0),
+            has_npu: false,
+            battery_percent: None,
+            plugged_in: true,
+        },
+        ram_gb,
+    )
+}
+
+#[cfg(target_os = "linux")]
+fn read_total_ram_gb() -> Option<f64> {
+    let text = fs::read_to_string("/proc/meminfo").ok()?;
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix("MemTotal:") {
+            let kb: f64 = rest.split_whitespace().next()?.parse().ok()?;
+            return Some(kb / 1_048_576.0);
+        }
+    }
+    None
+}
+
+#[cfg(not(target_os = "linux"))]
+fn read_total_ram_gb() -> Option<f64> {
+    None
+}
+
+// ── Reminders (UI-owned, persisted) ────────────────────────────────
+
+/// One reminder, kept by this UI in `reminders.json` next to the Twin
+/// key file. Real persisted state: created here, listed here, marked
+/// done here. Nothing in this prototype wakes the machine to fire a
+/// reminder — the UI lists what is due, and says so.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Reminder {
+    pub id: String,
+    pub text: String,
+    pub due_unix: u64,
+    pub created_unix: u64,
+    pub done: bool,
+}
+
+fn reminder_is_due(r: &Reminder, now: u64) -> bool {
+    !r.done && r.due_unix <= now
+}
+
+// ── Shared state ───────────────────────────────────────────────────
+
+/// The pairing code for a connection in progress, so the UI can show
+/// it live while the peer types it on its side.
+#[derive(Debug, Clone)]
+struct PendingCode {
+    code: String,
+    since_unix: u64,
+    peer: String,
+}
+
+/// A running `node mcp-serve` child process, with its recent stdout
+/// lines for the UI to show.
+struct McpProc {
+    child: Child,
+    log: Arc<Mutex<VecDeque<String>>>,
+}
+
+pub struct State {
+    twin: Arc<TwinIdentity>,
+    memory: TwinMemoryStore,
+    /// The complete assistant session: persona, conversation
+    /// history, resolved backend, Twin identity and a working
+    /// copy of Twin Memory. Built once at startup; the shared
+    /// `memory` above stays the source of truth for the other
+    /// endpoints, and each chat turn hands the session a fresh
+    /// copy of it and takes the session's copy back afterwards
+    /// (see `do_chat`).
+    session: ChatSession,
+    reminders: Vec<Reminder>,
+    pending_code: Option<PendingCode>,
+    mcp: Option<McpProc>,
+    iroh_addr: Option<SocketAddr>,
+    lan: Option<IpAddr>,
+    started_at: u64,
+    chat_seq: u64,
+}
+
+#[derive(Clone)]
+pub struct App {
+    inner: Arc<Mutex<State>>,
+}
+
+impl App {
+    fn lock(&self) -> std::sync::MutexGuard<'_, State> {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn twin(&self) -> Arc<TwinIdentity> {
+        self.lock().twin.clone()
+    }
+
+    fn twin_id(&self) -> String {
+        self.twin().twin_id().0.clone()
+    }
+
+    fn reminders_path(&self) -> PathBuf {
+        let mut p = key_path();
+        p.set_file_name("reminders.json");
+        p
+    }
+
+    /// Load the Twin, its memory store, the saved conversation and
+    /// the saved reminders from the files next to the Twin key.
+    /// Creates the Twin key on first run, exactly like the other
+    /// subcommands. Builds the assistant session once, with the
+    /// Twin attached and the conversation restored from its state
+    /// file — a damaged state file is an error, like a damaged
+    /// memory file, never silently treated as empty.
+    fn load() -> Result<State, String> {
+        let twin = Arc::new(load_or_create_twin(&key_path())?);
+        let memory = load_or_create_memory(&twin)?;
+        let assistant_path = {
+            let mut p = key_path();
+            p.set_file_name("assistant.json");
+            p
+        };
+        // The session needs its own Twin identity (it owns the
+        // one it signs with) while shared state keeps the Arc:
+        // rebuild it from the same key bytes.
+        let session_identity = TwinIdentity::from_private_keys(
+            &twin.signing_private_key_bytes(),
+            &twin.recovery_private_key_bytes(),
+        )
+        .map_err(|e| format!("cannot rebuild the Twin identity for the assistant: {e}"))?;
+        let twin_id = twin.twin_id().0.clone();
+        let config = ai_config_from_env();
+        // The device list is fixed at startup: known_devices()
+        // derives it from the Twin id alone (this device + the
+        // untrusted stranger), so it cannot go stale when a peer
+        // pairs later. If it ever reads paired.json, the session
+        // needs a way to refresh its devices per turn.
+        let mut session = ChatSession::new(config, known_devices(&twin_id), DeviceId(twin_id))
+            .map_err(|e| format!("cannot start the assistant session: {e}"))?
+            .with_twin(session_identity, memory.clone())
+            .with_state_path(assistant_path.clone());
+        session.restore_state().map_err(|e| {
+            format!(
+                "cannot load {}: {e} (the file is kept, not overwritten)",
+                assistant_path.display()
+            )
+        })?;
+        let reminders_path = {
+            let mut p = key_path();
+            p.set_file_name("reminders.json");
+            p
+        };
+        let reminders = if reminders_path.exists() {
+            let text = fs::read_to_string(&reminders_path)
+                .map_err(|e| format!("cannot read {}: {e}", reminders_path.display()))?;
+            serde_json::from_str::<Vec<Reminder>>(&text).map_err(|e| {
+                format!(
+                    "cannot parse {}: {e} (the file is kept, not overwritten)",
+                    reminders_path.display()
+                )
+            })?
+        } else {
+            Vec::new()
+        };
+        Ok(State {
+            twin,
+            memory,
+            session,
+            reminders,
+            pending_code: None,
+            mcp: None,
+            iroh_addr: None,
+            lan: lan_ip(),
+            started_at: now_secs(),
+            chat_seq: 1,
+        })
+    }
+
+    fn save_memory(&self) -> Result<(), String> {
+        let st = self.lock();
+        st.memory
+            .save(&memory_path())
+            .map_err(|e| format!("could not save Twin Memory: {e}"))
+    }
+
+    fn save_reminders(&self) -> Result<(), String> {
+        let st = self.lock();
+        let text = serde_json::to_string_pretty(&st.reminders)
+            .map_err(|e| format!("could not serialise reminders: {e}"))?;
+        fs::write(self.reminders_path(), text).map_err(|e| format!("could not save reminders: {e}"))
+    }
+}
+
+// ── Minimal HTTP plumbing (tokio, no new crate) ────────────────────
+
+struct Response {
+    status: u16,
+    content_type: &'static str,
+    body: Vec<u8>,
+}
+
+impl Response {
+    fn text(status: u16, content_type: &'static str, body: String) -> Self {
+        Self {
+            status,
+            content_type,
+            body: body.into_bytes(),
+        }
+    }
+
+    fn json(status: u16, value: Value) -> Self {
+        Self::text(status, "application/json", value.to_string())
+    }
+
+    fn ok_json(value: Value) -> Self {
+        Self::json(200, value)
+    }
+
+    fn err(status: u16, message: &str) -> Self {
+        Self::json(status, json!({"ok": false, "error": message}))
+    }
+
+    fn reason(&self) -> &'static str {
+        match self.status {
+            200 => "OK",
+            201 => "Created",
+            204 => "No Content",
+            400 => "Bad Request",
+            404 => "Not Found",
+            405 => "Method Not Allowed",
+            500 => "Internal Server Error",
+            _ => "OK",
+        }
+    }
+}
+
+struct Request {
+    method: String,
+    path: String,
+    body: Vec<u8>,
+}
+
+/// Read one HTTP request: headers up to the blank line, then exactly
+/// `Content-Length` body bytes. Bodies over 1 MB are refused.
+async fn read_request(stream: &mut TcpStream) -> Result<Option<Request>, String> {
+    let mut buf: Vec<u8> = Vec::new();
+    let mut chunk = [0u8; 4096];
+    loop {
+        if buf.len() > 65_536 {
+            return Err("request headers too large".into());
+        }
+        let n = stream
+            .read(&mut chunk)
+            .await
+            .map_err(|e| format!("read failed: {e}"))?;
+        if n == 0 {
+            return Ok(None);
+        }
+        buf.extend_from_slice(&chunk[..n]);
+        if let Some(end) = find_subslice(&buf, b"\r\n\r\n") {
+            let head = String::from_utf8_lossy(&buf[..end]).into_owned();
+            let mut lines = head.lines();
+            let first = lines.next().unwrap_or("");
+            let mut parts = first.split_whitespace();
+            let method = parts.next().unwrap_or("").to_string();
+            let raw_path = parts.next().unwrap_or("/").to_string();
+            let path = raw_path.split('?').next().unwrap_or("/").to_string();
+            let mut content_length = 0usize;
+            for line in lines {
+                if let Some(v) = line.to_lowercase().strip_prefix("content-length:") {
+                    content_length = v.trim().parse().unwrap_or(0);
+                }
+            }
+            if content_length > MAX_BODY_BYTES {
+                return Err("request body too large".into());
+            }
+            let mut body = buf[end + 4..].to_vec();
+            while body.len() < content_length {
+                let n = stream
+                    .read(&mut chunk)
+                    .await
+                    .map_err(|e| format!("read failed: {e}"))?;
+                if n == 0 {
+                    break;
+                }
+                body.extend_from_slice(&chunk[..n]);
+            }
+            body.truncate(content_length);
+            return Ok(Some(Request { method, path, body }));
+        }
+    }
+}
+
+fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack.windows(needle.len()).position(|w| w == needle)
+}
+
+async fn write_response(stream: &mut TcpStream, resp: &Response) -> Result<(), String> {
+    let head = format!(
+        "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        resp.status,
+        resp.reason(),
+        resp.content_type,
+        resp.body.len()
+    );
+    stream
+        .write_all(head.as_bytes())
+        .await
+        .map_err(|e| e.to_string())?;
+    stream
+        .write_all(&resp.body)
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+fn json_body(req: &Request) -> Result<Value, Response> {
+    serde_json::from_slice::<Value>(&req.body)
+        .map_err(|e| Response::err(400, &format!("request body is not valid JSON: {e}")))
+}
+
+fn field<'a>(v: &'a Value, name: &str) -> Result<&'a str, Response> {
+    v.get(name)
+        .and_then(|x| x.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| Response::err(400, &format!("missing or empty field: {name}")))
+}
+
+// ── API: status, devices, memory ───────────────────────────────────
+
+/// Is a local Ollama reachable on its default port? A plain TCP
+/// probe — no prompt is sent. Used only to label the chat backend
+/// honestly in the UI.
+async fn ollama_reachable() -> bool {
+    tokio::time::timeout(
+        Duration::from_millis(300),
+        TcpStream::connect("127.0.0.1:11434"),
+    )
+    .await
+    .is_ok_and(|r| r.is_ok())
+}
+
+/// The assistant configuration for this node: the config file
+/// plus environment, as `acm-ai` defines it — with the UI's own
+/// older knob (`ACM_UI_BACKEND=ollama|local`) mapped onto it,
+/// unless `ACM_AI_BACKEND` already says otherwise. Nothing here
+/// ever picks a backend silently: the default is mistral.rs,
+/// which resolves to "no model" until one is installed.
+fn ai_config_from_env() -> AiConfig {
+    let mut cfg = AiConfig::load_or_default();
+    if std::env::var("ACM_AI_BACKEND").is_err() {
+        if let Ok(v) = std::env::var("ACM_UI_BACKEND") {
+            if let Ok(kind) = BackendKind::parse(&v) {
+                cfg.backend = Some(kind);
+            }
+        }
+    }
+    cfg
+}
+
+/// Which backend answers chat, from the session's resolved
+/// choice. The UI shows this next to the chat, so a refused or
+/// local-summary answer is never mistaken for a model answer.
+fn chat_backend_label_for(choice: &BackendChoice) -> String {
+    match choice {
+        BackendChoice::NoModel { .. } => {
+            "no model installed — run: bash scripts/download-model.sh".into()
+        }
+        BackendChoice::Mistral { .. } => "mistral.rs (Qwen3-0.6B)".into(),
+        BackendChoice::Ollama { model, .. } => format!("ollama ({model})"),
+        BackendChoice::LocalExplicit => {
+            "local (explicit — deterministic summary, not a model)".into()
+        }
+    }
+}
+
+fn storage_backend_label() -> &'static str {
+    match detect_backend() {
+        StorageBackend::Keychain => "keychain",
+        StorageBackend::EncryptedFile => "encrypted_file",
+    }
+}
+
+fn status_json(app: &App, ollama: bool) -> Value {
+    let st = app.lock();
+    let twin_id = st.twin.twin_id().0.clone();
+    let memory_entries = st.memory.len();
+    let summaries = st
+        .memory
+        .entries()
+        .keys()
+        .filter(|k| k.starts_with("turn.summary."))
+        .count();
+    let paired = load_paired_ids(&paired_path());
+    let reminders_pending = st.reminders.iter().filter(|r| !r.done).count();
+    let reminders_due = st
+        .reminders
+        .iter()
+        .filter(|r| reminder_is_due(r, now_secs()))
+        .count();
+    let chat_messages = st.session.conversation().len();
+    let mcp_running = st.mcp.is_some();
+    let iroh = st.iroh_addr.map(|a| a.to_string());
+    let lan_url = st.lan.and_then(|ip| {
+        std::env::var("ACM_UI_PORT")
+            .ok()
+            .and_then(|p| p.parse::<u16>().ok())
+            .map(|port| format!("http://{ip}:{port}"))
+    });
+    json!({
+        "ok": true,
+        "twin_id": twin_id,
+        "assistant_name": ASSISTANT_NAME,
+        "keychain_available": keychain_available(),
+        "storage_backend": storage_backend_label(),
+        "key_file": key_path().display().to_string(),
+        "memory_entries": memory_entries,
+        "summaries": summaries,
+        "paired_devices": paired.len(),
+        "chat_messages": chat_messages,
+        "reminders_pending": reminders_pending,
+        "reminders_due": reminders_due,
+        "mcp_running": mcp_running,
+        "ollama_reachable": ollama,
+        "chat_backend": chat_backend_label_for(st.session.backend_choice()),
+        "iroh_listening": iroh,
+        "lan_url": lan_url,
+        "uptime_secs": now_secs().saturating_sub(st.started_at),
+        "version": "0.1.0",
+    })
+}
+
+fn devices_json(app: &App) -> Value {
+    let twin_id = app.twin_id();
+    let (cap, ram_gb) = local_capability();
+    let paired = load_paired_ids(&paired_path());
+    let revoked: Vec<String> = {
+        let st = app.lock();
+        let (list, _) = RevocationList::collect_from_store(&st.memory, &st.twin.verifying_key());
+        list.entries()
+            .values()
+            .filter_map(|e| e.public_key_hex.clone())
+            .collect()
+    };
+    let paired_json: Vec<Value> = paired
+        .iter()
+        .map(|id| {
+            json!({
+                "id": id,
+                "name": format!("paired device {}", &id[..id.len().min(12)]),
+                "trust": "paired",
+                "revoked": revoked.iter().any(|r| r == id),
+                // The capability travels in the peer's signed
+                // manifest, which this node does not persist yet —
+                // so until the peer connects and advertises it,
+                // the honest value is "not advertised yet".
+                "capability": null,
+                "capability_note": "Not advertised yet — the peer shares its capability in its signed manifest when it connects.",
+                "gpu": null,
+            })
+        })
+        .collect();
+    json!({
+        "ok": true,
+        "this_device": {
+            "id": twin_id,
+            "name": "This device",
+            "trust": "paired",
+            "revoked": false,
+            "capability": {
+                "device_name": cap.device_name,
+                "cpu_cores": cap.cpu_cores,
+                "ram_gb": ram_gb,
+                "has_npu": cap.has_npu,
+                "plugged_in": cap.plugged_in,
+            },
+            "capability_note": "Measured on this device just now.",
+            "gpu": null,
+            "gpu_note": "No GPU claim. GPU claims only count when they arrive in a Twin-signed manifest; nothing here probes hardware.",
+        },
+        "paired": paired_json,
+    })
+}
+
+fn memory_json(app: &App) -> Value {
+    let st = app.lock();
+    let entries: Vec<Value> = st
+        .memory
+        .entries()
+        .values()
+        .map(|e| {
+            let locality = format!("{:?}", st.memory.locality_of(&e.key)).to_lowercase();
+            // MemoryLocality Debug is "OnDevice"/"Mesh"; render snake_case.
+            let locality = match locality.as_str() {
+                "ondevice" => "on_device",
+                "mesh" => "mesh",
+                other => other,
+            };
+            json!({
+                "key": e.key,
+                "value": e.value,
+                "version": e.version,
+                "device_id": e.device_id.0,
+                "private": e.private,
+                "locality": locality,
+                "can_leave_for_paired": st.memory.can_leave_device(&e.key, TrustLevel::Paired),
+                "can_leave_for_untrusted": st.memory.can_leave_device(&e.key, TrustLevel::Untrusted),
+                "is_summary": e.key.starts_with("turn.summary."),
+            })
+        })
+        .collect();
+    json!({
+        "ok": true,
+        "twin_id": st.twin.twin_id().0,
+        "entries": entries,
+        "count": st.memory.len(),
+        "note": "Entries are signed by the Twin. Private entries never sync to an untrusted peer; on-device entries never leave this device.",
+    })
+}
+
+fn card_json(app: &App) -> Result<Value, Response> {
+    let twin = app.twin();
+    let card = twin_manifest_for_card(&twin)
+        .and_then(|c| sign_agent_card(&twin, &c).map_err(|e| e.to_string()))
+        .map_err(|e| Response::err(500, &format!("could not build the signed Agent Card: {e}")))?;
+    let mut value = serde_json::to_value(&card)
+        .map_err(|e| Response::err(500, &format!("could not serialise the Agent Card: {e}")))?;
+    value["verified_against_twin_id"] = json!(twin.twin_id().0);
+    Ok(json!({ "ok": true, "card": value }))
+}
+
+fn pairing_json(app: &App) -> Value {
+    let mut st = app.lock();
+    if let Some(p) = &st.pending_code {
+        if now_secs().saturating_sub(p.since_unix) > PENDING_CODE_TTL_SECS {
+            st.pending_code = None;
+        }
+    }
+    let pending = st.pending_code.clone().map(|p| {
+        json!({
+            "code": p.code,
+            "peer": p.peer,
+            "since_unix": p.since_unix,
+        })
+    });
+    json!({
+        "ok": true,
+        "pending_code": pending,
+        "paired": load_paired_ids(&paired_path()),
+        "note": "When another device dials this node, a fresh 6-digit pairing code appears here. Read it to the person at the other device — they type it to prove they are the one you expect. The code changes on every connection.",
+    })
+}
+
+/// Both reminder stores, one list: reminders created on the
+/// Reminders page (`reminders.json`, `source: "local"`) and
+/// reminders created by chat (signed Twin Memory entries,
+/// `source: "twin_memory"`). The two id namespaces never
+/// collide (`rem-…` vs `<due>-<hash>`), so "mark done" can tell
+/// them apart. Sorted by due time.
+fn reminders_json(app: &App) -> Value {
+    let st = app.lock();
+    let now = now_secs();
+    let mut list: Vec<Value> = st
+        .reminders
+        .iter()
+        .map(|r| {
+            json!({
+                "id": r.id,
+                "text": r.text,
+                "due_unix": r.due_unix,
+                "created_unix": r.created_unix,
+                "done": r.done,
+                "due": reminder_is_due(r, now),
+                "source": "local",
+            })
+        })
+        .collect();
+    let gate = ToolGate::new(DeviceId(st.twin.twin_id().0.clone()), TrustLevel::Paired);
+    for r in list_reminders(&st.memory, &gate) {
+        list.push(json!({
+            "id": r.id,
+            "text": r.text,
+            "due_unix": r.due_secs,
+            "created_unix": r.created_secs,
+            "done": r.done,
+            "due": !r.done && r.due_secs <= now,
+            "source": "twin_memory",
+        }));
+    }
+    list.sort_by_key(|v| v["due_unix"].as_u64().unwrap_or(u64::MAX));
+    json!({ "ok": true, "reminders": list })
+}
+
+fn chat_history_json(app: &App) -> Value {
+    let st = app.lock();
+    let messages: Vec<Value> = st
+        .session
+        .conversation()
+        .messages()
+        .iter()
+        .map(|m| {
+            json!({
+                "role": match m.role {
+                    acm_ai::Role::User => "user",
+                    acm_ai::Role::Assistant => "assistant",
+                },
+                "content": m.content,
+            })
+        })
+        .collect();
+    json!({
+        "ok": true,
+        "assistant_name": ASSISTANT_NAME,
+        "messages": messages,
+        "count": messages.len(),
+        "backend": chat_backend_label_for(st.session.backend_choice()),
+        "note": "History is saved on this device after every turn and survives a restart. It is not synced to other devices yet.",
+    })
+}
+
+// ── Chat: thin endpoint over the real assistant ────────────────────
+//
+// The endpoint stays thin on purpose: one turn through the
+// complete assistant session (`acm_ai::ChatSession`) — persona,
+// conversation history, Twin Memory recall and the three tools
+// (reminders, memory search, device routing), routed by the Twin
+// first. The session is built once at startup (`App::load`) and
+// lives in shared state; each turn hands it the shared Twin
+// Memory store fresh and takes its copy back afterwards, so
+// entries written directly (the Memory page) are visible to
+// chat and the turn's signed summary lands in the shared store.
+//
+// The reply names the backend that answered on every turn, and
+// tool use is visible as activity lines. A turn the session
+// refuses — no model installed, a routing refusal, a tool that
+// cannot do what was asked — is an HTTP 200 with `"ok": false`
+// and the refusal as the `answer`: the chat pane shows the fix,
+// not a bare error. Only an unexpected failure (the turn could
+// not run at all) is a 500.
+
+/// One visible tool step, rendered in the chat as it happens.
+fn step(label: &str, detail: &str) -> Value {
+    json!({"label": label, "detail": detail})
+}
+
+fn do_chat(app: &App, message: &str) -> Result<Value, String> {
+    let message = message.trim().to_string();
+    if message.is_empty() {
+        return Err("message is empty".into());
+    }
+    if message.chars().count() > 4000 {
+        return Err("message is too long (4000 characters max)".into());
+    }
+    let twin_id = app.twin_id();
+    let task_id = {
+        let mut st = app.lock();
+        let id = format!("chat-{}", st.chat_seq);
+        st.chat_seq += 1;
+        id
+    };
+    let mut steps: Vec<Value> = vec![step(
+        "Routing…",
+        "private turn — only a paired device may run it",
+    )];
+    // One turn, under the lock: the session's backend call is
+    // blocking, which is why the route runs it on a blocking
+    // thread — a slow model call cannot stall the HTTP server.
+    let (reply, persist_note, backend_label) = {
+        let mut st = app.lock();
+        let store_copy = st.memory.clone();
+        st.session.replace_memory_store(store_copy);
+        let reply = st.session.chat(ChatRequest::private(&message, &task_id));
+        if let Some(store) = st.session.memory_store() {
+            st.memory = store.clone();
+        }
+        let persist_note = st.session.last_persist_error().map(str::to_string);
+        let backend_label = chat_backend_label_for(st.session.backend_choice());
+        (reply, persist_note, backend_label)
+    };
+    // Persist Twin Memory; a save failure is reported, not hidden.
+    // (The conversation itself is saved by the session after every
+    // turn; a failure there comes back as `persist_note`.)
+    let mut save_notes: Vec<String> = Vec::new();
+    if let Err(e) = app.save_memory() {
+        save_notes.push(e);
+    }
+    if let Some(e) = persist_note {
+        save_notes.push(format!("could not save conversation history: {e}"));
+    }
+    if !save_notes.is_empty() {
+        steps.push(step("Save warning", &save_notes.join("; ")));
+    }
+    match reply {
+        Ok(r) => {
+            for tool in &r.tools_used {
+                let (label, detail) = match tool.as_str() {
+                    "reminder" => ("Reminder", "reminder tool ran — needs no model"),
+                    "memory_search" => (
+                        "Searched Twin Memory",
+                        "searched the signed store on this device",
+                    ),
+                    "route_work" => (
+                        "Routed work",
+                        "routed by Twin rules — private work stays paired",
+                    ),
+                    other => (other, "tool ran"),
+                };
+                steps.push(step(label, detail));
+            }
+            if !r.past_summaries_used.is_empty() {
+                steps.push(step(
+                    "Remembered from past chats",
+                    &format!("{} past summaries in context", r.past_summaries_used.len()),
+                ));
+            }
+            if !r.memories_used.is_empty() {
+                steps.push(step(
+                    "Used local memory",
+                    &format!("{} memories grounded the answer", r.memories_used.len()),
+                ));
+            }
+            match &r.device {
+                Some(device) => steps.push(step("Answered", &format!("ran on {}", device.0))),
+                None => steps.push(step("Answered on this device", "tool turn — no model run")),
+            }
+            if r.summary_report.is_some() {
+                steps.push(step(
+                    "Saving a summary to Twin Memory…",
+                    "signed turn summary recorded",
+                ));
+            }
+            if !r.due_reminders.is_empty() {
+                steps.push(step(
+                    "Reminders due",
+                    &format!(
+                        "{} due: {}",
+                        r.due_reminders.len(),
+                        r.due_reminders.join("; ")
+                    ),
+                ));
+            }
+            Ok(json!({
+                "ok": true,
+                "answer": r.answer,
+                "backend": backend_label,
+                "ran_on": r.device.map(|d| d.0).unwrap_or(twin_id),
+                "memories_used": r.memories_used,
+                "past_summaries_used": r.past_summaries_used,
+                "tools_used": r.tools_used,
+                "due_reminders": r.due_reminders,
+                "summary_recorded": r.summary_report.is_some(),
+                "steps": steps,
+                "save_warnings": save_notes,
+            }))
+        }
+        Err(e) => {
+            // An expected, user-facing refusal: the message is the
+            // answer, so the chat pane shows the fix. The refused
+            // turn is not recorded in the conversation history —
+            // the session never answers it — so it will not survive
+            // a reload; the reply in front of the user is what
+            // carries the fix.
+            let (kind, short, msg) = match &e {
+                ChatError::NoModel(m) => ("no_model", "no model installed", m.clone()),
+                ChatError::Backend(e) => ("backend", "backend failed", e.to_string()),
+                ChatError::Routing(e) => ("routing", "routing refused", e.to_string()),
+                ChatError::Tool(e) => ("tool", "tool could not do that", e.to_string()),
+            };
+            steps.push(step("Could not answer", short));
+            Ok(json!({
+                "ok": false,
+                "error_kind": kind,
+                "answer": msg.clone(),
+                "error": msg,
+                "backend": backend_label,
+                "ran_on": twin_id,
+                "memories_used": [],
+                "past_summaries_used": [],
+                "tools_used": [],
+                "due_reminders": [],
+                "summary_recorded": false,
+                "steps": steps,
+                "save_warnings": save_notes,
+            }))
+        }
+    }
+}
+
+// ── API: memory write, pairing, tasks, MCP, reminders ─────────────
+
+fn memory_post(app: &App, req: &Request) -> Response {
+    let body = match json_body(req) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let (key, value, private) = match (|| {
+        let key = field(&body, "key")?.to_string();
+        let value = field(&body, "value")?.to_string();
+        let private = body
+            .get("private")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        Ok::<_, Response>((key, value, private))
+    })() {
+        Ok(t) => t,
+        Err(r) => return r,
+    };
+    if key.len() > 128 {
+        return Response::err(400, "key is too long (128 characters max)");
+    }
+    if value.chars().count() > 100_000 {
+        return Response::err(400, "value is too long");
+    }
+    let twin = app.twin();
+    let saved = {
+        let mut st = app.lock();
+        match st
+            .memory
+            .set(&twin, &key, &value, private, &DeviceId("this-node".into()))
+        {
+            Ok(entry) => json!({
+                "key": entry.key,
+                "value": entry.value,
+                "version": entry.version,
+                "private": entry.private,
+            }),
+            Err(e) => return Response::err(400, &format!("could not save memory: {e}")),
+        }
+    };
+    if let Err(e) = app.save_memory() {
+        return Response::err(500, &e);
+    }
+    Response::ok_json(json!({ "ok": true, "entry": saved }))
+}
+
+/// Open an iroh channel to a peer, with a bounded wait.
+async fn open_peer_channel(
+    twin: &TwinIdentity,
+    peer_id: &EndpointId,
+    addr: SocketAddr,
+) -> Result<(IrohTransport, FramedChannel), String> {
+    let transport = IrohTransport::open(&twin.signing_private_key_bytes())
+        .await
+        .map_err(|e| e.to_string())?;
+    let channel = tokio::time::timeout(
+        Duration::from_secs(20),
+        transport.open_channel(acm_net::peer_addr(*peer_id, &[addr])),
+    )
+    .await
+    .map_err(|_| "timed out connecting to the peer (is it listening?)".to_string())?
+    .map_err(|e| {
+        format!("connect failed: {e} (is the listener running, and is the address right?)")
+    })?;
+    Ok((transport, channel))
+}
+
+/// The sender side of pairing, with the code supplied by the UI
+/// instead of read from stdin: hello, nonce challenge, then code +
+/// signed handshake proving this Twin holds its key.
+async fn sender_pair_with_code(
+    channel: &mut FramedChannel,
+    twin: &TwinIdentity,
+    code: &str,
+) -> Result<(), String> {
+    let twin_id = twin.twin_id().0.clone();
+    channel
+        .send_frame(json!({"hello": twin_id}).to_string().as_bytes())
+        .await
+        .map_err(|e| e.to_string())?;
+    let nonce = match channel.recv_frame().await.map_err(|e| e.to_string())? {
+        Some(frame) if frame.len() == 32 => frame,
+        Some(_) => return Err("listener sent a bad nonce challenge".into()),
+        None => return Err("listener closed the connection".into()),
+    };
+    let nonce32: [u8; 32] = nonce.try_into().unwrap();
+    let handshake = SignedHandshake {
+        device_id: DeviceId(twin_id.clone()),
+        public_key: twin.public_key_bytes(),
+        nonce: nonce32,
+        signature: twin.sign_bytes(&nonce32),
+    };
+    channel
+        .send_frame(
+            json!({
+                "code": code,
+                "device_id": handshake.device_id.0,
+                "public_key": handshake.public_key.to_vec(),
+                "nonce": handshake.nonce.to_vec(),
+                "signature": handshake.signature,
+            })
+            .to_string()
+            .as_bytes(),
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+    let auth_result = match channel.recv_frame().await.map_err(|e| e.to_string())? {
+        Some(frame) => frame,
+        None => return Err("listener closed the connection during pairing".into()),
+    };
+    let auth_json: Value =
+        serde_json::from_slice(&auth_result).map_err(|e| format!("bad auth reply: {e}"))?;
+    if auth_json["status"] != "ok" {
+        return Err(format!(
+            "pairing rejected: {}",
+            auth_json["reason"].as_str().unwrap_or("?")
+        ));
+    }
+    Ok(())
+}
+
+async fn pair_post(app: &App, req: &Request) -> Response {
+    let body = match json_body(req) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let (peer_str, addr_str, code) = match (|| {
+        Ok::<_, Response>((
+            field(&body, "endpoint_id")?.to_string(),
+            field(&body, "address")?.to_string(),
+            field(&body, "code")?.to_string(),
+        ))
+    })() {
+        Ok(t) => t,
+        Err(r) => return r,
+    };
+    if code.len() != 6 || !code.chars().all(|c| c.is_ascii_digit()) {
+        return Response::err(400, "pairing code must be 6 digits");
+    }
+    let peer_id: EndpointId = match peer_str.parse() {
+        Ok(id) => id,
+        Err(e) => return Response::err(400, &format!("bad endpoint id: {e}")),
+    };
+    let addr: SocketAddr = match addr_str.parse() {
+        Ok(a) => a,
+        Err(e) => return Response::err(400, &format!("bad socket address: {e}")),
+    };
+    let twin = app.twin();
+    let (transport, mut channel) = match open_peer_channel(&twin, &peer_id, addr).await {
+        Ok(t) => t,
+        Err(e) => return Response::err(502, &e),
+    };
+    let result = sender_pair_with_code(&mut channel, &twin, &code).await;
+    let _ = channel.finish();
+    transport.close().await;
+    match result {
+        Ok(()) => {
+            note_paired(&paired_path(), &peer_str);
+            Response::ok_json(json!({
+                "ok": true,
+                "paired": peer_str,
+                "note": "Paired. Private tasks may now be routed to this device.",
+            }))
+        }
+        Err(e) => Response::err(403, &e),
+    }
+}
+
+async fn task_post(app: &App, req: &Request) -> Response {
+    let body = match json_body(req) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let (device_id, text, code) = match (|| {
+        Ok::<_, Response>((
+            field(&body, "device_id")?.to_string(),
+            field(&body, "text")?.to_string(),
+            body.get("code")
+                .and_then(|c| c.as_str())
+                .unwrap_or("")
+                .to_string(),
+        ))
+    })() {
+        Ok(t) => t,
+        Err(r) => return r,
+    };
+    let twin = app.twin();
+    let twin_id = twin.twin_id().0.clone();
+    let devices = known_devices(&twin_id);
+
+    // This device: run locally, through the same routing rules.
+    if device_id == twin_id || device_id == "this-node" {
+        let task = AiTask {
+            id: format!("ui-{}", now_secs()),
+            prompt: text,
+            sensitivity: Sensitivity::Private,
+            kind: AiKind::Summarise,
+            model: None,
+        };
+        return match run_ai_task(&task, &devices, &LocalBackend) {
+            Ok(result) => Response::ok_json(json!({
+                "ok": true,
+                "ran_on": result.device.0,
+                "output": result.output,
+                "via": "local",
+            })),
+            Err(e) => Response::err(400, &format!("task refused by routing: {e}")),
+        };
+    }
+
+    // Another device: it must be paired, and the peer shows a fresh
+    // pairing code for this connection — the UI asks for it, because
+    // a task must never be sent to a device that has not just proved
+    // it is the one you expect.
+    if !load_paired_ids(&paired_path())
+        .iter()
+        .any(|p| p == &device_id)
+    {
+        return Response::err(
+            400,
+            "that device is not paired — pair it first on the Devices page",
+        );
+    }
+    if code.len() != 6 || !code.chars().all(|c| c.is_ascii_digit()) {
+        return Response::err(
+            400,
+            "enter the 6-digit pairing code shown on the other device",
+        );
+    }
+    let peer_id: EndpointId = match device_id.parse() {
+        Ok(id) => id,
+        Err(e) => return Response::err(400, &format!("bad endpoint id: {e}")),
+    };
+    let addr_str = match field(&body, "address") {
+        Ok(a) => a.to_string(),
+        Err(_) => {
+            return Response::err(
+                400,
+                "enter the other device's socket address (shown on its Devices page)",
+            )
+        }
+    };
+    let addr: SocketAddr = match addr_str.parse() {
+        Ok(a) => a,
+        Err(e) => return Response::err(400, &format!("bad socket address: {e}")),
+    };
+    let (transport, mut channel) = match open_peer_channel(&twin, &peer_id, addr).await {
+        Ok(t) => t,
+        Err(e) => return Response::err(502, &e),
+    };
+    let outcome: Result<Value, String> = async {
+        sender_pair_with_code(&mut channel, &twin, &code).await?;
+        let task = Task {
+            id: format!("ui-{}", now_secs()),
+            sensitivity: Sensitivity::Private,
+            payload: text,
+        };
+        channel
+            .send_frame(
+                serde_json::to_vec(&task)
+                    .map_err(|e| e.to_string())?
+                    .as_slice(),
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+        let reply = match channel.recv_frame().await.map_err(|e| e.to_string())? {
+            Some(frame) => frame,
+            None => return Err("peer closed the connection before replying".into()),
+        };
+        serde_json::from_slice::<Value>(&reply).map_err(|e| format!("bad reply: {e}"))
+    }
+    .await;
+    let _ = channel.finish();
+    transport.close().await;
+    match outcome {
+        Ok(reply) => Response::ok_json(json!({
+            "ok": true,
+            "ran_on": device_id,
+            "reply": reply,
+            "via": "peer",
+        })),
+        Err(e) => Response::err(502, &e),
+    }
+}
+
+// ── MCP: start/stop the real `mcp-serve` process ───────────────────
+
+fn mcp_json(app: &App) -> Value {
+    let st = app.lock();
+    match &st.mcp {
+        Some(proc) => {
+            let log: Vec<String> = proc
+                .log
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone()
+                .into();
+            json!({
+                "ok": true,
+                "running": true,
+                "pid": proc.child.id(),
+                "log": log,
+                "note": "The MCP server speaks JSON-RPC 2.0 on stdio (protocol 2025-06-18) with the Twin gate first. Start it here to keep it running; a local MCP client spawns it the same way.",
+            })
+        }
+        None => json!({
+            "ok": true,
+            "running": false,
+            "pid": null,
+            "log": [],
+            "note": "The MCP server is off. Turning it on starts the real `node mcp-serve` process.",
+        }),
+    }
+}
+
+fn mcp_set(app: &App, req: &Request) -> Response {
+    let body = match json_body(req) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let enabled = body
+        .get("enabled")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    if enabled {
+        let already_running = app.lock().mcp.is_some();
+        if already_running {
+            return Response::ok_json(mcp_json(app));
+        }
+        let exe = match std::env::current_exe() {
+            Ok(e) => e,
+            Err(e) => return Response::err(500, &format!("cannot find this binary: {e}")),
+        };
+        let mut child = match Command::new(exe)
+            .arg("mcp-serve")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+        {
+            Ok(c) => c,
+            Err(e) => return Response::err(500, &format!("could not start mcp-serve: {e}")),
+        };
+        let log: Arc<Mutex<VecDeque<String>>> = Arc::new(Mutex::new(VecDeque::new()));
+        if let Some(stdout) = child.stdout.take() {
+            let log = log.clone();
+            std::thread::spawn(move || {
+                let mut reader = std::io::BufReader::new(stdout);
+                let mut line = String::new();
+                loop {
+                    line.clear();
+                    match reader.read_line(&mut line) {
+                        Ok(0) | Err(_) => break,
+                        Ok(_) => {
+                            let mut log = log.lock().unwrap_or_else(|e| e.into_inner());
+                            log.push_back(line.trim_end().to_string());
+                            while log.len() > 50 {
+                                log.pop_front();
+                            }
+                        }
+                    }
+                }
+            });
+        }
+        app.lock().mcp = Some(McpProc { child, log });
+        Response::ok_json(mcp_json(app))
+    } else {
+        let mut proc = app.lock().mcp.take();
+        if let Some(proc) = proc.as_mut() {
+            let _ = proc.child.kill();
+            let _ = proc.child.wait();
+        }
+        Response::ok_json(mcp_json(app))
+    }
+}
+
+fn reminder_post(app: &App, req: &Request) -> Response {
+    let body = match json_body(req) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let (text, due_unix) = match (|| {
+        let text = field(&body, "text")?.to_string();
+        let due = body
+            .get("due_unix")
+            .and_then(|v| v.as_u64())
+            .ok_or_else(|| Response::err(400, "missing field: due_unix"))?;
+        Ok::<_, Response>((text, due))
+    })() {
+        Ok(t) => t,
+        Err(r) => return r,
+    };
+    let id = format!("rem-{}-{}", now_secs(), {
+        let st = app.lock();
+        st.reminders.len() + 1
+    });
+    {
+        let mut st = app.lock();
+        st.reminders.push(Reminder {
+            id: id.clone(),
+            text: text.clone(),
+            due_unix,
+            created_unix: now_secs(),
+            done: false,
+        });
+    }
+    if let Err(e) = app.save_reminders() {
+        return Response::err(500, &e);
+    }
+    Response::ok_json(
+        json!({ "ok": true, "reminder": {"id": id, "text": text, "due_unix": due_unix, "done": false} }),
+    )
+}
+
+fn reminder_done(app: &App, id: &str) -> Response {
+    let found = {
+        let mut st = app.lock();
+        let mut found = false;
+        for r in st.reminders.iter_mut() {
+            if r.id == id {
+                r.done = true;
+                found = true;
+            }
+        }
+        found
+    };
+    if found {
+        if let Err(e) = app.save_reminders() {
+            return Response::err(500, &e);
+        }
+        return Response::ok_json(json!({ "ok": true, "done": id }));
+    }
+    // Not a local reminder: try the Twin Memory reminders
+    // (created by chat). The next chat turn re-syncs the
+    // session's copy from this shared store, so marking done
+    // here is visible to chat too.
+    let twin = app.twin();
+    let twin_id = twin.twin_id().0.clone();
+    let completed = {
+        let mut st = app.lock();
+        let gate = ToolGate::new(DeviceId(twin_id.clone()), TrustLevel::Paired);
+        complete_reminder(&twin, &mut st.memory, &DeviceId(twin_id), &gate, id)
+    };
+    match completed {
+        Ok(_) => {
+            if let Err(e) = app.save_memory() {
+                return Response::err(500, &e);
+            }
+            Response::ok_json(json!({ "ok": true, "done": id }))
+        }
+        Err(_) => Response::err(404, "no reminder with that id"),
+    }
+}
+
+// ── Router ─────────────────────────────────────────────────────────
+
+async fn dispatch(app: &App, req: &Request) -> Response {
+    let path = req.path.as_str();
+    match (req.method.as_str(), path) {
+        ("GET", "/") => Response::text(
+            200,
+            "text/html; charset=utf-8",
+            include_str!("../ui/index.html").to_string(),
+        ),
+        ("GET", "/styles.css") => Response::text(
+            200,
+            "text/css; charset=utf-8",
+            include_str!("../ui/styles.css").to_string(),
+        ),
+        ("GET", "/app.js") => Response::text(
+            200,
+            "text/javascript; charset=utf-8",
+            include_str!("../ui/app.js").to_string(),
+        ),
+        ("GET", "/api/health") => Response::ok_json(json!({ "ok": true })),
+        ("GET", "/api/status") => Response::ok_json(status_json(app, ollama_reachable().await)),
+        ("GET", "/api/devices") => Response::ok_json(devices_json(app)),
+        ("GET", "/api/memory") => Response::ok_json(memory_json(app)),
+        ("POST", "/api/memory") => memory_post(app, req),
+        ("GET", "/api/card") => match card_json(app) {
+            Ok(v) => Response::ok_json(v),
+            Err(r) => r,
+        },
+        ("GET", "/api/pairing") => Response::ok_json(pairing_json(app)),
+        ("POST", "/api/pair") => pair_post(app, req).await,
+        ("POST", "/api/tasks") => task_post(app, req).await,
+        ("GET", "/api/mcp") => Response::ok_json(mcp_json(app)),
+        ("POST", "/api/mcp") => mcp_set(app, req),
+        ("GET", "/api/reminders") => Response::ok_json(reminders_json(app)),
+        ("POST", "/api/reminders") => reminder_post(app, req),
+        ("GET", "/api/chat/history") => Response::ok_json(chat_history_json(app)),
+        ("POST", "/api/chat") => {
+            let body = match json_body(req) {
+                Ok(v) => v,
+                Err(r) => return r,
+            };
+            let message = match field(&body, "message") {
+                Ok(m) => m.to_string(),
+                Err(r) => return r,
+            };
+            let app = app.clone();
+            match tokio::task::spawn_blocking(move || do_chat(&app, &message)).await {
+                Ok(Ok(value)) => Response::ok_json(value),
+                Ok(Err(e)) => Response::err(500, &e),
+                Err(e) => Response::err(500, &format!("chat task failed: {e}")),
+            }
+        }
+        ("POST", _) if path.starts_with("/api/reminders/") && path.ends_with("/done") => {
+            let id = path
+                .trim_start_matches("/api/reminders/")
+                .trim_end_matches("/done")
+                .trim_end_matches('/');
+            reminder_done(app, id)
+        }
+        ("GET", "/favicon.ico") => Response::text(204, "text/plain", String::new()),
+        _ => Response::err(404, "no such route"),
+    }
+}
+
+async fn handle_conn(mut stream: TcpStream, app: App) {
+    let req = match read_request(&mut stream).await {
+        Ok(Some(req)) => req,
+        Ok(None) => return,
+        Err(e) => {
+            let _ = write_response(&mut stream, &Response::err(400, &e)).await;
+            return;
+        }
+    };
+    let resp = dispatch(&app, &req).await;
+    let _ = write_response(&mut stream, &resp).await;
+}
+
+/// Serve HTTP forever on an already-bound listener. Split out so
+/// tests can bind an ephemeral port and drive the real server.
+pub async fn serve_listener(listener: TcpListener, app: App) {
+    loop {
+        match listener.accept().await {
+            Ok((stream, _)) => {
+                let app = app.clone();
+                tokio::spawn(handle_conn(stream, app));
+            }
+            Err(_) => continue,
+        }
+    }
+}
+
+// ── Peer listener: pairing + one task per connection ───────────────
+//
+// Mirrors `run_listen` in `node.rs`, except the pairing code for the
+// connection is stored in shared state so the UI can show it live.
+// The pairing itself is the same: hello check, fresh code + nonce,
+// code + signed handshake, binding the handshake to the
+// TLS-authenticated endpoint id (via `authenticate` in `node.rs`).
+
+async fn handle_peer_connection(app: App, mut channel: FramedChannel) {
+    let remote = channel.remote_id();
+    let twin = app.twin();
+    let twin_id = twin.twin_id().0.clone();
+
+    let hello = match channel.recv_frame().await {
+        Ok(Some(frame)) => frame,
+        _ => return,
+    };
+    let hello_id = serde_json::from_slice::<Value>(&hello)
+        .ok()
+        .and_then(|v| v.get("hello")?.as_str().map(String::from));
+    if hello_id.as_deref() != Some(remote.to_string().as_str()) {
+        let _ = channel
+            .send_frame(
+                json!({"status":"rejected","reason":"hello id does not match the authenticated endpoint id"})
+                    .to_string()
+                    .as_bytes(),
+            )
+            .await;
+        return;
+    }
+
+    let session = PairingSession::start();
+    {
+        let mut st = app.lock();
+        st.pending_code = Some(PendingCode {
+            code: session.code_display().to_string(),
+            since_unix: now_secs(),
+            peer: remote.to_string(),
+        });
+    }
+    println!(
+        "pairing code (type it on the sender): {}",
+        session.code_display()
+    );
+    let nonce = fresh_nonce();
+    if channel.send_frame(&nonce).await.is_err() {
+        let mut st = app.lock();
+        st.pending_code = None;
+        return;
+    }
+    let authed = tokio::time::timeout(Duration::from_secs(120), async {
+        let auth = match channel.recv_frame().await {
+            Ok(Some(frame)) => frame,
+            _ => return false,
+        };
+        let reply = authenticate(&session, &auth, &remote);
+        let ok = reply["status"] == "ok";
+        let _ = channel.send_frame(reply.to_string().as_bytes()).await;
+        ok
+    })
+    .await
+    .unwrap_or(false);
+    {
+        let mut st = app.lock();
+        st.pending_code = None;
+    }
+    if !authed {
+        return;
+    }
+    note_paired(&paired_path(), &remote.to_string());
+
+    let task_frame = match channel.recv_frame().await {
+        Ok(Some(frame)) => frame,
+        _ => return,
+    };
+    let task: Task = match serde_json::from_slice(&task_frame) {
+        Ok(t) => t,
+        Err(e) => {
+            let _ = channel
+                .send_frame(
+                    json!({"status":"error","reason":format!("bad task: {e}")})
+                        .to_string()
+                        .as_bytes(),
+                )
+                .await;
+            return;
+        }
+    };
+    let known = known_devices(&twin_id);
+    let ai = AiTask {
+        id: task.id.clone(),
+        prompt: task.payload.clone(),
+        sensitivity: task.sensitivity,
+        kind: AiKind::Summarise,
+        model: None,
+    };
+    match run_ai_task(&ai, &known, &LocalBackend) {
+        Ok(result) => {
+            let _ = channel
+                .send_frame(
+                    json!({"status":"ok","ran_on":result.device.0,"output":result.output})
+                        .to_string()
+                        .as_bytes(),
+                )
+                .await;
+        }
+        Err(e) => {
+            let _ = channel
+                .send_frame(
+                    json!({"status":"error","reason":e.to_string()})
+                        .to_string()
+                        .as_bytes(),
+                )
+                .await;
+        }
+    }
+    let _ = channel.finish();
+}
+
+async fn run_peer_listener(app: App) {
+    let twin = app.twin();
+    let port: u16 = std::env::var("ACM_UI_IROH_PORT")
+        .ok()
+        .and_then(|p| p.parse().ok())
+        .unwrap_or(0);
+    let transport =
+        match IrohTransport::open_with_port(&twin.signing_private_key_bytes(), port).await {
+            Ok(t) => t,
+            Err(e) => {
+                eprintln!("ui: peer listener failed to start: {e}");
+                return;
+            }
+        };
+    {
+        let mut st = app.lock();
+        st.iroh_addr = first_ip_addr(&transport);
+    }
+    loop {
+        match transport.accept_channel().await {
+            Ok(channel) => {
+                let app = app.clone();
+                tokio::spawn(handle_peer_connection(app, channel));
+            }
+            Err(_) => continue,
+        }
+    }
+}
+
+/// Host for the UI, from `ACM_UI_HOST` (default `127.0.0.1`).
+/// Anything other than loopback is the operator's explicit choice;
+/// `run_ui` prints the trust implication when it happens.
+pub fn ui_host_from_env() -> IpAddr {
+    std::env::var("ACM_UI_HOST")
+        .ok()
+        .and_then(|h| h.parse().ok())
+        .unwrap_or(IpAddr::from([127, 0, 0, 1]))
+}
+
+pub fn ui_port_from_env() -> u16 {
+    std::env::var("ACM_UI_PORT")
+        .ok()
+        .and_then(|p| p.parse().ok())
+        .unwrap_or(DEFAULT_PORT)
+}
+
+/// Start the UI: load the Twin and its stores, start the peer
+/// listener, then serve HTTP until stopped.
+pub async fn run_ui(port: u16, host: IpAddr) -> Result<(), String> {
+    let state = App::load()?;
+    let app = App {
+        inner: Arc::new(Mutex::new(state)),
+    };
+    let twin_id = app.twin_id();
+    tokio::spawn(run_peer_listener(app.clone()));
+    let listener = TcpListener::bind((host, port))
+        .await
+        .map_err(|e| format!("cannot listen on {host}:{port}: {e}"))?;
+    let bound = listener.local_addr().map_err(|e| e.to_string())?;
+    println!("ACM Twin — local app");
+    println!("  Twin id: {twin_id}");
+    println!("  open: http://{}:{}", bound.ip(), bound.port());
+    if !bound.ip().is_loopback() {
+        println!("  WARNING: bound to a non-loopback address. Anyone on this network who can reach this port can use the app — same-network only, paired devices only. Bind 127.0.0.1 unless you need a phone on the same home network to reach it.");
+    } else if let Some(lan) = app.lock().lan {
+        println!("  from another device on this home network, set ACM_UI_HOST=0.0.0.0 and open http://{lan}:{port}");
+    }
+    println!(
+        "  Twin key: {} (created on first run, mode 0600)",
+        key_path().display()
+    );
+    println!("  stop with Ctrl-C.");
+    serve_listener(listener, app).await;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use acm_twin::verify_signed_card;
+
+    static TEST_ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "acm-ui-test-{tag}-{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// Point the Twin key (and the memory / paired / assistant /
+    /// reminder files derived from it) at a fresh temp dir, and hold
+    /// the lock so no other test moves the env var mid-test. The
+    /// assistant runs on the explicit local backend in tests: the
+    /// product default (mistral.rs) refuses chat with no model
+    /// installed, which is tested separately below.
+    fn use_temp_home(tag: &str) -> (std::sync::MutexGuard<'static, ()>, PathBuf) {
+        let guard = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = temp_dir(tag);
+        std::env::set_var("ACM_TWIN_KEY", dir.join("twin.key"));
+        std::env::set_var("ACM_AI_BACKEND", "local");
+        std::env::remove_var("ACM_MODEL_DIR");
+        (guard, dir)
+    }
+
+    #[test]
+    fn reminder_due_logic() {
+        let now = 1_700_000_000;
+        let due = Reminder {
+            id: "r1".into(),
+            text: "x".into(),
+            due_unix: now - 10,
+            created_unix: now - 100,
+            done: false,
+        };
+        assert!(reminder_is_due(&due, now));
+        let done = Reminder {
+            done: true,
+            ..due.clone()
+        };
+        assert!(!reminder_is_due(&done, now));
+        let future = Reminder {
+            due_unix: now + 600,
+            ..due
+        };
+        assert!(!reminder_is_due(&future, now));
+    }
+
+    #[test]
+    fn find_subslice_finds_headers_end() {
+        assert_eq!(find_subslice(b"a\r\n\r\nb", b"\r\n\r\n"), Some(1));
+        assert_eq!(find_subslice(b"abc", b"\r\n\r\n"), None);
+    }
+
+    #[test]
+    fn local_capability_reports_real_cores() {
+        let (cap, _ram) = local_capability();
+        assert!(cap.cpu_cores >= 1);
+        assert_eq!(cap.device_name, "this-node");
+        assert!(!cap.has_npu);
+    }
+
+    // --- End-to-end: the real server over a real socket -----------
+
+    fn http_raw(port: u16, request: &str) -> (u16, String) {
+        use std::io::{Read, Write};
+        use std::net::TcpStream as StdStream;
+        let mut stream = StdStream::connect(("127.0.0.1", port)).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        stream.write_all(request.as_bytes()).unwrap();
+        let mut raw = Vec::new();
+        stream.read_to_end(&mut raw).unwrap();
+        let text = String::from_utf8_lossy(&raw).into_owned();
+        let status: u16 = text
+            .split_whitespace()
+            .nth(1)
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0);
+        let body = text.split("\r\n\r\n").nth(1).unwrap_or("").to_string();
+        (status, body)
+    }
+
+    fn http_get(port: u16, path: &str) -> (u16, String) {
+        http_raw(
+            port,
+            &format!("GET {path} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"),
+        )
+    }
+
+    fn http_post(port: u16, path: &str, body: &str) -> (u16, String) {
+        http_raw(
+            port,
+            &format!(
+                "POST {path} HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            ),
+        )
+    }
+
+    // The env var must stay pointed at the temp dir for the whole
+    // test (handlers re-read it on every request), so the guard is
+    // deliberately held across awaits. These tests run on the
+    // current-thread runtime, so no other task can interleave here.
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn ui_serves_real_data_end_to_end() {
+        let (_guard, dir) = use_temp_home("e2e");
+        let app = App {
+            inner: Arc::new(Mutex::new(App::load().unwrap())),
+        };
+        let twin_id = app.twin_id();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(serve_listener(listener, app.clone()));
+        let run = move || {
+            // The index page is the real app shell.
+            let (status, body) = http_get(port, "/");
+            assert_eq!(status, 200);
+            assert!(body.contains("ACM Twin"));
+            assert!(body.contains("Guy"));
+
+            // Status: the real Twin id, real counts, all empty.
+            // The test backend is the explicit local one, and the
+            // status names it honestly.
+            let (status, body) = http_get(port, "/api/status");
+            assert_eq!(status, 200);
+            let v: Value = serde_json::from_str(&body).unwrap();
+            assert_eq!(v["twin_id"], twin_id);
+            assert_eq!(v["memory_entries"], 0);
+            assert_eq!(v["paired_devices"], 0);
+            assert_eq!(v["chat_messages"], 0);
+            assert!(v["keychain_available"].is_boolean());
+            assert_eq!(
+                v["chat_backend"],
+                "local (explicit — deterministic summary, not a model)"
+            );
+
+            // Devices: this device is the Twin, with real core count.
+            let (status, body) = http_get(port, "/api/devices");
+            assert_eq!(status, 200);
+            let v: Value = serde_json::from_str(&body).unwrap();
+            assert_eq!(v["this_device"]["id"], twin_id);
+            assert!(
+                v["this_device"]["capability"]["cpu_cores"]
+                    .as_u64()
+                    .unwrap()
+                    >= 1
+            );
+            assert!(v["paired"].as_array().unwrap().is_empty());
+
+            // Memory: empty, then a real signed entry round-trips.
+            let (status, body) = http_post(
+                port,
+                "/api/memory",
+                r#"{"key":"pref.tone","value":"warm","private":false}"#,
+            );
+            assert_eq!(status, 200, "{body}");
+            let v: Value = serde_json::from_str(&body).unwrap();
+            assert_eq!(v["entry"]["key"], "pref.tone");
+            assert_eq!(v["entry"]["version"], 1);
+            let (status, body) = http_get(port, "/api/memory");
+            assert_eq!(status, 200);
+            let v: Value = serde_json::from_str(&body).unwrap();
+            assert_eq!(v["count"], 1);
+            assert_eq!(v["entries"][0]["value"], "warm");
+
+            // Agent Card: signed, and the signature verifies
+            // against this Twin.
+            let (status, body) = http_get(port, "/api/card");
+            assert_eq!(status, 200);
+            let v: Value = serde_json::from_str(&body).unwrap();
+            assert_eq!(v["card"]["name"], "Guy");
+            let signed: acm_twin::SignedAgentCard =
+                serde_json::from_value(v["card"].clone()).unwrap();
+            assert!(verify_signed_card(&signed, Some(&twin_id)).is_ok());
+
+            // Chat: a real assistant turn through the wired
+            // ChatSession — persona, history, Twin Memory recall —
+            // with visible tool steps, then the history persists.
+            let (status, body) = http_post(
+                port,
+                "/api/chat",
+                r#"{"message":"Summarise what Twin Memory is for"}"#,
+            );
+            assert_eq!(status, 200, "{body}");
+            let v: Value = serde_json::from_str(&body).unwrap();
+            assert!(v["answer"].as_str().unwrap().contains("[local summary]"));
+            // The routed device is this Twin: known_devices() names
+            // the local device by its Twin id.
+            assert_eq!(v["ran_on"], twin_id);
+            assert!(v["summary_recorded"].as_bool().unwrap());
+            assert!(v["tools_used"].as_array().unwrap().is_empty());
+            assert!(v["backend"].as_str().unwrap().contains("local"));
+            assert!(!v["steps"].as_array().unwrap().is_empty());
+            let (status, body) = http_get(port, "/api/chat/history");
+            assert_eq!(status, 200);
+            let v: Value = serde_json::from_str(&body).unwrap();
+            assert_eq!(v["count"], 2);
+            assert_eq!(v["messages"][0]["role"], "user");
+
+            // A summary of that turn is now in Twin Memory.
+            let (status, body) = http_get(port, "/api/memory");
+            assert_eq!(status, 200);
+            let v: Value = serde_json::from_str(&body).unwrap();
+            assert!(v["count"].as_u64().unwrap() >= 2);
+            assert!(v["entries"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|e| e["key"].as_str().unwrap().starts_with("turn.summary.")));
+
+            // Reminders: the chat tool creates a real signed one in
+            // Twin Memory, the Reminders page lists it (merged with
+            // the local file store), and marking it done works
+            // through the same merged endpoint.
+            let (status, body) = http_post(
+                port,
+                "/api/chat",
+                r#"{"message":"Remind me to check the oven in 10 minutes"}"#,
+            );
+            assert_eq!(status, 200, "{body}");
+            let v: Value = serde_json::from_str(&body).unwrap();
+            assert_eq!(v["tools_used"], json!(["reminder"]));
+            assert!(v["answer"].as_str().unwrap().contains("check the oven"));
+            let (status, body) = http_get(port, "/api/reminders");
+            assert_eq!(status, 200);
+            let v: Value = serde_json::from_str(&body).unwrap();
+            let reminders = v["reminders"].as_array().unwrap();
+            assert_eq!(reminders.len(), 1);
+            assert_eq!(reminders[0]["text"], "check the oven");
+            assert_eq!(reminders[0]["source"], "twin_memory");
+            assert_eq!(reminders[0]["done"], false);
+            // The reminder is a signed Twin Memory entry too.
+            let (status, body) = http_get(port, "/api/memory");
+            assert_eq!(status, 200);
+            let v: Value = serde_json::from_str(&body).unwrap();
+            assert!(v["entries"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|e| e["key"].as_str().unwrap().starts_with("reminder.")));
+            // "What reminders do I have?" lists pending ones, not
+            // just the due ones.
+            let (status, body) = http_post(
+                port,
+                "/api/chat",
+                r#"{"message":"What reminders do I have?"}"#,
+            );
+            assert_eq!(status, 200, "{body}");
+            let v: Value = serde_json::from_str(&body).unwrap();
+            assert_eq!(v["tools_used"], json!(["reminder"]));
+            assert!(v["answer"].as_str().unwrap().contains("check the oven"));
+            // Mark it done through the merged endpoint.
+            let id = reminders[0]["id"].as_str().unwrap();
+            let (status, body) = http_post(port, &format!("/api/reminders/{id}/done"), "{}");
+            assert_eq!(status, 200, "{body}");
+            let (status, body) = http_get(port, "/api/reminders");
+            assert_eq!(status, 200);
+            let v: Value = serde_json::from_str(&body).unwrap();
+            assert_eq!(v["reminders"][0]["done"], true);
+
+            // Routing tool: private model work stays on this Twin.
+            let (status, body) = http_post(
+                port,
+                "/api/chat",
+                r#"{"message":"Which device should run this model summary?"}"#,
+            );
+            assert_eq!(status, 200, "{body}");
+            let v: Value = serde_json::from_str(&body).unwrap();
+            assert_eq!(v["tools_used"], json!(["route_work"]));
+            assert!(v["answer"].as_str().unwrap().contains("this-node"));
+            assert!(v["answer"]
+                .as_str()
+                .unwrap()
+                .contains("Private work stays on paired devices"));
+
+            // "What do you remember?" lists the real store.
+            let (status, body) = http_post(
+                port,
+                "/api/chat",
+                r#"{"message":"What do you remember about me?"}"#,
+            );
+            assert_eq!(status, 200, "{body}");
+            let v: Value = serde_json::from_str(&body).unwrap();
+            assert_eq!(v["tools_used"], json!(["memory_search"]));
+            assert!(v["answer"].as_str().unwrap().contains("pref.tone"));
+
+            // Unknown routes and bad input are honest errors, not
+            // fake pages.
+            let (status, _) = http_get(port, "/api/nope");
+            assert_eq!(status, 404);
+            let (status, body) = http_post(port, "/api/chat", r#"{"message":""}"#);
+            assert_eq!(status, 400, "{body}");
+            let (status, _) = http_post(port, "/api/chat", "not json");
+            assert_eq!(status, 400);
+
+            // MCP is off until asked.
+            let (status, body) = http_get(port, "/api/mcp");
+            assert_eq!(status, 200);
+            let v: Value = serde_json::from_str(&body).unwrap();
+            assert_eq!(v["running"], false);
+        };
+        let outcome = tokio::task::spawn_blocking(run).await;
+        server.abort();
+        outcome.unwrap();
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn chat_history_survives_reload() {
+        let (_guard, dir) = use_temp_home("reload");
+        let app = App {
+            inner: Arc::new(Mutex::new(App::load().unwrap())),
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(serve_listener(listener, app.clone()));
+        let run = move || {
+            let (status, _) = http_post(port, "/api/chat", r#"{"message":"Hello there"}"#);
+            assert_eq!(status, 200);
+        };
+        tokio::task::spawn_blocking(run).await.unwrap();
+        server.abort();
+        // A fresh App on the same files loads the saved history.
+        let again = App {
+            inner: Arc::new(Mutex::new(App::load().unwrap())),
+        };
+        assert_eq!(again.lock().session.conversation().len(), 2);
+        // And the turn summary survived in Twin Memory too.
+        assert!(again
+            .lock()
+            .memory
+            .entries()
+            .keys()
+            .any(|k| k.starts_with("turn.summary.")));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn chat_without_model_refuses_with_the_fix() {
+        // The product default: mistral.rs, with no model installed.
+        // Chat is refused with the one command that fixes it, while
+        // the tools still work — never answered as if a model were
+        // there.
+        let _guard = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = temp_dir("nomodel");
+        std::env::set_var("ACM_TWIN_KEY", dir.join("twin.key"));
+        std::env::set_var("ACM_AI_BACKEND", "mistral");
+        std::env::set_var("ACM_MODEL_DIR", dir.join("no-such-model-dir"));
+        let app = App {
+            inner: Arc::new(Mutex::new(App::load().unwrap())),
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(serve_listener(listener, app.clone()));
+        let run = move || {
+            // Status names the missing model honestly.
+            let (status, body) = http_get(port, "/api/status");
+            assert_eq!(status, 200);
+            let v: Value = serde_json::from_str(&body).unwrap();
+            assert!(v["chat_backend"]
+                .as_str()
+                .unwrap()
+                .contains("no model installed"));
+
+            // Plain chat is refused, HTTP 200, with the fix.
+            let (status, body) = http_post(port, "/api/chat", r#"{"message":"Hello there"}"#);
+            assert_eq!(status, 200, "{body}");
+            let v: Value = serde_json::from_str(&body).unwrap();
+            assert_eq!(v["ok"], false);
+            assert_eq!(v["error_kind"], "no_model");
+            assert!(v["answer"]
+                .as_str()
+                .unwrap()
+                .contains("bash scripts/download-model.sh"));
+            // The refused turn is not recorded as history.
+            let (status, body) = http_get(port, "/api/chat/history");
+            assert_eq!(status, 200);
+            let v: Value = serde_json::from_str(&body).unwrap();
+            assert_eq!(v["count"], 0);
+
+            // Tools still work with no model.
+            let (status, body) = http_post(
+                port,
+                "/api/chat",
+                r#"{"message":"Remind me to water the plants in 30 minutes"}"#,
+            );
+            assert_eq!(status, 200, "{body}");
+            let v: Value = serde_json::from_str(&body).unwrap();
+            assert_eq!(v["ok"], true);
+            assert_eq!(v["tools_used"], json!(["reminder"]));
+            assert!(v["answer"].as_str().unwrap().contains("water the plants"));
+        };
+        let outcome = tokio::task::spawn_blocking(run).await;
+        server.abort();
+        outcome.unwrap();
+        fs::remove_dir_all(&dir).unwrap();
+    }
+}
+```
+
 ## `acm-node/src/main.rs`
 
 ```rust
@@ -11007,11 +17700,18 @@ fn write_canonical(v: &serde_json::Value, out: &mut String) -> Result<(), A2aErr
             out.push(']');
         }
         serde_json::Value::Object(map) => {
-            // serde_json::Map iterates in byte-lexicographic key order
-            // (BTreeMap); that equals RFC 8785's UTF-16 code-unit
-            // order for ASCII keys, which is all we emit.
+            // Sort the keys explicitly. serde_json::Map only
+            // iterates in sorted order when it is backed by a
+            // BTreeMap; with the `preserve_order` feature it keeps
+            // insertion order instead, and any crate in this
+            // workspace enabling that feature (e.g. via
+            // --all-features) would silently break canonical
+            // output. Byte order equals RFC 8785's UTF-16
+            // code-unit order for ASCII keys, which is all we emit.
+            let mut entries: Vec<(&String, &serde_json::Value)> = map.iter().collect();
+            entries.sort_by(|(a, _), (b, _)| a.as_bytes().cmp(b.as_bytes()));
             out.push('{');
-            for (i, (k, val)) in map.iter().enumerate() {
+            for (i, (k, val)) in entries.into_iter().enumerate() {
                 if i > 0 {
                     out.push(',');
                 }
@@ -17893,6 +24593,16 @@ mod tests {
 [workspace]
 resolver = "2"
 members = ["acm-ai", "acm-core", "acm-net", "acm-node", "acm-twin"]
+
+[profile.release]
+# v0.1.0 release profile: optimised, symbols stripped so the
+# download stays small. LTO is intentionally off: the iroh /
+# mistral.rs trees make fat LTO very slow for little gain at
+# this size. `cargo build --release` is the release build;
+# see scripts/build-release.sh for the per-OS story.
+opt-level = 3
+debug = false
+strip = true
 ```
 
 ## `acm-ai/Cargo.toml`
@@ -17978,10 +24688,11 @@ acm-ai = { path = "../acm-ai" }
 acm-core = { path = "../acm-core" }
 acm-net = { path = "../acm-net" }
 acm-twin = { path = "../acm-twin" }
+libc = "0.2"
 mdns-sd = "0.14"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "time"] }
 ```
 
 ## `acm-twin/Cargo.toml`

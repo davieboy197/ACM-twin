@@ -72,13 +72,36 @@ impl Assistant {
         devices: &[KnownDevice],
         backend: &dyn AiBackend,
     ) -> Result<AssistantTurn, AiTaskError> {
+        self.turn_with_context(user_message, task_id, sensitivity, devices, backend, "")
+    }
+
+    /// Run one turn with extra context prepended to the prompt —
+    /// the persona's system prompt and recalled past summaries
+    /// from Twin Memory, supplied by the chat session. The extra
+    /// context is part of the prompt the model sees, so the
+    /// answer is grounded in who the assistant is and what it
+    /// remembers. An empty `extra_context` behaves exactly like
+    /// [`Assistant::turn`].
+    pub fn turn_with_context(
+        &mut self,
+        user_message: &str,
+        task_id: &str,
+        sensitivity: Sensitivity,
+        devices: &[KnownDevice],
+        backend: &dyn AiBackend,
+        extra_context: &str,
+    ) -> Result<AssistantTurn, AiTaskError> {
         self.conversation.add_user(user_message);
 
         // RAG: memories relevant to this message, prepended as context.
         let (rag_prompt, memories_used) =
             ask_with_memory(user_message, &self.memory, backend).map_err(AiTaskError::Backend)?;
         let history = self.conversation.build_prompt();
-        let full_prompt = format!("{rag_prompt}\n\nConversation:\n{history}");
+        let full_prompt = if extra_context.trim().is_empty() {
+            format!("{rag_prompt}\n\nConversation:\n{history}")
+        } else {
+            format!("{extra_context}\n\n{rag_prompt}\n\nConversation:\n{history}")
+        };
 
         // Route first, generate second. run_ai_task owns the routing;
         // the prompt is never handed to a backend before it succeeds.

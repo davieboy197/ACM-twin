@@ -195,6 +195,71 @@ pub fn summarise_turn(task_id: &str, user_message: &str, answer: &str) -> Option
     })
 }
 
+/// Load past turn summaries out of a Twin Memory store, ranked
+/// by relevance to `query` — the cross-session memory read side.
+///
+/// Every `turn.summary.*` entry is parsed back into a
+/// [`TurnSummary`]; entries that do not parse are skipped, so one
+/// damaged entry cannot break recall. Ranking is deliberately
+/// simple keyword overlap (shared words longer than 2 letters
+/// between the query and the summary + facts), best first, capped
+/// at `limit`. No embeddings, no model: recall works with no
+/// model installed, which is the point — memory is the Twin's,
+/// not the model's.
+///
+/// A summary is only as true as the turn it came from, and a
+/// signature only proves the Twin signed it. The caller shows
+/// recalled summaries as "what I remember", never as verified
+/// fact.
+pub fn load_past_summaries(store: &TwinMemoryStore, query: &str, limit: usize) -> Vec<TurnSummary> {
+    if limit == 0 {
+        return Vec::new();
+    }
+    let words: Vec<String> = query
+        .split_whitespace()
+        .map(|w| w.to_lowercase())
+        .filter(|w| w.len() > 2)
+        .collect();
+    let mut scored: Vec<(usize, TurnSummary)> = Vec::new();
+    for (key, entry) in store.entries() {
+        if !key.starts_with("turn.summary.") {
+            continue;
+        }
+        let Ok(summary) = serde_json::from_str::<TurnSummary>(&entry.value) else {
+            continue;
+        };
+        let haystack = format!("{} {}", summary.summary, summary.facts.join(" ")).to_lowercase();
+        let score = words
+            .iter()
+            .filter(|w| haystack.contains(w.as_str()))
+            .count();
+        // With no query words (or a query of only short words),
+        // every summary scores 0 and ties keep store (key) order.
+        scored.push((score, summary));
+    }
+    // Best score first; ties keep store order (sort_by_key is stable).
+    scored.sort_by_key(|a| std::cmp::Reverse(a.0));
+    scored.truncate(limit);
+    scored.into_iter().map(|(_, s)| s).collect()
+}
+
+/// Render recalled summaries as a context block for the model
+/// prompt — and for the user to see what the assistant is
+/// remembering. Empty when there is nothing to remember.
+pub fn past_context_block(summaries: &[TurnSummary]) -> String {
+    if summaries.is_empty() {
+        return String::new();
+    }
+    let mut out = String::from("Things I remember from earlier conversations:\n");
+    for s in summaries {
+        out.push_str(&format!("- {}\n", s.summary));
+        for fact in &s.facts {
+            out.push_str(&format!("  - {fact}\n"));
+        }
+    }
+    out.trim_end().to_string()
+}
+
 /// Records finished turns as signed Twin Memory entries.
 ///
 /// Built once per assistant (or per session) and handed to the
@@ -488,5 +553,69 @@ mod tests {
         let value = summary.to_value().unwrap();
         let back: TurnSummary = serde_json::from_str(&value).unwrap();
         assert_eq!(back, summary);
+    }
+
+    #[test]
+    fn past_summaries_load_ranked_by_query() {
+        let twin = TwinIdentity::generate();
+        let mut store = TwinMemoryStore::new(&twin);
+        let mut s = summariser(&twin, &mut store);
+        s.record("turn-1", "My favourite colour is blue.", "Noted, blue.")
+            .unwrap();
+        s.record(
+            "turn-2",
+            "I like gardening on weekends.",
+            "Gardening noted.",
+        )
+        .unwrap();
+        drop(s);
+        let past = load_past_summaries(&store, "favourite colour", 5);
+        assert_eq!(past.len(), 2);
+        assert_eq!(past[0].task_id, "turn-1");
+        assert_eq!(past[1].task_id, "turn-2");
+        assert_eq!(load_past_summaries(&store, "favourite colour", 1).len(), 1);
+        assert!(load_past_summaries(&store, "anything", 0).is_empty());
+    }
+
+    #[test]
+    fn past_context_block_lists_summaries_and_facts() {
+        let twin = TwinIdentity::generate();
+        let mut store = TwinMemoryStore::new(&twin);
+        let mut s = summariser(&twin, &mut store);
+        s.record("turn-1", "My favourite colour is blue.", "Noted, blue.")
+            .unwrap();
+        drop(s);
+        let past = load_past_summaries(&store, "colour", 3);
+        let block = past_context_block(&past);
+        assert!(block.contains("Things I remember"));
+        assert!(block.contains("Noted, blue"));
+        assert!(block.contains("favourite colour"));
+        assert!(past_context_block(&[]).is_empty());
+    }
+
+    #[test]
+    fn damaged_summary_entries_are_skipped_not_fatal() {
+        let twin = TwinIdentity::generate();
+        let mut store = TwinMemoryStore::new(&twin);
+        let mut s = summariser(&twin, &mut store);
+        s.record("turn-1", "My favourite colour is blue.", "Noted, blue.")
+            .unwrap();
+        drop(s);
+        // A damaged entry under the same prefix: hand-written,
+        // bad JSON. Recall must skip it, not fail.
+        let mut delta = TwinMemoryStore::new(&twin);
+        delta
+            .set(
+                &twin,
+                "turn.summary.broken",
+                "{not json",
+                false,
+                &DeviceId("desktop".into()),
+            )
+            .unwrap();
+        store.merge(&delta, TrustLevel::Paired);
+        let past = load_past_summaries(&store, "colour", 5);
+        assert_eq!(past.len(), 1);
+        assert_eq!(past[0].task_id, "turn-1");
     }
 }
