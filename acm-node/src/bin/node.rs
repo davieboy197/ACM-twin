@@ -51,11 +51,34 @@
 //! module's honest limits. Like everything else here, a live sync
 //! is unproven in this sandbox (UDP is blocked); run it on real
 //! hardware with `ACM_NET_LIVE=1` tests as the guide.
+//!
+//! A2A (`a2a-card` / `a2a-listen` / `a2a-send`): the Twin's A2A
+//! Agent Card (A2A v1.0, `acm-twin::a2a`), signed by the Twin key,
+//! and one A2A task exchange over the same iroh channel. The
+//! listener sends its signed card as the first frame after pairing;
+//! the sender verifies the card (the `kid` must be the peer's
+//! endpoint id) before sending a `SendMessage` JSON-RPC request,
+//! and the listener answers with a completed (or failed) Task.
+//! The exchange is JSON-RPC 2.0 over iroh frames — no HTTPS, no
+//! central server. A live two-machine A2A exchange is unproven in
+//! this sandbox, like the rest of the live transport; the
+//! round-trip is covered in-process by the `acm-twin` tests.
+//!
+//! MCP (`mcp-serve`): the Twin as an MCP server over stdio
+//! (`acm-ai::mcp`, protocol 2025-06-18), with the real signed
+//! Twin Memory store and the real attestation verifier wired in
+//! (`mcp_wiring.rs`). Paired device ids for the Twin gate come
+//! from `$ACM_MCP_PAIRED_DEVICES` (comma-separated hex device
+//! ids); with it unset, every caller is untrusted and only
+//! public work runs. Memory written over MCP is saved to
+//! `twin-memory.json` after each line.
 
+use std::cell::RefCell;
 use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::io::{BufRead, Write};
 use std::net::{IpAddr, SocketAddr, UdpSocket};
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use acm_ai::{run_ai_task, AiKind, AiTask, LocalBackend};
@@ -63,8 +86,15 @@ use acm_core::{fresh_nonce, Capability, DeviceId, KnownDevice, SignedHandshake, 
 use acm_net::{EndpointId, FramedChannel, IrohTransport, PairingSession};
 use acm_twin::revocation::RevocationList;
 use acm_twin::sync::{FrameTransport, SyncError, SyncedMemory};
-use acm_twin::{TwinIdentity, TwinMemoryStore};
+use acm_twin::{
+    build_send_message_request, parse_send_message_response, sign_agent_card, verify_signed_card,
+    A2aMessage, A2aServer, AgentCard, PairedDevice, SignedAgentCard, TwinContext, TwinId,
+    TwinIdentity, TwinMemoryStore, TwinProfile,
+};
 use serde_json::json;
+
+#[path = "mcp_wiring/mod.rs"]
+mod mcp_wiring;
 
 const KEY_BYTES: usize = 64;
 
@@ -150,6 +180,14 @@ fn usage() -> ! {
         "  node sync-listen [port]                  wait for memory sync (paired peers only)"
     );
     eprintln!("  node sync-send <endpoint-id> <socket-addr>");
+    eprintln!(
+        "  node a2a-card                             print this Twin's signed A2A Agent Card"
+    );
+    eprintln!(
+        "  node a2a-listen [port]                   wait for A2A task exchanges (paired peers)"
+    );
+    eprintln!("  node a2a-send <endpoint-id> <socket-addr> <message words...>");
+    eprintln!("  node mcp-serve                           Twin as MCP server on stdio");
     eprintln!();
     eprintln!("Twin key file: $ACM_TWIN_KEY, else ./twin.key (created on first run).");
     eprintln!("Paired peers: $ACM_TWIN_PAIRED, else ./paired.json (written by listen).");
@@ -227,6 +265,41 @@ async fn main() {
             };
             run_sync_send(peer_id, addr).await
         }
+        Some("a2a-card") => run_a2a_card(),
+        Some("a2a-listen") => {
+            let port = match args.get(1) {
+                Some(p) => match p.parse::<u16>() {
+                    Ok(n) => n,
+                    Err(_) => {
+                        eprintln!("bad port: {p}");
+                        usage();
+                    }
+                },
+                None => 0,
+            };
+            run_a2a_listen(port).await
+        }
+        Some("a2a-send") => {
+            if args.len() < 4 {
+                usage();
+            }
+            let peer_id = match args[1].parse::<EndpointId>() {
+                Ok(id) => id,
+                Err(e) => {
+                    eprintln!("bad endpoint id '{}': {e}", args[1]);
+                    usage();
+                }
+            };
+            let addr = match args[2].parse::<SocketAddr>() {
+                Ok(a) => a,
+                Err(e) => {
+                    eprintln!("bad socket address '{}': {e}", args[2]);
+                    usage();
+                }
+            };
+            run_a2a_send(peer_id, addr, args[3..].join(" ")).await
+        }
+        Some("mcp-serve") => run_mcp_serve(),
         _ => usage(),
     };
     if let Err(e) = result {
@@ -305,69 +378,12 @@ async fn run_listen(port: u16) -> Result<(), String> {
         let remote = channel.remote_id();
         println!("\nconnection from {remote}");
 
-        // 1. Hello: the sender states its id; it must match the
-        //    TLS-authenticated endpoint id.
-        let hello = match channel.recv_frame().await {
-            Ok(Some(frame)) => frame,
-            Ok(None) => {
-                println!("  peer went away before hello");
-                continue;
-            }
-            Err(e) => {
-                println!("  hello read failed: {e}");
-                continue;
-            }
+        // 1–3. Hello, pairing code + nonce, auth. Shared with
+        //    `a2a-listen`; see `listener_pair`.
+        let remote = match listener_pair(&mut channel, remote).await {
+            Ok(remote) => remote,
+            Err(_) => continue,
         };
-        let hello_id = serde_json::from_slice::<serde_json::Value>(&hello)
-            .ok()
-            .and_then(|v| v.get("hello")?.as_str().map(String::from));
-        if hello_id.as_deref() != Some(remote.to_string().as_str()) {
-            let _ = channel
-                .send_frame(
-                    json!({"status":"rejected","reason":"hello id does not match the authenticated endpoint id"})
-                        .to_string()
-                        .as_bytes(),
-                )
-                .await;
-            println!("  rejected: hello id {hello_id:?} != authenticated {remote}");
-            continue;
-        }
-
-        // 2. Fresh pairing code for this connection, and a nonce.
-        let session = PairingSession::start();
-        println!(
-            "  pairing code (type it on the sender): {}",
-            session.code_display()
-        );
-        let nonce = fresh_nonce();
-        if channel.send_frame(&nonce).await.is_err() {
-            println!("  could not send the nonce challenge");
-            continue;
-        }
-
-        // 3. Auth: code + signed handshake over the nonce.
-        let auth = match channel.recv_frame().await {
-            Ok(Some(frame)) => frame,
-            _ => {
-                println!("  peer went away before auth");
-                continue;
-            }
-        };
-        let reply = authenticate(&session, &auth, &remote);
-        let authed = reply["status"] == "ok";
-        if channel
-            .send_frame(reply.to_string().as_bytes())
-            .await
-            .is_err()
-        {
-            println!("  could not send the auth result");
-            continue;
-        }
-        if !authed {
-            println!("  rejected: {}", reply["reason"].as_str().unwrap_or("?"));
-            continue;
-        }
-        println!("  paired with {remote}");
         note_paired(&paired_path(), &remote.to_string());
 
         // 4. One task, routed by the existing rules, run locally.
@@ -474,24 +490,87 @@ fn parse_handshake(v: &serde_json::Value) -> Result<SignedHandshake, String> {
     })
 }
 
-async fn run_send(peer_id: EndpointId, addr: SocketAddr, task_text: String) -> Result<(), String> {
-    let twin = load_or_create_twin(&key_path())?;
-    let twin_id = twin.twin_id().0.clone();
-    let transport = IrohTransport::open(&twin.signing_private_key_bytes())
-        .await
-        .map_err(|e| e.to_string())?;
+/// The listener side of pairing, shared by `listen` and
+/// `a2a-listen`: hello check, fresh pairing code + nonce, then
+/// code + signed handshake. Prints stage diagnostics itself and
+/// returns the authenticated remote id on success; callers just
+/// `continue` on `Err`.
+async fn listener_pair(
+    channel: &mut FramedChannel,
+    remote: EndpointId,
+) -> Result<EndpointId, String> {
+    // 1. Hello: the sender states its id; it must match the
+    //    TLS-authenticated endpoint id.
+    let hello = match channel.recv_frame().await {
+        Ok(Some(frame)) => frame,
+        Ok(None) => {
+            println!("  peer went away before hello");
+            return Err("peer went away before hello".into());
+        }
+        Err(e) => {
+            println!("  hello read failed: {e}");
+            return Err(format!("hello read failed: {e}"));
+        }
+    };
+    let hello_id = serde_json::from_slice::<serde_json::Value>(&hello)
+        .ok()
+        .and_then(|v| v.get("hello")?.as_str().map(String::from));
+    if hello_id.as_deref() != Some(remote.to_string().as_str()) {
+        let _ = channel
+            .send_frame(
+                json!({"status":"rejected","reason":"hello id does not match the authenticated endpoint id"})
+                    .to_string()
+                    .as_bytes(),
+            )
+            .await;
+        println!("  rejected: hello id {hello_id:?} != authenticated {remote}");
+        return Err("hello id does not match the authenticated endpoint id".into());
+    }
+
+    // 2. Fresh pairing code for this connection, and a nonce.
+    let session = PairingSession::start();
     println!(
-        "our endpoint id (= Twin id): {}",
-        transport.endpoint_id_hex()
+        "  pairing code (type it on the sender): {}",
+        session.code_display()
     );
-    println!("dialling {peer_id} at {addr} …");
-    let mut channel = transport
-        .open_channel(acm_net::peer_addr(peer_id, &[addr]))
+    let nonce = fresh_nonce();
+    if channel.send_frame(&nonce).await.is_err() {
+        println!("  could not send the nonce challenge");
+        return Err("could not send the nonce challenge".into());
+    }
+
+    // 3. Auth: code + signed handshake over the nonce.
+    let auth = match channel.recv_frame().await {
+        Ok(Some(frame)) => frame,
+        _ => {
+            println!("  peer went away before auth");
+            return Err("peer went away before auth".into());
+        }
+    };
+    let reply = authenticate(&session, &auth, &remote);
+    let authed = reply["status"] == "ok";
+    if channel
+        .send_frame(reply.to_string().as_bytes())
         .await
-        .map_err(|e| {
-            format!("connect failed: {e} (is the listener running, and is the address right?)")
-        })?;
-    println!("connected to {peer_id}");
+        .is_err()
+    {
+        println!("  could not send the auth result");
+        return Err("could not send the auth result".into());
+    }
+    if !authed {
+        let reason = reply["reason"].as_str().unwrap_or("?");
+        println!("  rejected: {reason}");
+        return Err(reason.to_string());
+    }
+    println!("  paired with {remote}");
+    Ok(remote)
+}
+
+/// The sender side of pairing, shared by `send` and `a2a-send`:
+/// hello, nonce challenge, then the user types the code shown on
+/// the listener and we prove we hold the Twin key.
+async fn sender_pair(channel: &mut FramedChannel, twin: &TwinIdentity) -> Result<(), String> {
+    let twin_id = twin.twin_id().0.clone();
 
     // 1. Hello with our id.
     channel
@@ -554,6 +633,234 @@ async fn run_send(peer_id: EndpointId, addr: SocketAddr, task_text: String) -> R
             auth_json["reason"].as_str().unwrap_or("?")
         ));
     }
+    Ok(())
+}
+
+// ── A2A: signed Agent Card + one task exchange ──────────────────────
+//
+// The card is derived from this Twin's signed manifest (see
+// `acm-twin::a2a`). `a2a-card` prints it. `a2a-listen` pairs as
+// usual, then sends its signed card as the first frame and answers
+// one `SendMessage` JSON-RPC request per connection with a Task
+// run by the local AI backend. `a2a-send` pairs, verifies the
+// card against the peer's authenticated endpoint id, then sends
+// one `SendMessage` and prints the Task. One exchange per
+// connection; run `a2a-send` again for another task.
+
+/// Build this Twin's manifest for the card. The card only uses the
+/// profile name and the Twin id, so the context is empty and no
+/// devices are listed; the manifest is signed and verified in the
+/// usual way before the card is derived from it.
+fn twin_manifest_for_card(twin: &TwinIdentity) -> Result<AgentCard, String> {
+    let manifest = twin
+        .sign_manifest(TwinProfile::new("Guy"), TwinContext::new(), vec![])
+        .map_err(|e| e.to_string())?;
+    AgentCard::from_manifest(&manifest).map_err(|e| e.to_string())
+}
+
+fn run_a2a_card() -> Result<(), String> {
+    let twin = load_or_create_twin(&key_path())?;
+    let card = twin_manifest_for_card(&twin)?;
+    let signed = sign_agent_card(&twin, &card).map_err(|e| e.to_string())?;
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&signed).map_err(|e| e.to_string())?
+    );
+    Ok(())
+}
+
+async fn run_a2a_listen(port: u16) -> Result<(), String> {
+    let twin = load_or_create_twin(&key_path())?;
+    let twin_id = twin.twin_id().0.clone();
+    let transport = IrohTransport::open_with_port(&twin.signing_private_key_bytes(), port)
+        .await
+        .map_err(|e| e.to_string())?;
+    println!("ACM node A2A listener");
+    println!("  endpoint id (= Twin id): {}", transport.endpoint_id_hex());
+    println!("  relays: disabled (local-only)");
+    if let Some(addr) = first_ip_addr(&transport) {
+        println!("  listening on: {addr}");
+        println!(
+            "  dial from localhost: node a2a-send {} 127.0.0.1:{} <message>",
+            transport.endpoint_id_hex(),
+            addr.port()
+        );
+    }
+    println!("  waiting for connections (Ctrl-C to stop)…");
+
+    loop {
+        let mut channel = match transport.accept_channel().await {
+            Ok(ch) => ch,
+            Err(e) => {
+                eprintln!("accept failed: {e}");
+                continue;
+            }
+        };
+        let remote = channel.remote_id();
+        println!("\nconnection from {remote}");
+        let remote = match listener_pair(&mut channel, remote).await {
+            Ok(remote) => remote,
+            Err(_) => continue,
+        };
+        note_paired(&paired_path(), &remote.to_string());
+
+        // First frame after pairing: our signed Agent Card, so the
+        // peer can check who it is talking to before sending a task.
+        let card = match twin_manifest_for_card(&twin)
+            .and_then(|card| sign_agent_card(&twin, &card).map_err(|e| e.to_string()))
+        {
+            Ok(signed) => signed,
+            Err(e) => {
+                println!("  could not build our Agent Card: {e}");
+                continue;
+            }
+        };
+        let card_bytes = match serde_json::to_vec(&card) {
+            Ok(b) => b,
+            Err(e) => {
+                println!("  could not serialize our Agent Card: {e}");
+                continue;
+            }
+        };
+        if channel.send_frame(&card_bytes).await.is_err() {
+            println!("  could not send our Agent Card");
+            continue;
+        }
+        println!(
+            "  sent signed Agent Card ({}), awaiting one A2A task",
+            card.card.name
+        );
+
+        // One A2A task exchange: a JSON-RPC 2.0 SendMessage frame,
+        // answered with a Task. The task runs through the same
+        // routing as `listen`: Private, local backend only.
+        let request_frame = match channel.recv_frame().await {
+            Ok(Some(frame)) => frame,
+            _ => {
+                println!("  peer went away before the A2A request");
+                continue;
+            }
+        };
+        let request_text = String::from_utf8_lossy(&request_frame).into_owned();
+        let twin_id_for_task = twin_id.clone();
+        let mut server = A2aServer::new();
+        let response = server.handle_request(&request_text, &|prompt: &str| {
+            let known = known_devices(&twin_id_for_task);
+            let ai = AiTask {
+                id: format!(
+                    "a2a-{}",
+                    SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .map(|d| d.as_secs())
+                        .unwrap_or(0)
+                ),
+                prompt: prompt.to_string(),
+                sensitivity: acm_core::Sensitivity::Private,
+                kind: AiKind::Summarise,
+                model: None,
+            };
+            run_ai_task(&ai, &known, &LocalBackend)
+                .map(|r| r.output)
+                .map_err(|e| e.to_string())
+        });
+        println!("  A2A task answered");
+        if channel.send_frame(response.as_bytes()).await.is_err() {
+            println!("  could not send the A2A response");
+            continue;
+        }
+        let _ = channel.finish();
+    }
+}
+
+async fn run_a2a_send(peer_id: EndpointId, addr: SocketAddr, text: String) -> Result<(), String> {
+    let twin = load_or_create_twin(&key_path())?;
+    let transport = IrohTransport::open(&twin.signing_private_key_bytes())
+        .await
+        .map_err(|e| e.to_string())?;
+    println!(
+        "our endpoint id (= Twin id): {}",
+        transport.endpoint_id_hex()
+    );
+    println!("dialling {peer_id} at {addr} …");
+    let mut channel = transport
+        .open_channel(acm_net::peer_addr(peer_id, &[addr]))
+        .await
+        .map_err(|e| {
+            format!("connect failed: {e} (is the listener running, and is the address right?)")
+        })?;
+    println!("connected to {peer_id}");
+    sender_pair(&mut channel, &twin).await?;
+    println!("paired with {peer_id}");
+
+    // First frame after pairing: the peer's signed Agent Card.
+    // It is only trusted if the signature checks out AND the `kid`
+    // is the peer we just authenticated over TLS.
+    let card_frame = match channel.recv_frame().await.map_err(|e| e.to_string())? {
+        Some(frame) => frame,
+        None => return Err("listener closed the connection before sending its Agent Card".into()),
+    };
+    let signed_card: SignedAgentCard = serde_json::from_slice(&card_frame)
+        .map_err(|e| format!("peer sent a card that is not a signed Agent Card: {e}"))?;
+    verify_signed_card(&signed_card, Some(&peer_id.to_string()))
+        .map_err(|e| format!("peer's Agent Card failed verification: {e}"))?;
+    println!(
+        "verified Agent Card for '{}' (Twin {})",
+        signed_card.card.name, peer_id
+    );
+
+    // One A2A task exchange: a SendMessage request, answered with
+    // a Task.
+    let message_id = format!(
+        "msg-{}",
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0)
+    );
+    let message = A2aMessage::user_text(&message_id, &text);
+    let request = build_send_message_request(&format!("req-{message_id}"), &message)
+        .map_err(|e| e.to_string())?;
+    channel
+        .send_frame(request.as_bytes())
+        .await
+        .map_err(|e| e.to_string())?;
+    let reply_frame = match channel.recv_frame().await.map_err(|e| e.to_string())? {
+        Some(frame) => frame,
+        None => return Err("listener closed the connection before answering".into()),
+    };
+    let reply_text = String::from_utf8_lossy(&reply_frame).into_owned();
+    let task = parse_send_message_response(&reply_text).map_err(|e| e.to_string())?;
+    println!("task {}: {:?}", task.id, task.status.state);
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&task).map_err(|e| e.to_string())?
+    );
+    let _ = channel.finish();
+    transport.close().await;
+    Ok(())
+}
+
+async fn run_send(peer_id: EndpointId, addr: SocketAddr, task_text: String) -> Result<(), String> {
+    let twin = load_or_create_twin(&key_path())?;
+    let transport = IrohTransport::open(&twin.signing_private_key_bytes())
+        .await
+        .map_err(|e| e.to_string())?;
+    println!(
+        "our endpoint id (= Twin id): {}",
+        transport.endpoint_id_hex()
+    );
+    println!("dialling {peer_id} at {addr} …");
+    let mut channel = transport
+        .open_channel(acm_net::peer_addr(peer_id, &[addr]))
+        .await
+        .map_err(|e| {
+            format!("connect failed: {e} (is the listener running, and is the address right?)")
+        })?;
+    println!("connected to {peer_id}");
+
+    // 1–3. Hello, nonce, code + handshake. Shared with `a2a-send`;
+    //    see `sender_pair`.
+    sender_pair(&mut channel, &twin).await?;
     println!("paired with {peer_id}");
 
     // 4. The task: always Private — it must only run on a paired device.
@@ -832,6 +1139,85 @@ async fn run_sync_send(peer_id: EndpointId, addr: SocketAddr) -> Result<(), Stri
     Ok(())
 }
 
+/// `mcp-serve`: the Twin as an MCP server over stdio, with the
+/// real signed Twin Memory store and the real attestation
+/// verifier wired in (see `mcp_wiring.rs`).
+///
+/// Paired device ids for the Twin gate come from
+/// `$ACM_MCP_PAIRED_DEVICES` (comma-separated hex device ids).
+/// The gate cares about trust, not scores, so the capability
+/// recorded for each listed device is a placeholder — the real
+/// capability advertisements live in the signed manifest, which
+/// this node does not persist yet. With the variable unset,
+/// every caller is untrusted and only public work runs.
+///
+/// Memory written over MCP is saved to `twin-memory.json`
+/// after each line, so a restart keeps it. Revoked Twin ids
+/// are read from that same store.
+fn run_mcp_serve() -> Result<(), String> {
+    let twin = Rc::new(load_or_create_twin(&key_path())?);
+    let store = Rc::new(RefCell::new(load_or_create_memory(&twin)?));
+    let paired_ids: Vec<String> = std::env::var("ACM_MCP_PAIRED_DEVICES")
+        .unwrap_or_default()
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect();
+    let devices: Vec<KnownDevice> = paired_ids
+        .iter()
+        .map(|id| KnownDevice {
+            id: DeviceId(id.clone()),
+            trust: TrustLevel::Paired,
+            capability: Capability {
+                device_name: id.clone(),
+                cpu_cores: 1,
+                ram_gb: 1.0,
+                has_npu: false,
+                battery_percent: None,
+                plugged_in: true,
+            },
+        })
+        .collect();
+    let paired_devices: Vec<PairedDevice> = paired_ids
+        .iter()
+        .map(|id| PairedDevice::new(DeviceId(id.clone()), TrustLevel::Paired, id))
+        .collect();
+    let (rev_list, _rejected) =
+        RevocationList::collect_from_store(&store.borrow(), &twin.verifying_key());
+    let revoked: Vec<TwinId> = rev_list
+        .entries()
+        .values()
+        .filter_map(|e| e.public_key_hex.clone())
+        .map(TwinId)
+        .collect();
+    let mut server = mcp_wiring::wired_server(
+        &twin.twin_id().0,
+        devices,
+        Rc::clone(&twin),
+        Rc::clone(&store),
+        paired_devices,
+        revoked,
+    );
+    eprintln!(
+        "mcp-serve: Twin {} — reading JSON-RPC lines on stdin",
+        twin.twin_id().0
+    );
+    let stdin = std::io::stdin();
+    for line in stdin.lock().lines() {
+        let line = line.map_err(|e| format!("stdin read failed: {e}"))?;
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        if let Some(reply) = server.handle_line(&line, now) {
+            println!("{reply}");
+        }
+        let _ = store.borrow().save(&memory_path());
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1023,5 +1409,42 @@ mod tests {
         let paired = vec![twin.twin_id().0.clone()];
         let err = sync_peer_allowed(&paired, &list, &twin.twin_id().0).unwrap_err();
         assert!(err.contains("revoked"));
+    }
+
+    #[test]
+    fn a2a_card_for_local_twin_verifies() {
+        let twin = TwinIdentity::generate();
+        let card = twin_manifest_for_card(&twin).unwrap();
+        assert_eq!(card.name, "Guy");
+        assert_eq!(card.supported_interfaces[0].protocol_binding, "JSONRPC");
+        let signed = sign_agent_card(&twin, &card).unwrap();
+        assert!(verify_signed_card(&signed, Some(&twin.twin_id().0)).is_ok());
+    }
+
+    #[test]
+    fn a2a_card_rejected_for_wrong_peer() {
+        let twin = TwinIdentity::generate();
+        let other = TwinIdentity::generate();
+        let card = twin_manifest_for_card(&twin).unwrap();
+        let signed = sign_agent_card(&twin, &card).unwrap();
+        assert!(verify_signed_card(&signed, Some(&other.twin_id().0)).is_err());
+    }
+
+    #[test]
+    fn a2a_task_exchange_roundtrip() {
+        // The same handler `a2a-listen` uses, driven in-process:
+        // one SendMessage in, one completed Task out.
+        let mut server = A2aServer::new();
+        let message = A2aMessage::user_text("msg-1", "summarise my notes");
+        let request = build_send_message_request("req-1", &message).unwrap();
+        let response = server.handle_request(&request, &|prompt: &str| {
+            Ok(format!("summary of: {prompt}"))
+        });
+        let task = parse_send_message_response(&response).unwrap();
+        assert_eq!(task.status.state, acm_twin::TaskState::Completed);
+        assert_eq!(
+            task.artifacts.unwrap()[0].parts[0],
+            acm_twin::A2aPart::text("summary of: summarise my notes")
+        );
     }
 }

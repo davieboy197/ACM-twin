@@ -5,6 +5,7 @@ edition = "2021"
 
 [dependencies]
 acm-core = { path = "../acm-core" }
+acm-twin = { path = "../acm-twin" }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 thiserror = "2.0"

@@ -305,7 +305,85 @@ the sync gate (the gate reads the plain store); `accept_from`
 paired-only accept in the task listener; mDNS wired to iroh
 addresses; any live two-machine test.
 
-## 7. What is still original
+## 7. A2A handshake, MCP server, memory summarisation, GPU routing — a2aproject/A2A, modelcontextprotocol, claude-mem, OpenClaw/zeroclaw
+
+- **A2A** — a2aproject/a2a, Apache-2.0
+  https://github.com/a2aproject/a2a
+  Google's agent-to-agent protocol, now under the Linux
+  Foundation (26,870 stars, December 2026). Each agent
+  publishes an Agent Card and agents talk JSON-RPC 2.0 tasks.
+  A2A itself has no cryptographic identity — it assumes HTTP
+  auth or a registry you trust. That is exactly what the Twin
+  replaces: `acm-twin/src/a2a.rs` derives the card from the
+  signed manifest, signs it JWS-style (EdDSA, JCS
+  canonicalisation, spec §8.3), and the card's interface URL
+  is bound to the Twin id. `node a2a-card` / `a2a-listen` /
+  `a2a-send` carry one `SendMessage` exchange over the iroh
+  channel — no HTTPS, no API key, no central server. Field
+  names were checked against the real v1.0.0 spec and the
+  official Java SDK; nothing was invented. Left out:
+  streaming, push notifications, file/data parts,
+  `ListTasks`/`CancelTask`, `securitySchemes` (auth here is
+  iroh TLS + pairing, not an HTTP scheme). Honest limit: the
+  exchange is proven in-process; a live two-machine exchange
+  is unproven, and the `iroh://` URL is an ACM-local
+  deviation.
+- **MCP** — modelcontextprotocol, MIT (SDKs)
+  https://github.com/modelcontextprotocol
+  The Model Context Protocol is agent↔tool, not agent↔agent —
+  but it is the dominant standard, and it is the bridge:
+  `acm-ai/src/mcp.rs` is an MCP server (protocol 2025-06-18,
+  stdio, verified against the real spec) exposing
+  `twin_verify_identity`, `twin_route_task`,
+  `twin_memory_read`, `twin_memory_write` and
+  `twin_attest_presence`, every call passing the Twin gate
+  first (signed identity proof in `params._meta.twin_identity`,
+  -32002 without one). Any MCP client can use the Twin
+  locally, behind its own gate. The memory store inside
+  `acm-ai` is unsigned and the default attestation verifier
+  refuses by design — both are seams, closed by the
+  coordinator in `acm-node/src/bin/mcp_wiring.rs`: the wired
+  server writes real signed entries into the Twin Memory store
+  and verifies attestations for real (`node mcp-serve`, 4 tests
+  plus a live stdio smoke run).
+- **claude-mem pattern** — thedotmack/claude-mem, Apache-2.0
+  https://github.com/thedotmack/claude-mem
+  The memory wave's core trick: capture a finished session and
+  compress it into persistent context (122,128 stars, December
+  2026). `acm-ai/src/summarise.rs` takes the pattern and adds
+  the Twin's trust: a finished assistant turn becomes a signed,
+  versioned Twin Memory entry, merged through the normal rules
+  — conflicts reported, unsigned entries rejected. No code
+  copied; the summarisation is deterministic heuristics, not a
+  model. A signature proves the Twin signed the summary, not
+  that it is true.
+- **OpenClaw / zeroclaw — positioning, not dependencies**
+  OpenClaw (openclaw/openclaw, MIT, 395,805 stars) proves the
+  personal-assistant-on-your-own-machine idea at massive scale:
+  one Gateway process per host, channel adapters normalising
+  WhatsApp/Telegram/Discord into one message stream, access
+  policy enforced before the model sees a message. zeroclaw
+  (zeroclaw-labs/zeroclaw, Apache-2.0, Rust, 33,706 stars) is
+  the closest in spirit. Neither has a portable identity or a
+  mesh — that gap is what the Twin fills, and the README now
+  says so explicitly. Nothing copied from either; the Gateway
+  and channel model are studied, not imported.
+- **GPU memory / home workload sharing — original to this
+  repo, in the Dormant Harvester direction:** capability
+  advertisement (`acm-core/src/capability.rs`) with GPU claims
+  carried inside the signed manifest, workload-kind routing
+  (`route_task_for_workload`) that prefers GPU devices for
+  model work and ignores the GPU for background work, and
+  memory locality tags with an outbound gate
+  (`acm-twin/src/memory.rs`). The Private/Public trust filter
+  applies first, always. Honest limit: claims are
+  self-reported; nothing probes hardware or runs a model.
+
+**Also built in this round:** demo steps 17–20 covering the
+A2A card and exchange, the MCP server, memory summarisation
+and GPU routing.
+
+## 8. What is still original
 
 - The Cognitive Twin itself: a signed manifest carrying identity,
   profile, versioned context with conflict reporting, a signed
@@ -339,13 +417,26 @@ for a human-scale pairing or task.
 
 ## Tests after integration
 
-`cargo test`: **188 passed, 0 failed**
+Phase 1 round — `cargo test`: **188 passed, 0 failed**
 (33 acm-ai, 36 acm-core, 13 acm-net, 29 acm-node, 77 acm-twin),
 fmt and clippy clean. With the mistral feature:
 `cargo test -p acm-ai --features mistral` gives 37 in acm-ai.
-New tests in this round: keychain store/load/fallback (13),
+New tests in that round: keychain store/load/fallback (13),
 iroh transport and node pairing gates (13 acm-net + 29 acm-node),
 revocation pruning and router refusal (15), Loro sync
 convergence and trust rules (11), mistral backend unavailability
 (4), presence attestation verify/expiry/refusal (13).
-The demo binary now runs through 16 steps.
+The demo binary ran through 16 steps.
+
+This round (A2A, MCP, summarisation, GPU routing) —
+`cargo test`: **292 passed, 0 failed**
+(86 acm-ai, 52 acm-core, 13 acm-net, 36 acm-node, 105 acm-twin),
+fmt and clippy clean. With the mistral feature:
+`cargo test -p acm-ai --features mistral` gives 90 in acm-ai.
+New tests in this round: A2A card signing/verification and
+task exchange (19 acm-twin + 3 acm-node), MCP server gate and
+tools (39 acm-ai), memory summarisation (14 acm-ai), GPU
+capability and workload routing (16 acm-core, 6 acm-twin
+memory, 3 acm-twin manifest), MCP wiring with the real signed
+store and verifier (4 acm-node).
+The demo binary now runs through 20 steps.

@@ -83,7 +83,7 @@ take apart.
 ### Closest neighbour — Linger (December 2026)
 
 - **Linger** (github.com/simplexai-labs/linger, created 10 November 2026,
-  6,325 stars at 7 December 2026) is the first fast-growing open-source project
+  6,340 stars at 7 December 2026) is the first fast-growing open-source project
   in this project's own space: a personal AI agent that runs fully on your own
   PC, with local models and persistent memory.
 - It does not do the Twin/mesh half: it is single-PC only, with no cross-device
@@ -92,6 +92,20 @@ take apart.
   locally" half has a real open-source entrant.
 - Caveats: GitHub lists its licence as "NOASSERTION" (unclear), and its
   benchmark claims are self-reported.
+
+### Closest in spirit — zeroclaw (December 2026)
+
+- **zeroclaw** (github.com/zeroclaw-labs/zeroclaw, created 13 February 2026,
+  33,706 stars at 7 December 2026, Apache-2.0, Rust) is the closest project
+  in spirit to this one: "you own the agent, the data, the machine" — a
+  fast, small, fully autonomous personal assistant that runs on any OS.
+  It was still actively developed on 7 December 2026 (commits 6 December).
+- It is single-machine, like Linger: no cross-device identity, no mesh,
+  no pairing or routing between your own devices. It is the clearest
+  proof the Twin-plus-mesh gap is still open — the ownership idea has
+  real traction, and nobody has yet built the portable identity on top
+  of it. Watch it; it is the neighbour most likely to close the gap
+  from the other direction.
 
 ## Honest limits
 

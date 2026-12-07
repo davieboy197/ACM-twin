@@ -1,6 +1,7 @@
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use crate::capability::{AdvertisedCapability, GpuInfo, WorkloadKind};
 use crate::device::{Capability, DeviceId, TrustLevel};
 
 #[derive(Debug, Error, PartialEq)]
@@ -53,6 +54,58 @@ pub fn route_task<'a>(
                 .unwrap_or(std::cmp::Ordering::Equal)
         })
         .ok_or(TaskError::NoEligibleDevice)
+}
+
+/// Route with a workload preference: model work prefers GPU-bearing
+/// devices, background work prefers idle/plugged-in devices and
+/// gives a GPU no advantage.
+///
+/// The trust rule is identical to [`route_task`]: Private tasks only
+/// ever go to paired devices — even if an untrusted device claims
+/// the better GPU. Public tasks may go anywhere.
+///
+/// `gpu_claims` is the list of GPU claims for these devices, joined
+/// by device ID. It must only contain claims that arrived through a
+/// verified signed manifest (`TwinManifest::verified_gpu_claims` in
+/// `acm-twin`); a claim that is not in this list is treated as "no
+/// GPU". There is no path here for an unsigned GPU claim to reach
+/// routing.
+pub fn route_task_for_workload<'a>(
+    task: &Task,
+    workload: WorkloadKind,
+    devices: &'a [KnownDevice],
+    gpu_claims: &[(DeviceId, GpuInfo)],
+) -> Result<&'a KnownDevice, TaskError> {
+    devices
+        .iter()
+        .filter(|d| match task.sensitivity {
+            Sensitivity::Private => d.trust != TrustLevel::Untrusted,
+            Sensitivity::Public => true,
+        })
+        .max_by(|a, b| {
+            workload_score(a, workload, gpu_claims)
+                .partial_cmp(&workload_score(b, workload, gpu_claims))
+                .unwrap_or(std::cmp::Ordering::Equal)
+        })
+        .ok_or(TaskError::NoEligibleDevice)
+}
+
+/// One device's score for a kind of work: its advertised capability
+/// plus the GPU claim for it, if any verified claim exists.
+fn workload_score(
+    device: &KnownDevice,
+    workload: WorkloadKind,
+    gpu_claims: &[(DeviceId, GpuInfo)],
+) -> f64 {
+    let gpu = gpu_claims
+        .iter()
+        .find(|(id, _)| id == &device.id)
+        .map(|(_, gpu)| gpu.clone());
+    let mut ad = AdvertisedCapability::new(device.capability.clone());
+    if let Some(gpu) = gpu {
+        ad = ad.with_gpu(gpu);
+    }
+    ad.score_for(workload)
 }
 
 #[cfg(test)]
@@ -115,6 +168,94 @@ mod tests {
             route_task(&task(Sensitivity::Private), &devices).unwrap_err(),
             TaskError::NoEligibleDevice
         );
+    }
+
+    fn gpu_claim(name: &str, mb: u32) -> (DeviceId, GpuInfo) {
+        (
+            DeviceId(name.into()),
+            GpuInfo::new(Some("Test GPU".into()), Some(mb)),
+        )
+    }
+
+    #[test]
+    fn model_work_prefers_gpu_device_over_stronger_cpu_only_device() {
+        let devices = vec![
+            dev("gpu-box", 4, TrustLevel::Paired),
+            dev("cpu-box", 16, TrustLevel::Paired),
+        ];
+        let claims = vec![gpu_claim("gpu-box", 8192)];
+        let chosen = route_task_for_workload(
+            &task(Sensitivity::Public),
+            WorkloadKind::Model,
+            &devices,
+            &claims,
+        )
+        .unwrap();
+        assert_eq!(chosen.id, DeviceId("gpu-box".into()));
+    }
+
+    #[test]
+    fn background_work_prefers_strong_cpu_and_ignores_gpu() {
+        let devices = vec![
+            dev("gpu-box", 4, TrustLevel::Paired),
+            dev("cpu-box", 16, TrustLevel::Paired),
+        ];
+        let claims = vec![gpu_claim("gpu-box", 8192)];
+        let chosen = route_task_for_workload(
+            &task(Sensitivity::Public),
+            WorkloadKind::Background,
+            &devices,
+            &claims,
+        )
+        .unwrap();
+        assert_eq!(chosen.id, DeviceId("cpu-box".into()));
+    }
+
+    #[test]
+    fn private_model_task_never_goes_to_untrusted_gpu_device() {
+        let devices = vec![
+            dev("stranger", 4, TrustLevel::Untrusted), // claims the big GPU
+            dev("my-laptop", 8, TrustLevel::Paired),
+        ];
+        let claims = vec![gpu_claim("stranger", 24576)];
+        let chosen = route_task_for_workload(
+            &task(Sensitivity::Private),
+            WorkloadKind::Model,
+            &devices,
+            &claims,
+        )
+        .unwrap();
+        assert_eq!(chosen.id, DeviceId("my-laptop".into()));
+    }
+
+    #[test]
+    fn public_model_task_may_use_untrusted_gpu_device() {
+        let devices = vec![dev("stranger", 4, TrustLevel::Untrusted)];
+        let claims = vec![gpu_claim("stranger", 8192)];
+        let chosen = route_task_for_workload(
+            &task(Sensitivity::Public),
+            WorkloadKind::Model,
+            &devices,
+            &claims,
+        )
+        .unwrap();
+        assert_eq!(chosen.id, DeviceId("stranger".into()));
+    }
+
+    #[test]
+    fn model_work_without_gpu_claims_routes_like_plain_routing() {
+        let devices = vec![
+            dev("a", 4, TrustLevel::Paired),
+            dev("b", 16, TrustLevel::Paired),
+        ];
+        let chosen = route_task_for_workload(
+            &task(Sensitivity::Public),
+            WorkloadKind::Model,
+            &devices,
+            &[],
+        )
+        .unwrap();
+        assert_eq!(chosen.id, DeviceId("b".into()));
     }
 }
 

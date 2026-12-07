@@ -1,3 +1,4 @@
+use acm_core::capability::GpuInfo;
 use acm_core::{DeviceId, TrustLevel};
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use serde::{Deserialize, Serialize};
@@ -15,12 +16,23 @@ fn now_secs() -> u64 {
 
 /// A device your Twin has paired with. Trust is granted by the Twin
 /// signing this list, not by the device claiming it.
+///
+/// The GPU claim rides here, inside the signed manifest, for the
+/// same reason: a device's GPU is only believed once the Twin has
+/// signed this record. The claim is covered by the manifest
+/// signature, so changing it after signing breaks verification.
+/// A GPU claim is a self-report, not a hardware fact — nothing
+/// here probes a GPU — and routing treats it as a hint.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PairedDevice {
     pub device_id: DeviceId,
     pub trust: TrustLevel,
     pub label: String,
     pub paired_at: u64,
+    /// The GPU this device claims, if any. `None` means no GPU
+    /// claimed (or no GPU). Only counts if this manifest verifies
+    /// — see [`TwinManifest::verified_gpu_claims`].
+    pub gpu: Option<GpuInfo>,
 }
 
 impl PairedDevice {
@@ -30,7 +42,15 @@ impl PairedDevice {
             trust,
             label: label.to_string(),
             paired_at: now_secs(),
+            gpu: None,
         }
+    }
+
+    /// Attach the GPU this device claims. The claim only becomes
+    /// usable once the manifest carrying it is signed and verifies.
+    pub fn with_gpu(mut self, gpu: GpuInfo) -> Self {
+        self.gpu = Some(gpu);
+        self
     }
 }
 
@@ -193,6 +213,41 @@ impl TwinManifest {
             .iter()
             .any(|d| &d.device_id == device_id && d.trust != TrustLevel::Untrusted)
     }
+
+    /// The GPU claims in this manifest, as (device, GPU) pairs —
+    /// but only if this manifest itself verifies. A tampered
+    /// manifest yields no claims at all: an unsigned capability
+    /// claim is ignored, never routed on.
+    ///
+    /// Only paired devices are listed: the home mesh shares work
+    /// between devices the Twin trusts. Invalid claims (for
+    /// example zero megabytes of GPU memory) are dropped too.
+    /// This is the list to hand to `acm_core::route_task_for_workload`
+    /// as its `gpu_claims`.
+    pub fn verified_gpu_claims(&self) -> Vec<(DeviceId, GpuInfo)> {
+        if self.verify().is_err() {
+            return Vec::new();
+        }
+        self.devices
+            .iter()
+            .filter(|d| d.trust != TrustLevel::Untrusted)
+            .filter_map(|d| {
+                d.gpu
+                    .clone()
+                    .filter(|g| g.is_valid())
+                    .map(|g| (d.device_id.clone(), g))
+            })
+            .collect()
+    }
+
+    /// The verified GPU claim for one device, if this manifest
+    /// verifies and the device is a paired device claiming a GPU.
+    pub fn verified_gpu_for(&self, device_id: &DeviceId) -> Option<GpuInfo> {
+        self.verified_gpu_claims()
+            .into_iter()
+            .find(|(id, _)| id == device_id)
+            .map(|(_, gpu)| gpu)
+    }
 }
 
 /// A portable Twin export, for migration to a new device.
@@ -300,5 +355,74 @@ mod tests {
         assert!(reissued.verify_recovery().is_ok());
         // No valid main signature on a recovery-only manifest.
         assert_eq!(reissued.verify(), Err(TwinError::BadSignature));
+    }
+
+    #[test]
+    fn gpu_claim_rides_in_signed_manifest() {
+        use acm_core::capability::GpuInfo;
+        let twin = TwinIdentity::generate();
+        let devices =
+            vec![
+                PairedDevice::new(DeviceId("gpu-box".into()), TrustLevel::Paired, "gpu box")
+                    .with_gpu(GpuInfo::new(Some("Test GPU".into()), Some(8192))),
+            ];
+        let manifest = twin
+            .sign_manifest(TwinProfile::new("Alex"), sample_context(), devices)
+            .unwrap();
+        assert!(manifest.verify().is_ok());
+        assert_eq!(
+            manifest.verified_gpu_for(&DeviceId("gpu-box".into())),
+            Some(GpuInfo::new(Some("Test GPU".into()), Some(8192)))
+        );
+        // A device with no claim has none.
+        assert_eq!(
+            manifest.verified_gpu_for(&DeviceId("no-such-device".into())),
+            None
+        );
+    }
+
+    #[test]
+    fn tampered_gpu_claim_yields_no_verified_claims() {
+        use acm_core::capability::GpuInfo;
+        let twin = TwinIdentity::generate();
+        let devices =
+            vec![
+                PairedDevice::new(DeviceId("gpu-box".into()), TrustLevel::Paired, "gpu box")
+                    .with_gpu(GpuInfo::new(Some("Test GPU".into()), Some(8192))),
+            ];
+        let mut manifest = twin
+            .sign_manifest(TwinProfile::new("Alex"), sample_context(), devices)
+            .unwrap();
+        assert_eq!(manifest.verified_gpu_claims().len(), 1);
+        // Upgrade the claimed GPU after signing: the signature
+        // breaks, so the claim is ignored entirely.
+        manifest.devices[0].gpu = Some(GpuInfo::new(Some("Bigger GPU".into()), Some(24576)));
+        assert_eq!(manifest.verify(), Err(TwinError::BadSignature));
+        assert!(manifest.verified_gpu_claims().is_empty());
+        assert_eq!(manifest.verified_gpu_for(&DeviceId("gpu-box".into())), None);
+    }
+
+    #[test]
+    fn invalid_gpu_claim_and_untrusted_device_are_not_listed() {
+        use acm_core::capability::GpuInfo;
+        let twin = TwinIdentity::generate();
+        let devices = vec![
+            PairedDevice::new(DeviceId("zero-gpu".into()), TrustLevel::Paired, "zero")
+                .with_gpu(GpuInfo::new(None, Some(0))),
+            PairedDevice::new(
+                DeviceId("stranger".into()),
+                TrustLevel::Untrusted,
+                "stranger",
+            )
+            .with_gpu(GpuInfo::new(None, Some(8192))),
+            PairedDevice::new(DeviceId("plain".into()), TrustLevel::Paired, "plain"),
+        ];
+        let manifest = twin
+            .sign_manifest(TwinProfile::new("Alex"), sample_context(), devices)
+            .unwrap();
+        assert!(manifest.verify().is_ok());
+        // Zero megabytes is not a GPU; untrusted devices are not
+        // part of the home mesh; a device with no claim has none.
+        assert!(manifest.verified_gpu_claims().is_empty());
     }
 }

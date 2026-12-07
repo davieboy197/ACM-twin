@@ -2,7 +2,7 @@
 
 Every Rust file in the project, in one copy-paste document.
 
-11524 lines across 35 files, plus the 6 `Cargo.toml` files at the end.
+17654 lines across 40 files, plus the 6 `Cargo.toml` files at the end.
 
 Latest commit at the time this file was generated: see git log.
 
@@ -15,7 +15,7 @@ Latest commit at the time this file was generated: see git log.
 
 3. Copy each `Cargo.toml` section into the matching path.
 
-4. Run `cargo test` — 188 tests should pass
+4. Run `cargo test` — 292 tests should pass
    (`cargo test -p acm-ai --features mistral` adds 4 more).
 
 Or clone the repo instead — the files are already laid out there:
@@ -39,10 +39,12 @@ has run here yet.
 use acm_core::device::DeviceId;
 use acm_core::self_resolve::TaskCheckpoint;
 use acm_core::task::{KnownDevice, Sensitivity};
+use acm_twin::memory::MergeReport;
 
 use crate::backend::AiBackend;
 use crate::conversation::Conversation;
 use crate::memory::{ask_with_memory, MemoryStore};
+use crate::summarise::TurnSummariser;
 use crate::task::{run_ai_task, AiKind, AiTask, AiTaskError};
 
 /// The result of one assistant turn: the answer, where it ran,
@@ -54,6 +56,14 @@ pub struct AssistantTurn {
     pub device: DeviceId,
     pub checkpoint: TaskCheckpoint,
     pub memories_used: Vec<String>,
+    /// The Twin Memory merge report for this turn's summary, if
+    /// the turn was run with a summariser (see
+    /// [`Assistant::turn_summarised`]). `None` means no summary
+    /// was attempted — the caller opted out, or the turn ran
+    /// through [`Assistant::turn`]. A report with entries in
+    /// `conflicts`, `rejected` or `dropped_private` means the
+    /// summary did not land cleanly; check it.
+    pub summary_report: Option<MergeReport>,
 }
 
 /// A full local AI assistant: conversation history + long-term
@@ -131,8 +141,45 @@ impl Assistant {
             device: result.device,
             checkpoint: result.checkpoint,
             memories_used,
+            summary_report: None,
         })
     }
+
+    // --- BEGIN: turn summarisation (memory summarisation) ---
+    /// Run one turn and compress it into a signed Twin Memory
+    /// entry — the claude-mem pattern (see `summarise.rs`).
+    ///
+    /// This is [`Assistant::turn`] plus the summary step. Pass
+    /// `summariser: None` to opt out: the turn runs exactly as
+    /// `turn` does and no summary entry is written.
+    ///
+    /// A summary failure never fails the turn: the answer was
+    /// already produced and stored, so the turn stands and the
+    /// error is recorded on the summariser (`last_error`).
+    /// A merge outcome that did not land cleanly — a conflict,
+    /// a rejection, a dropped private entry — is not an error
+    /// either; it is in `turn.summary_report`, and the caller
+    /// should check it.
+    pub fn turn_summarised(
+        &mut self,
+        user_message: &str,
+        task_id: &str,
+        sensitivity: Sensitivity,
+        devices: &[KnownDevice],
+        backend: &dyn AiBackend,
+        summariser: Option<&mut TurnSummariser<'_>>,
+    ) -> Result<AssistantTurn, AiTaskError> {
+        let mut turn = self.turn(user_message, task_id, sensitivity, devices, backend)?;
+        if let Some(s) = summariser {
+            // An Err here leaves the turn standing; the error is
+            // on the summariser for the caller to inspect.
+            if let Ok(report) = s.record(task_id, user_message, &turn.answer) {
+                turn.summary_report = report;
+            }
+        }
+        Ok(turn)
+    }
+    // --- END: turn summarisation ---
 }
 
 /// Run a single assistant turn without keeping an `Assistant`
@@ -149,6 +196,30 @@ pub fn run_assistant_turn(
 ) -> Result<AssistantTurn, AiTaskError> {
     assistant.turn(user_message, task_id, sensitivity, devices, backend)
 }
+
+// --- BEGIN: turn summarisation (memory summarisation) ---
+/// Run a single assistant turn and compress it into a signed
+/// Twin Memory entry, unless the caller opts out with
+/// `summariser: None`. Mirrors [`run_assistant_turn`].
+pub fn run_assistant_turn_summarised(
+    assistant: &mut Assistant,
+    user_message: &str,
+    task_id: &str,
+    sensitivity: Sensitivity,
+    devices: &[KnownDevice],
+    backend: &dyn AiBackend,
+    summariser: Option<&mut TurnSummariser<'_>>,
+) -> Result<AssistantTurn, AiTaskError> {
+    assistant.turn_summarised(
+        user_message,
+        task_id,
+        sensitivity,
+        devices,
+        backend,
+        summariser,
+    )
+}
+// --- END: turn summarisation ---
 
 #[cfg(test)]
 mod tests {
@@ -287,6 +358,147 @@ mod tests {
         let err = backend.embed("hello").unwrap_err();
         assert!(matches!(err, AiError::Unavailable(_)));
     }
+
+    // --- BEGIN: turn summarisation (memory summarisation) ---
+    #[test]
+    fn summarised_turn_writes_signed_entry() {
+        use crate::summarise::TurnSummariser;
+        use acm_twin::memory::TwinMemoryStore;
+        use acm_twin::TwinIdentity;
+
+        let twin = TwinIdentity::generate();
+        let mut store = TwinMemoryStore::new(&twin);
+        let mut summariser = TurnSummariser::new(
+            &twin,
+            &mut store,
+            DeviceId("desktop".into()),
+            false,
+            TrustLevel::Paired,
+        );
+        let mut a = Assistant::new();
+        let turn = a
+            .turn_summarised(
+                "My favourite colour is blue.",
+                "turn-1",
+                Sensitivity::Private,
+                &paired_devices(),
+                &LocalBackend,
+                Some(&mut summariser),
+            )
+            .unwrap();
+        // The turn itself is unchanged: history and memory as usual.
+        assert_eq!(a.conversation.len(), 2);
+        assert_eq!(a.memory.len(), 1);
+        // And the summary landed as a signed Twin Memory entry.
+        let report = turn.summary_report.expect("summary report");
+        assert_eq!(report.applied, vec!["turn.summary.turn-1".to_string()]);
+        drop(summariser); // release the store borrow
+        let entry = store.get("turn.summary.turn-1").unwrap();
+        assert!(entry.verify(&twin.verifying_key()).is_ok());
+        assert!(entry.value.contains("favourite colour"));
+    }
+
+    #[test]
+    fn summarised_turn_opt_out_writes_no_entry() {
+        use acm_twin::memory::TwinMemoryStore;
+        use acm_twin::TwinIdentity;
+
+        let twin = TwinIdentity::generate();
+        let store = TwinMemoryStore::new(&twin);
+        let mut a = Assistant::new();
+        let turn = a
+            .turn_summarised(
+                "My favourite colour is blue.",
+                "turn-1",
+                Sensitivity::Private,
+                &paired_devices(),
+                &LocalBackend,
+                None, // opt out
+            )
+            .unwrap();
+        assert!(turn.summary_report.is_none());
+        assert!(store.is_empty());
+        // The turn itself still ran and was remembered.
+        assert_eq!(a.conversation.len(), 2);
+        assert_eq!(a.memory.len(), 1);
+    }
+
+    #[test]
+    fn summarised_turn_conflict_is_reported_not_overwritten() {
+        use crate::summarise::TurnSummariser;
+        use acm_twin::memory::TwinMemoryStore;
+        use acm_twin::TwinIdentity;
+
+        let twin = TwinIdentity::generate();
+        let mut store = TwinMemoryStore::new(&twin);
+        let mut summariser = TurnSummariser::new(
+            &twin,
+            &mut store,
+            DeviceId("desktop".into()),
+            false,
+            TrustLevel::Paired,
+        );
+        let mut a = Assistant::new();
+        let devices = paired_devices();
+        a.turn_summarised(
+            "My favourite colour is blue.",
+            "turn-1",
+            Sensitivity::Private,
+            &devices,
+            &LocalBackend,
+            Some(&mut summariser),
+        )
+        .unwrap();
+        // Same task_id, different turn: the summary conflicts and
+        // the first summary is kept.
+        let turn = a
+            .turn_summarised(
+                "My favourite colour is red.",
+                "turn-1",
+                Sensitivity::Private,
+                &devices,
+                &LocalBackend,
+                Some(&mut summariser),
+            )
+            .unwrap();
+        let report = turn.summary_report.expect("summary report");
+        assert_eq!(report.conflicts, vec!["turn.summary.turn-1".to_string()]);
+    }
+
+    #[test]
+    fn run_assistant_turn_summarised_free_function_matches_the_method() {
+        use crate::summarise::TurnSummariser;
+        use acm_twin::memory::TwinMemoryStore;
+        use acm_twin::TwinIdentity;
+
+        let twin = TwinIdentity::generate();
+        let mut store = TwinMemoryStore::new(&twin);
+        let mut summariser = TurnSummariser::new(
+            &twin,
+            &mut store,
+            DeviceId("desktop".into()),
+            false,
+            TrustLevel::Paired,
+        );
+        let mut a = Assistant::new();
+        let turn = run_assistant_turn_summarised(
+            &mut a,
+            "Hello.",
+            "turn-1",
+            Sensitivity::Private,
+            &paired_devices(),
+            &LocalBackend,
+            Some(&mut summariser),
+        )
+        .unwrap();
+        assert_eq!(turn.device.0, "desktop");
+        assert_eq!(a.conversation.len(), 2);
+        assert_eq!(
+            turn.summary_report.expect("summary report").applied,
+            vec!["turn.summary.turn-1".to_string()]
+        );
+    }
+    // --- END: turn summarisation ---
 }
 ```
 
@@ -508,6 +720,13 @@ mod tests {
 //!   the assistant's memory and conversation saved to a local
 //!   JSON file, so they survive a restart. A local file store,
 //!   not a synced database — it does not move between devices.
+//! - [`McpServer`] — the Twin's tools over the Model Context
+//!   Protocol (2025-06-18), JSON-RPC 2.0 on stdio. Five tools
+//!   (verify identity, route a task, read/write Twin Memory,
+//!   attest presence), every call passing through the Twin gate
+//!   first: a signed identity proof in `params._meta`, verified
+//!   with real Ed25519 via `acm-core`. No network listener, no
+//!   API key, no cloud.
 //!
 //! What this is NOT: a model, or a cloud API. It is the full
 //! assistant layer in front of a local model. Bring your own
@@ -520,8 +739,10 @@ pub mod assistant;
 pub mod backend;
 pub mod conversation;
 pub mod local;
+pub mod mcp;
 pub mod memory;
 pub mod persist;
+pub mod summarise;
 pub mod task;
 
 #[cfg(feature = "mistral")]
@@ -534,6 +755,10 @@ pub use assistant::{run_assistant_turn, Assistant, AssistantTurn};
 pub use backend::{AiBackend, AiError};
 pub use conversation::{Conversation, Message, Role};
 pub use local::LocalBackend;
+pub use mcp::{
+    AttestationClaim, AttestationVerifier, Caller, InMemoryTwinMemory, McpError, McpMemoryStore,
+    McpServer, MemoryRecord, NoSignatureVerifier, MCP_PROTOCOL_VERSION,
+};
 pub use memory::{ask_with_memory, cosine_similarity, MemoryEntry, MemoryStore, ScoredMemory};
 pub use persist::{load_assistant, save_assistant, PersistError};
 pub use task::{run_ai_task, AiKind, AiResult, AiTask, AiTaskError};
@@ -632,6 +857,1982 @@ mod tests {
         let a = LocalBackend.embed("cats").unwrap();
         let b = LocalBackend.embed("quantum physics").unwrap();
         assert_ne!(a, b);
+    }
+}
+```
+
+## `acm-ai/src/mcp.rs`
+
+```rust
+//! An MCP server for the Twin: the Twin's tools, spoken over the
+//! Model Context Protocol.
+//!
+//! The server speaks MCP **2025-06-18** (the latest version in the
+//! official specification, verified against
+//! `modelcontextprotocol.io/specification/2025-06-18` and the
+//! matching TypeScript schema on 2026-12-07), as JSON-RPC 2.0 over
+//! **stdio** — newline-delimited JSON on stdin/stdout, one message
+//! per line, no embedded newlines. There is no network listener,
+//! no API key, no cloud: the client launches this server as a local
+//! subprocess, and that is the whole transport.
+//!
+//! Protocol facts implemented here, all from the 2025-06-18 spec:
+//! - `initialize` handshake: the client sends `protocolVersion`,
+//!   `capabilities` and `clientInfo`; the server answers with the
+//!   version it supports (`2025-06-18`), its capabilities
+//!   (`tools`, no `listChanged`), `serverInfo`, and instructions.
+//!   If the client asks for another version, the server still
+//!   answers `2025-06-18` — the spec says the server MUST respond
+//!   with another version it supports, and this is the only one.
+//! - `ping` returns an empty result. `tools/list` returns the five
+//!   tools with their JSON Schemas. `tools/call` runs one.
+//! - Tool results carry both `content` (a text block with the
+//!   serialized JSON) and `structuredContent`, as the spec says a
+//!   tool returning structured content SHOULD do.
+//! - Two error channels, exactly as the spec draws them: protocol
+//!   errors are JSON-RPC errors (`-32700` parse, `-32600` invalid
+//!   request, `-32601` method not found, `-32602` invalid params —
+//!   including unknown tools, per the spec's own example — `-32603`
+//!   internal), while tool execution failures are results with
+//!   `isError: true`, so the caller can see the failure and
+//!   self-correct.
+//! - Notifications (no `id`) get no response. `notifications/initialized`
+//!   and `notifications/cancelled` are accepted and ignored.
+//! - `initialize` must come first: `tools/list` and `tools/call`
+//!   before it are refused with `-32602`. (`ping` is exempt, as the
+//!   spec allows pings before initialization completes.)
+//!
+//! # The Twin gate
+//!
+//! MCP itself has no authentication — the spec delegates that to
+//! the host. This server adds its own, in the one place the spec
+//! explicitly leaves open: `params._meta` accepts extra keys
+//! (`[key: string]: unknown` in the 2025-06-18 schema), so every
+//! `tools/call` must carry a signed identity proof in
+//! `params._meta.twin_identity`: an [`acm_core::identity::SignedCapability`]
+//! (device id, public key, capability advertisement, Ed25519
+//! signature). The gate verifies the signature — real Ed25519, via
+//! `acm-core`'s public API — checks the device id is the hex of the
+//! public key, and looks the device up in the server's paired-device
+//! list for its trust level. A missing, malformed or
+//! badly-signed proof is a protocol error (`-32002`, in the
+//! JSON-RPC server-defined range): the call never reaches a tool.
+//! An unknown device is treated as `Untrusted`, never as paired.
+//!
+//! On top of the gate, each tool enforces the Twin's Private/Public
+//! rules: a Private task or a private memory write from an
+//! untrusted caller is refused at the gate, before any prompt or
+//! value is routed or stored — an error, never a leak. A private
+//! memory read by an untrusted caller returns "not found", the same
+//! answer as a missing key, so the caller cannot even probe whether
+//! a private key exists.
+//!
+//! # What this crate cannot do, stated plainly
+//!
+//! `acm-ai` does not depend on `acm-twin` (and this file may not add
+//! the dependency), so two pieces are seams for the coordinator
+//! (`acm-node`, which does depend on `acm-twin`) rather than
+//! implementations here:
+//! - **Twin Memory.** The tools read and write through
+//!   [`McpMemoryStore`]; the built-in store is
+//!   [`InMemoryTwinMemory`], a versioned in-memory store with the
+//!   same privacy rules as `TwinMemoryStore` (private entries never
+//!   reach an untrusted peer) but without signed entries —
+//!   signature verification of memory entries lives in `acm-twin`.
+//!   The coordinator can swap in an adapter over the real
+//!   `TwinMemoryStore` without changing the tools.
+//! - **Presence attestation.** `twin_attest_presence` performs every
+//!   structural check from `acm-twin::attestation::verify_attestation`
+//!   (known method label, attester is its own owner, not revoked,
+//!   attesting device paired, within its validity window) and then
+//!   verifies the signature through [`AttestationVerifier`]. The
+//!   default verifier, [`NoSignatureVerifier`], refuses: `acm-ai`
+//!   has no Ed25519 dependency, so it cannot verify an attestation
+//!   signature and will not claim to. The coordinator wires in the
+//!   real `acm-twin` verifier. An attestation this server accepts
+//!   has therefore passed the full check; one it cannot fully check
+//!   is an error, not a quiet pass.
+//!
+//! Identity verification itself is real here, not a seam: the gate
+//! and `twin_verify_identity` both use `SignedCapability::verify()`
+//! from `acm-core`, which is Ed25519 over the capability payload.
+//! A signature proves key possession, not trust — trust comes only
+//! from the paired-device list, as everywhere else in this repo.
+
+use std::collections::BTreeMap;
+use std::io::{self, BufRead, Write};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use acm_core::device::{DeviceId, TrustLevel};
+use acm_core::identity::SignedCapability;
+use acm_core::task::{KnownDevice, Sensitivity};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use thiserror::Error;
+
+use crate::backend::AiBackend;
+use crate::local::LocalBackend;
+use crate::task::{run_ai_task, AiKind, AiTask};
+
+/// The MCP protocol version this server speaks, from the official
+/// 2025-06-18 specification (`LATEST_PROTOCOL_VERSION` in the
+/// spec's TypeScript schema).
+pub const MCP_PROTOCOL_VERSION: &str = "2025-06-18";
+
+/// This server's name and version, reported in `serverInfo`.
+pub const MCP_SERVER_NAME: &str = "acm-twin";
+pub const MCP_SERVER_VERSION: &str = "0.1.0";
+
+// Standard JSON-RPC 2.0 error codes, as defined in the 2025-06-18
+// schema (`PARSE_ERROR`, `INVALID_REQUEST`, `METHOD_NOT_FOUND`,
+// `INVALID_PARAMS`, `INTERNAL_ERROR`).
+const PARSE_ERROR: i64 = -32700;
+const INVALID_REQUEST: i64 = -32600;
+const METHOD_NOT_FOUND: i64 = -32601;
+const INVALID_PARAMS: i64 = -32602;
+const INTERNAL_ERROR: i64 = -32603;
+
+/// Twin-gate rejection. JSON-RPC reserves -32000 to -32099 for
+/// server-defined errors; this server uses -32002 for "the Twin
+/// gate refused the call" (missing/badly-signed identity proof, or
+/// a Private operation from an untrusted device).
+const GATE_ERROR: i64 = -32002;
+
+/// Method labels this server recognises for presence attestation.
+/// Mirrors `acm-twin::attestation::KNOWN_METHODS`: the label is the
+/// whole claim — no biometric data of any kind is carried, checked,
+/// or stored here.
+const KNOWN_ATTESTATION_METHODS: &[&str] = &["os-biometric"];
+
+/// Longest an attestation may live, in seconds. Mirrors
+/// `acm-twin::attestation::MAX_VALIDITY_SECS`.
+const MAX_ATTESTATION_VALIDITY_SECS: u64 = 600;
+
+/// Clock skew tolerated between devices when checking `issued_at`.
+/// Mirrors `acm-twin::attestation::MAX_CLOCK_SKEW_SECS`.
+const MAX_ATTESTATION_CLOCK_SKEW_SECS: u64 = 60;
+
+/// Errors from the MCP server. Protocol-level failures become
+/// JSON-RPC errors; tool-level failures become `isError` results —
+/// the two channels are kept apart deliberately (see module docs).
+#[derive(Debug, Error)]
+pub enum McpError {
+    #[error("Twin gate rejected the call: {0}")]
+    Gate(String),
+    #[error("not found: {0}")]
+    NotFound(String),
+    #[error("invalid arguments: {0}")]
+    InvalidArguments(String),
+    #[error("attestation rejected: {0}")]
+    Attestation(String),
+    #[error("signature verification unavailable: {0}")]
+    SignatureUnavailable(String),
+    #[error("AI task failed: {0}")]
+    Task(#[from] crate::task::AiTaskError),
+}
+
+/// A caller that passed the Twin gate: its device id, and the trust
+/// level the server's paired-device list gives it. An unknown device
+/// is `Untrusted`, never paired.
+#[derive(Debug, Clone)]
+pub struct Caller {
+    pub device_id: DeviceId,
+    pub trust: TrustLevel,
+}
+
+/// One memory record, as returned by the memory tools. Mirrors the
+/// shape of a `TwinMemoryStore` entry (key, value, version, writer,
+/// privacy flag) without the signature — signatures live in
+/// `acm-twin`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct MemoryRecord {
+    pub key: String,
+    pub value: String,
+    pub version: u64,
+    pub private: bool,
+    pub device_id: DeviceId,
+}
+
+/// The memory surface the MCP tools read and write.
+///
+/// The privacy rules are part of the contract, not the
+/// implementation: a private write from an untrusted caller must
+/// fail, and a private read by an untrusted caller must behave
+/// exactly like a missing key. The built-in implementation is
+/// [`InMemoryTwinMemory`]; the coordinator may substitute an adapter
+/// over the real signed `TwinMemoryStore`.
+pub trait McpMemoryStore {
+    fn read(&self, key: &str, caller_trust: TrustLevel) -> Result<Option<MemoryRecord>, McpError>;
+    fn write(
+        &mut self,
+        key: &str,
+        value: &str,
+        private: bool,
+        caller_trust: TrustLevel,
+        device_id: &DeviceId,
+    ) -> Result<MemoryRecord, McpError>;
+}
+
+/// A versioned in-memory memory store with the Twin Memory privacy
+/// rules: versions bump by 1 per write, private entries never reach
+/// an untrusted caller — not even to confirm they exist.
+#[derive(Debug, Default)]
+pub struct InMemoryTwinMemory {
+    entries: BTreeMap<String, MemoryRecord>,
+}
+
+impl InMemoryTwinMemory {
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
+impl McpMemoryStore for InMemoryTwinMemory {
+    fn read(&self, key: &str, caller_trust: TrustLevel) -> Result<Option<MemoryRecord>, McpError> {
+        match self.entries.get(key) {
+            // A private entry read by an untrusted caller is
+            // indistinguishable from a missing key: no leak, not
+            // even of the key's existence.
+            Some(entry) if entry.private && caller_trust == TrustLevel::Untrusted => Ok(None),
+            Some(entry) => Ok(Some(entry.clone())),
+            None => Ok(None),
+        }
+    }
+
+    fn write(
+        &mut self,
+        key: &str,
+        value: &str,
+        private: bool,
+        caller_trust: TrustLevel,
+        device_id: &DeviceId,
+    ) -> Result<MemoryRecord, McpError> {
+        if private && caller_trust == TrustLevel::Untrusted {
+            return Err(McpError::Gate(
+                "private memory write refused: caller device is not paired".to_string(),
+            ));
+        }
+        let version = self.entries.get(key).map(|e| e.version + 1).unwrap_or(1);
+        let record = MemoryRecord {
+            key: key.to_string(),
+            value: value.to_string(),
+            version,
+            private,
+            device_id: device_id.clone(),
+        };
+        self.entries.insert(key.to_string(), record.clone());
+        Ok(record)
+    }
+}
+
+/// A presence attestation as presented to `twin_attest_presence`.
+/// Same fields as `acm-twin::attestation::Attestation`, minus the
+/// dependency: the signature bytes travel with the claim but this
+/// crate cannot verify them (see [`NoSignatureVerifier`]).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AttestationClaim {
+    pub attester: String,
+    pub owner: String,
+    pub issued_at: u64,
+    pub expires_at: u64,
+    pub method: String,
+    pub device_id: String,
+    pub peer_endpoint_id: String,
+    pub transport: String,
+    pub signature: Vec<u8>,
+}
+
+/// Verifies an attestation's Ed25519 signature. A separate trait
+/// because `acm-ai` has no Ed25519 dependency: the coordinator
+/// provides the real verifier (over
+/// `acm-twin::attestation::verify_attestation`); the default
+/// refuses rather than pretending to check.
+pub trait AttestationVerifier {
+    fn verify_signature(&self, claim: &AttestationClaim) -> Result<(), McpError>;
+}
+
+/// The default attestation verifier: always refuses. An attestation
+/// whose signature cannot be checked is never accepted — the error
+/// names the check that must run instead.
+#[derive(Debug, Default)]
+pub struct NoSignatureVerifier;
+
+impl AttestationVerifier for NoSignatureVerifier {
+    fn verify_signature(&self, _claim: &AttestationClaim) -> Result<(), McpError> {
+        Err(McpError::SignatureUnavailable(
+            "acm-ai cannot verify attestation signatures (no Ed25519 dependency); \
+             verify with acm-twin::attestation::verify_attestation before trusting this attestation"
+                .to_string(),
+        ))
+    }
+}
+
+fn now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// The MCP server: Twin tools over stdio, behind the Twin gate.
+///
+/// Constructed with the local Twin's id, the known devices (the
+/// paired-device list — the source of trust for the gate and for
+/// routing), and a backend for routed tasks. Memory and attestation
+/// verification are swappable; the defaults are the in-memory store
+/// and the refusing signature verifier.
+pub struct McpServer {
+    twin_id: String,
+    devices: Vec<KnownDevice>,
+    backend: Box<dyn AiBackend>,
+    memory: Box<dyn McpMemoryStore>,
+    attestation_verifier: Box<dyn AttestationVerifier>,
+    revoked_twin_ids: Vec<String>,
+    initialized: bool,
+}
+
+impl McpServer {
+    /// A server for this Twin, with the local backend (no model, no
+    /// download) and the default memory store and attestation
+    /// verifier. Use [`McpServer::with_backend`] for a real model.
+    pub fn new(twin_id: &str, devices: Vec<KnownDevice>) -> Self {
+        Self::with_backend(twin_id, devices, Box::new(LocalBackend))
+    }
+
+    pub fn with_backend(
+        twin_id: &str,
+        devices: Vec<KnownDevice>,
+        backend: Box<dyn AiBackend>,
+    ) -> Self {
+        Self {
+            twin_id: twin_id.to_string(),
+            devices,
+            backend,
+            memory: Box::new(InMemoryTwinMemory::new()),
+            attestation_verifier: Box::new(NoSignatureVerifier),
+            revoked_twin_ids: Vec::new(),
+            initialized: false,
+        }
+    }
+
+    /// Substitute the memory store (e.g. an adapter over the real
+    /// signed `TwinMemoryStore`, wired by the coordinator).
+    pub fn with_memory_store(mut self, store: Box<dyn McpMemoryStore>) -> Self {
+        self.memory = store;
+        self
+    }
+
+    /// Substitute the attestation signature verifier (e.g. the real
+    /// `acm-twin` verifier, wired by the coordinator).
+    pub fn with_attestation_verifier(mut self, verifier: Box<dyn AttestationVerifier>) -> Self {
+        self.attestation_verifier = verifier;
+        self
+    }
+
+    /// Twin ids whose attestations must be refused (resolved by the
+    /// revocation module; this server does not own the list).
+    pub fn with_revoked_twin_ids(mut self, revoked: Vec<String>) -> Self {
+        self.revoked_twin_ids = revoked;
+        self
+    }
+
+    /// Handle one stdio line (one JSON-RPC message). Returns the
+    /// response line, or `None` for notifications and messages that
+    /// get no reply. `now_secs` is the verifier's current Unix time,
+    /// passed in so attestation checks are deterministic and
+    /// testable.
+    pub fn handle_line(&mut self, line: &str, now_secs: u64) -> Option<String> {
+        let line = line.trim();
+        if line.is_empty() {
+            return None;
+        }
+        let value: Value = match serde_json::from_str(line) {
+            Ok(v) => v,
+            Err(_) => {
+                return Some(error_response(
+                    Value::Null,
+                    PARSE_ERROR,
+                    "Parse error",
+                    None,
+                ));
+            }
+        };
+        let obj = match value.as_object() {
+            Some(o) => o,
+            None => {
+                return Some(error_response(
+                    Value::Null,
+                    INVALID_REQUEST,
+                    "Invalid Request: expected a JSON-RPC object",
+                    None,
+                ));
+            }
+        };
+        if obj.get("jsonrpc").and_then(|v| v.as_str()) != Some("2.0") {
+            let id = obj.get("id").cloned().unwrap_or(Value::Null);
+            return Some(error_response(
+                id,
+                INVALID_REQUEST,
+                "Invalid Request: jsonrpc must be \"2.0\"",
+                None,
+            ));
+        }
+        // A request id is a string or a number (spec: RequestId).
+        // Anything else, or a missing id with no method, is not a
+        // well-formed request.
+        let id = obj.get("id").cloned();
+        let is_request_id = matches!(id, Some(Value::String(_)) | Some(Value::Number(_)));
+        let method = obj.get("method").and_then(|v| v.as_str());
+        match (method, is_request_id) {
+            // A message with an id and a result/error but no method
+            // is a response to a request this server sent. This
+            // server sends no requests, so there is nothing it could
+            // answer — ignore it.
+            (None, true) => None,
+            (None, false) => Some(error_response(
+                Value::Null,
+                INVALID_REQUEST,
+                "Invalid Request: missing method",
+                None,
+            )),
+            // A notification (no id) expects no response.
+            (Some(_), false) => None,
+            (Some(method), true) => {
+                let id = id.unwrap();
+                let params = obj.get("params").cloned().unwrap_or(Value::Null);
+                match self.dispatch(method, &params, now_secs) {
+                    Ok(result) => Some(success_response(id, result)),
+                    Err((code, message, data)) => Some(error_response(id, code, &message, data)),
+                }
+            }
+        }
+    }
+
+    /// Serve the stdio transport: read newline-delimited JSON-RPC
+    /// messages, write one response line per request. Returns when
+    /// the input ends (the client closed stdin — the spec's stdio
+    /// shutdown). Nothing but MCP messages is written to stdout.
+    pub fn serve_stdio<R: BufRead, W: Write>(
+        &mut self,
+        reader: R,
+        writer: &mut W,
+    ) -> io::Result<()> {
+        for line in reader.lines() {
+            let line = line?;
+            if let Some(response) = self.handle_line(&line, now_secs()) {
+                writeln!(writer, "{response}")?;
+                writer.flush()?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Serve stdio on the real stdin/stdout.
+    pub fn run_stdio(&mut self) -> io::Result<()> {
+        let stdin = io::stdin();
+        let stdout = io::stdout();
+        let mut out = io::BufWriter::new(stdout.lock());
+        self.serve_stdio(stdin.lock(), &mut out)
+    }
+
+    fn dispatch(
+        &mut self,
+        method: &str,
+        params: &Value,
+        now_secs: u64,
+    ) -> Result<Value, (i64, String, Option<Value>)> {
+        match method {
+            "initialize" => self.handle_initialize(params),
+            "ping" => Ok(json!({})),
+            "tools/list" => {
+                self.require_initialized()?;
+                Ok(self.tools_list())
+            }
+            "tools/call" => self.handle_tools_call(params, now_secs),
+            _ => Err((
+                METHOD_NOT_FOUND,
+                format!("Method not found: {method}"),
+                None,
+            )),
+        }
+    }
+
+    fn require_initialized(&self) -> Result<(), (i64, String, Option<Value>)> {
+        if self.initialized {
+            Ok(())
+        } else {
+            Err((
+                INVALID_PARAMS,
+                "Server not initialized: send initialize first".to_string(),
+                None,
+            ))
+        }
+    }
+
+    fn handle_initialize(&mut self, params: &Value) -> Result<Value, (i64, String, Option<Value>)> {
+        let params = params.as_object().ok_or((
+            INVALID_PARAMS,
+            "initialize requires params".to_string(),
+            None,
+        ))?;
+        let version = params
+            .get("protocolVersion")
+            .and_then(|v| v.as_str())
+            .filter(|v| !v.is_empty())
+            .ok_or((
+                INVALID_PARAMS,
+                "initialize requires a non-empty protocolVersion".to_string(),
+                None,
+            ))?;
+        if !params
+            .get("capabilities")
+            .map(|v| v.is_object())
+            .unwrap_or(false)
+        {
+            return Err((
+                INVALID_PARAMS,
+                "initialize requires a capabilities object".to_string(),
+                None,
+            ));
+        }
+        let client_info = params.get("clientInfo").and_then(|v| v.as_object());
+        let client_ok = client_info.is_some_and(|info| {
+            info.get("name")
+                .and_then(|v| v.as_str())
+                .map(|s| !s.is_empty())
+                .unwrap_or(false)
+                && info
+                    .get("version")
+                    .and_then(|v| v.as_str())
+                    .map(|s| !s.is_empty())
+                    .unwrap_or(false)
+        });
+        if !client_ok {
+            return Err((
+                INVALID_PARAMS,
+                "initialize requires clientInfo with a non-empty name and version".to_string(),
+                None,
+            ));
+        }
+        // Version negotiation: answer the requested version if this
+        // server speaks it, otherwise the latest it does speak.
+        // This server speaks exactly one version, so the answer is
+        // the same either way; the client decides whether to stay.
+        let _ = version;
+        self.initialized = true;
+        Ok(json!({
+            "protocolVersion": MCP_PROTOCOL_VERSION,
+            "capabilities": { "tools": { "listChanged": false } },
+            "serverInfo": { "name": MCP_SERVER_NAME, "version": MCP_SERVER_VERSION },
+            "instructions": format!(
+                "Twin tools for {twin}. Every tools/call must carry a signed identity proof \
+                 in params._meta.twin_identity (a signed capability advertisement from a \
+                 paired device). Private operations are refused to untrusted devices.",
+                twin = self.twin_id
+            ),
+        }))
+    }
+
+    /// The five Twin tools, in the shape `tools/list` returns.
+    fn tools_list(&self) -> Value {
+        json!({
+            "tools": [
+                {
+                    "name": "twin_verify_identity",
+                    "title": "Verify a Twin identity",
+                    "description": "Verify a signed capability advertisement: checks the Ed25519 signature, that the device id is the hex of the public key, and what trust level the Twin's paired-device list gives the device. A signature proves key possession, not trust.",
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {
+                            "signed_capability": {
+                                "type": "object",
+                                "description": "A signed capability advertisement (device_id, public_key, capability, signature)."
+                            }
+                        },
+                        "required": ["signed_capability"],
+                        "additionalProperties": false
+                    },
+                    "outputSchema": {
+                        "type": "object",
+                        "properties": {
+                            "verified": { "type": "boolean" },
+                            "device_id": { "type": "string" },
+                            "trust": { "type": "string" },
+                            "reason": { "type": "string" }
+                        },
+                        "required": ["verified", "device_id", "trust"]
+                    },
+                    "annotations": { "readOnlyHint": true, "idempotentHint": true, "openWorldHint": false }
+                },
+                {
+                    "name": "twin_route_task",
+                    "title": "Route an AI task by the Twin's rules",
+                    "description": "Route an AI task to the best eligible device and run it there. Sensitivity defaults to private: a private task only ever runs on a paired device, and a private task from an untrusted caller is refused before any prompt is routed.",
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {
+                            "task_id": { "type": "string", "description": "Identifier for the task and its checkpoint." },
+                            "prompt": { "type": "string", "description": "The prompt to generate from, summarise, or embed." },
+                            "sensitivity": { "type": "string", "enum": ["private", "public"], "description": "Private (default) or public. Private tasks never go to untrusted devices." },
+                            "kind": { "type": "string", "enum": ["generate", "summarise", "embed"], "description": "What to do with the prompt. Defaults to generate." }
+                        },
+                        "required": ["task_id", "prompt"],
+                        "additionalProperties": false
+                    },
+                    "outputSchema": {
+                        "type": "object",
+                        "properties": {
+                            "device": { "type": "string" },
+                            "output": { "type": "string" },
+                            "embedding": { "type": ["array", "null"], "items": { "type": "number" } },
+                            "checkpoint": {
+                                "type": "object",
+                                "properties": {
+                                    "task_id": { "type": "string" },
+                                    "progress_percent": { "type": "integer" },
+                                    "completed_steps": { "type": "integer" },
+                                    "total_steps": { "type": "integer" }
+                                },
+                                "required": ["task_id", "progress_percent", "completed_steps", "total_steps"]
+                            }
+                        },
+                        "required": ["device", "output", "checkpoint"]
+                    },
+                    "annotations": { "readOnlyHint": false, "destructiveHint": false, "idempotentHint": false, "openWorldHint": false }
+                },
+                {
+                    "name": "twin_memory_read",
+                    "title": "Read a Twin memory",
+                    "description": "Read one versioned memory by key. A private memory read by an untrusted caller returns not found, the same as a missing key.",
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {
+                            "key": { "type": "string", "description": "The memory key, e.g. pref.tone." }
+                        },
+                        "required": ["key"],
+                        "additionalProperties": false
+                    },
+                    "outputSchema": {
+                        "type": "object",
+                        "properties": {
+                            "key": { "type": "string" },
+                            "value": { "type": "string" },
+                            "version": { "type": "integer" },
+                            "private": { "type": "boolean" },
+                            "device_id": { "type": "string" }
+                        },
+                        "required": ["key", "value", "version", "private", "device_id"]
+                    },
+                    "annotations": { "readOnlyHint": true, "idempotentHint": true, "openWorldHint": false }
+                },
+                {
+                    "name": "twin_memory_write",
+                    "title": "Write a Twin memory",
+                    "description": "Write a versioned memory. The version bumps by 1 for an existing key. A private write (the default) from an untrusted caller is refused.",
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {
+                            "key": { "type": "string", "description": "The memory key, e.g. pref.tone." },
+                            "value": { "type": "string", "description": "The value to store." },
+                            "private": { "type": "boolean", "description": "Whether the memory is private. Defaults to true." }
+                        },
+                        "required": ["key", "value"],
+                        "additionalProperties": false
+                    },
+                    "outputSchema": {
+                        "type": "object",
+                        "properties": {
+                            "key": { "type": "string" },
+                            "value": { "type": "string" },
+                            "version": { "type": "integer" },
+                            "private": { "type": "boolean" },
+                            "device_id": { "type": "string" }
+                        },
+                        "required": ["key", "value", "version", "private", "device_id"]
+                    },
+                    "annotations": { "readOnlyHint": false, "destructiveHint": false, "idempotentHint": false, "openWorldHint": false }
+                },
+                {
+                    "name": "twin_attest_presence",
+                    "title": "Verify a presence attestation",
+                    "description": "Verify a signed presence attestation from a paired device: known method label, attester is its own owner, not revoked, attesting device paired, within its validity window, and the signature. The method label (e.g. os-biometric) is the whole claim — no biometric data is carried or checked.",
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {
+                            "attestation": {
+                                "type": "object",
+                                "description": "A presence attestation (attester, owner, issued_at, expires_at, method, device_id, peer_endpoint_id, transport, signature)."
+                            }
+                        },
+                        "required": ["attestation"],
+                        "additionalProperties": false
+                    },
+                    "outputSchema": {
+                        "type": "object",
+                        "properties": {
+                            "attester": { "type": "string" },
+                            "owner": { "type": "string" },
+                            "method": { "type": "string" },
+                            "device_id": { "type": "string" },
+                            "accepted": { "type": "boolean" },
+                            "signature_verified": { "type": "boolean" },
+                            "checks": { "type": "array", "items": { "type": "string" } }
+                        },
+                        "required": ["attester", "owner", "method", "device_id", "accepted", "signature_verified", "checks"]
+                    },
+                    "annotations": { "readOnlyHint": true, "idempotentHint": true, "openWorldHint": false }
+                }
+            ]
+        })
+    }
+
+    /// The Twin gate: verify the signed identity proof in
+    /// `params._meta.twin_identity` and resolve the caller's trust
+    /// from the paired-device list. Any failure is a protocol error
+    /// (-32002): the call never reaches a tool.
+    fn gate(&self, params: &Value) -> Result<Caller, (i64, String, Option<Value>)> {
+        let gate_err = |msg: &str| {
+            (
+                GATE_ERROR,
+                format!("Twin gate rejected the call: {msg}"),
+                None,
+            )
+        };
+        let proof = params
+            .get("_meta")
+            .and_then(|m| m.get("twin_identity"))
+            .ok_or_else(|| {
+                gate_err("missing signed identity proof in params._meta.twin_identity")
+            })?;
+        let signed: SignedCapability = serde_json::from_value(proof.clone()).map_err(|_| {
+            gate_err("twin_identity is not a valid signed capability advertisement")
+        })?;
+        // Real Ed25519: the signature must verify, and the device
+        // id must be the hex of the public key that signed it.
+        signed
+            .verify()
+            .map_err(|e| gate_err(&format!("twin_identity signature does not verify ({e})")))?;
+        let trust = self
+            .devices
+            .iter()
+            .find(|d| d.id == signed.device_id)
+            .map(|d| d.trust)
+            .unwrap_or(TrustLevel::Untrusted);
+        Ok(Caller {
+            device_id: signed.device_id,
+            trust,
+        })
+    }
+
+    fn handle_tools_call(
+        &mut self,
+        params: &Value,
+        now_secs: u64,
+    ) -> Result<Value, (i64, String, Option<Value>)> {
+        self.require_initialized()?;
+        let params = params.as_object().ok_or((
+            INVALID_PARAMS,
+            "tools/call requires params".to_string(),
+            None,
+        ))?;
+        let name = params.get("name").and_then(|v| v.as_str()).ok_or((
+            INVALID_PARAMS,
+            "tools/call requires a string name".to_string(),
+            None,
+        ))?;
+        if !matches!(
+            name,
+            "twin_verify_identity"
+                | "twin_route_task"
+                | "twin_memory_read"
+                | "twin_memory_write"
+                | "twin_attest_presence"
+        ) {
+            // Unknown tools are protocol errors, per the spec's own
+            // example (-32602, "Unknown tool: ...").
+            return Err((INVALID_PARAMS, format!("Unknown tool: {name}"), None));
+        }
+        let arguments = params
+            .get("arguments")
+            .cloned()
+            .unwrap_or_else(|| json!({}));
+        if !arguments.is_object() {
+            return Err((
+                INVALID_PARAMS,
+                "tools/call arguments must be an object".to_string(),
+                None,
+            ));
+        }
+        // The gate runs before any tool logic, on every call.
+        let caller = self.gate(&Value::Object(params.clone()))?;
+        let result = match name {
+            "twin_verify_identity" => self.tool_verify_identity(&arguments),
+            "twin_route_task" => self.tool_route_task(&arguments, &caller),
+            "twin_memory_read" => self.tool_memory_read(&arguments, &caller),
+            "twin_memory_write" => self.tool_memory_write(&arguments, &caller),
+            "twin_attest_presence" => self.tool_attest_presence(&arguments, &caller, now_secs),
+            _ => unreachable!("tool name checked above"),
+        };
+        // Argument-shape failures are protocol errors (-32602);
+        // everything else a tool does wrong is a tool result with
+        // isError, so the caller can see it and self-correct.
+        match result {
+            Ok(value) => Ok(tool_result(value)),
+            Err(McpError::InvalidArguments(msg)) => Err((INVALID_PARAMS, msg, None)),
+            Err(McpError::Gate(msg)) => Err((
+                GATE_ERROR,
+                format!("Twin gate rejected the call: {msg}"),
+                None,
+            )),
+            Err(e) => Ok(tool_error(&e.to_string())),
+        }
+    }
+
+    fn tool_verify_identity(&self, args: &Value) -> Result<Value, McpError> {
+        let presented = args.get("signed_capability").ok_or_else(|| {
+            McpError::InvalidArguments(
+                "twin_verify_identity requires signed_capability".to_string(),
+            )
+        })?;
+        let signed: SignedCapability = serde_json::from_value(presented.clone()).map_err(|_| {
+            McpError::InvalidArguments(
+                "signed_capability is not a valid signed capability advertisement".to_string(),
+            )
+        })?;
+        let claimed_id = signed.device_id.0.clone();
+        match signed.verify() {
+            Ok(()) => {
+                let trust = self
+                    .devices
+                    .iter()
+                    .find(|d| d.id == signed.device_id)
+                    .map(|d| d.trust)
+                    .unwrap_or(TrustLevel::Untrusted);
+                Ok(json!({
+                    "verified": true,
+                    "device_id": claimed_id,
+                    "trust": trust_label(trust),
+                }))
+            }
+            Err(e) => Ok(json!({
+                "verified": false,
+                "device_id": claimed_id,
+                "trust": "untrusted",
+                "reason": format!("signature does not verify ({e})"),
+            })),
+        }
+    }
+
+    fn tool_route_task(&self, args: &Value, caller: &Caller) -> Result<Value, McpError> {
+        let task_id = required_string(args, "task_id")?;
+        let prompt = required_string(args, "prompt")?;
+        let sensitivity = match args.get("sensitivity").and_then(|v| v.as_str()) {
+            None => Sensitivity::Private,
+            Some("private") => Sensitivity::Private,
+            Some("public") => Sensitivity::Public,
+            Some(other) => {
+                return Err(McpError::InvalidArguments(format!(
+                    "sensitivity must be \"private\" or \"public\", got \"{other}\""
+                )));
+            }
+        };
+        let kind = match args.get("kind").and_then(|v| v.as_str()) {
+            None => AiKind::Generate,
+            Some("generate") => AiKind::Generate,
+            Some("summarise") => AiKind::Summarise,
+            Some("embed") => AiKind::Embed,
+            Some(other) => {
+                return Err(McpError::InvalidArguments(format!(
+                    "kind must be \"generate\", \"summarise\" or \"embed\", got \"{other}\""
+                )));
+            }
+        };
+        // The Twin rule, enforced before routing: a private task
+        // from an untrusted caller is refused, never routed.
+        if sensitivity == Sensitivity::Private && caller.trust == TrustLevel::Untrusted {
+            return Err(McpError::Gate(
+                "private task refused: caller device is not paired".to_string(),
+            ));
+        }
+        let task = AiTask {
+            id: task_id,
+            prompt,
+            sensitivity,
+            kind,
+            model: self.backend.model().map(|m| m.to_string()),
+        };
+        // run_ai_task routes first and only then generates: the
+        // prompt never reaches a backend before routing succeeds.
+        let result = run_ai_task(&task, &self.devices, self.backend.as_ref())?;
+        Ok(json!({
+            "device": result.device.0,
+            "output": result.output,
+            "embedding": result.embedding,
+            "checkpoint": {
+                "task_id": result.checkpoint.task_id,
+                "progress_percent": result.checkpoint.progress_percent,
+                "completed_steps": result.checkpoint.completed_steps,
+                "total_steps": result.checkpoint.total_steps,
+            },
+        }))
+    }
+
+    fn tool_memory_read(&self, args: &Value, caller: &Caller) -> Result<Value, McpError> {
+        let key = required_string(args, "key")?;
+        match self.memory.read(&key, caller.trust)? {
+            Some(record) => Ok(serde_json::to_value(&record).map_err(|e| {
+                McpError::InvalidArguments(format!("could not serialise memory record: {e}"))
+            })?),
+            None => Err(McpError::NotFound(format!("memory not found: {key}"))),
+        }
+    }
+
+    fn tool_memory_write(&mut self, args: &Value, caller: &Caller) -> Result<Value, McpError> {
+        let key = required_string(args, "key")?;
+        let value = required_string(args, "value")?;
+        let private = args
+            .get("private")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true);
+        // The store enforces the same rule; checking here too keeps
+        // the refusal at the gate even if the store is swapped.
+        if private && caller.trust == TrustLevel::Untrusted {
+            return Err(McpError::Gate(
+                "private memory write refused: caller device is not paired".to_string(),
+            ));
+        }
+        let record = self
+            .memory
+            .write(&key, &value, private, caller.trust, &caller.device_id)?;
+        serde_json::to_value(&record).map_err(|e| {
+            McpError::InvalidArguments(format!("could not serialise memory record: {e}"))
+        })
+    }
+
+    fn tool_attest_presence(
+        &self,
+        args: &Value,
+        caller: &Caller,
+        now_secs: u64,
+    ) -> Result<Value, McpError> {
+        let presented = args.get("attestation").ok_or_else(|| {
+            McpError::InvalidArguments("twin_attest_presence requires attestation".to_string())
+        })?;
+        let claim: AttestationClaim = serde_json::from_value(presented.clone()).map_err(|_| {
+            McpError::InvalidArguments(
+                "attestation is not a valid presence attestation".to_string(),
+            )
+        })?;
+        // Only a paired caller may present an attestation at all.
+        if caller.trust == TrustLevel::Untrusted {
+            return Err(McpError::Gate(
+                "attestation requires a paired caller device".to_string(),
+            ));
+        }
+        // Structural checks, in the same order as
+        // acm-twin::attestation::verify_attestation (minus the
+        // signature, which goes through the verifier below).
+        if !KNOWN_ATTESTATION_METHODS.contains(&claim.method.as_str()) {
+            return Err(McpError::Attestation(format!(
+                "unknown attestation method: {}",
+                claim.method
+            )));
+        }
+        if claim.owner != claim.attester {
+            return Err(McpError::Attestation(
+                "an attestation may only vouch for its own Twin".to_string(),
+            ));
+        }
+        if self.revoked_twin_ids.contains(&claim.attester) {
+            return Err(McpError::Attestation(
+                "the attester Twin is revoked".to_string(),
+            ));
+        }
+        let paired = self
+            .devices
+            .iter()
+            .any(|d| d.id.0 == claim.device_id && d.trust != TrustLevel::Untrusted);
+        if !paired {
+            return Err(McpError::Attestation(
+                "the attesting device is not in the paired-device list".to_string(),
+            ));
+        }
+        if now_secs > claim.expires_at {
+            return Err(McpError::Attestation(
+                "the attestation has expired".to_string(),
+            ));
+        }
+        if claim.issued_at > now_secs + MAX_ATTESTATION_CLOCK_SKEW_SECS {
+            return Err(McpError::Attestation(
+                "the attestation claims to be issued in the future".to_string(),
+            ));
+        }
+        if claim.expires_at <= claim.issued_at
+            || claim.expires_at - claim.issued_at > MAX_ATTESTATION_VALIDITY_SECS
+        {
+            return Err(McpError::Attestation(
+                "the attestation validity window is not between 1 and 600 seconds".to_string(),
+            ));
+        }
+        // The signature is the last check, and the one this crate
+        // cannot do itself: the default verifier refuses, and only
+        // a coordinator-wired verifier can pass it.
+        self.attestation_verifier.verify_signature(&claim)?;
+        Ok(json!({
+            "attester": claim.attester,
+            "owner": claim.owner,
+            "method": claim.method,
+            "device_id": claim.device_id,
+            "accepted": true,
+            "signature_verified": true,
+            "checks": ["method", "owner", "revocation", "paired", "expiry", "signature"],
+        }))
+    }
+}
+
+fn trust_label(trust: TrustLevel) -> &'static str {
+    match trust {
+        TrustLevel::Untrusted => "untrusted",
+        TrustLevel::Paired => "paired",
+        TrustLevel::PairedWithEnclave => "paired-with-enclave",
+    }
+}
+
+fn required_string(args: &Value, field: &str) -> Result<String, McpError> {
+    match args.get(field).and_then(|v| v.as_str()) {
+        Some(s) if !s.is_empty() => Ok(s.to_string()),
+        _ => Err(McpError::InvalidArguments(format!(
+            "missing or empty required string argument: {field}"
+        ))),
+    }
+}
+
+fn success_response(id: Value, result: Value) -> String {
+    serde_json::to_string(&json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "result": result,
+    }))
+    .unwrap_or_else(|_| internal_error_fallback())
+}
+
+fn error_response(id: Value, code: i64, message: &str, data: Option<Value>) -> String {
+    let mut error = json!({ "code": code, "message": message });
+    if let Some(data) = data {
+        error["data"] = data;
+    }
+    serde_json::to_string(&json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "error": error,
+    }))
+    .unwrap_or_else(|_| internal_error_fallback())
+}
+
+/// Fallback response when even serializing an error response fails.
+/// Practically unreachable (the value is built from constants), but a
+/// server must never crash on serialization.
+fn internal_error_fallback() -> String {
+    format!(
+        "{{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{{\"code\":{},\"message\":\"Internal error\"}}}}",
+        INTERNAL_ERROR
+    )
+}
+
+/// A successful tool result: the structured value, plus the same
+/// JSON as a text block (the spec says a tool returning structured
+/// content SHOULD also return the serialized JSON as text).
+fn tool_result(value: Value) -> Value {
+    let text = serde_json::to_string(&value).unwrap_or_default();
+    json!({
+        "content": [{ "type": "text", "text": text }],
+        "structuredContent": value,
+        "isError": false,
+    })
+}
+
+/// A tool execution failure: a result with `isError: true`, per the
+/// spec — never a JSON-RPC error, so the caller can see the failure
+/// and self-correct.
+fn tool_error(message: &str) -> Value {
+    let text = serde_json::to_string(&json!({ "error": message })).unwrap_or_default();
+    json!({
+        "content": [{ "type": "text", "text": text }],
+        "isError": true,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use acm_core::device::Capability;
+    use acm_core::identity::DeviceIdentity;
+
+    /// Fixed "now" so attestation tests are deterministic.
+    const NOW: u64 = 1_796_000_000;
+
+    fn capability(name: &str, cores: u32) -> Capability {
+        Capability {
+            device_name: name.into(),
+            cpu_cores: cores,
+            ram_gb: 16.0,
+            has_npu: false,
+            battery_percent: None,
+            plugged_in: true,
+        }
+    }
+
+    fn known_device(identity: &DeviceIdentity, trust: TrustLevel, cores: u32) -> KnownDevice {
+        KnownDevice {
+            id: identity.device_id(),
+            trust,
+            capability: capability("device", cores),
+        }
+    }
+
+    /// A server with one paired device (8 cores) and one untrusted
+    /// device (64 cores), plus the identities that own them.
+    fn test_server() -> (McpServer, DeviceIdentity, DeviceIdentity) {
+        let paired = DeviceIdentity::generate();
+        let stranger = DeviceIdentity::generate();
+        let devices = vec![
+            known_device(&paired, TrustLevel::Paired, 8),
+            known_device(&stranger, TrustLevel::Untrusted, 64),
+        ];
+        let server = McpServer::new("twin-under-test", devices);
+        (server, paired, stranger)
+    }
+
+    /// A signed identity proof for `identity`, as it goes in
+    /// `params._meta.twin_identity`.
+    fn proof(identity: &DeviceIdentity) -> Value {
+        let signed = identity.sign_capability(capability("device", 8)).unwrap();
+        serde_json::to_value(&signed).unwrap()
+    }
+
+    fn request(id: i64, method: &str, params: Value) -> String {
+        serde_json::to_string(&json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": method,
+            "params": params,
+        }))
+        .unwrap()
+    }
+
+    fn initialize_params() -> Value {
+        json!({
+            "protocolVersion": MCP_PROTOCOL_VERSION,
+            "capabilities": {},
+            "clientInfo": { "name": "test-client", "version": "0.1.0" },
+        })
+    }
+
+    /// Run initialize, then the given line; return the parsed
+    /// response (panics if the server answers nothing).
+    fn initialized_response(server: &mut McpServer, line: &str) -> Value {
+        let init = request(0, "initialize", initialize_params());
+        let init_resp = server.handle_line(&init, NOW).expect("initialize answers");
+        let init_value: Value = serde_json::from_str(&init_resp).unwrap();
+        assert!(
+            init_value.get("result").is_some(),
+            "init failed: {init_resp}"
+        );
+        let resp = server.handle_line(line, NOW).expect("expected a response");
+        serde_json::from_str(&resp).unwrap()
+    }
+
+    fn call_tool(
+        server: &mut McpServer,
+        id: i64,
+        tool: &str,
+        args: Value,
+        caller: &DeviceIdentity,
+    ) -> Value {
+        let line = request(
+            id,
+            "tools/call",
+            json!({
+                "name": tool,
+                "arguments": args,
+                "_meta": { "twin_identity": proof(caller) },
+            }),
+        );
+        initialized_response(server, &line)
+    }
+
+    /// The tool result's structured JSON (from `structuredContent`,
+    /// falling back to the text block).
+    fn tool_payload(response: &Value) -> Value {
+        response["result"]["structuredContent"].clone()
+    }
+
+    fn tool_text(response: &Value) -> String {
+        response["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap_or("")
+            .to_string()
+    }
+
+    fn is_tool_error(response: &Value) -> bool {
+        response["result"]["isError"].as_bool().unwrap_or(false)
+    }
+
+    // ---- lifecycle and protocol shape ----
+
+    #[test]
+    fn initialize_handshake_returns_protocol_version_capabilities_and_server_info() {
+        let (mut server, _, _) = test_server();
+        let line = request(1, "initialize", initialize_params());
+        let resp = server.handle_line(&line, NOW).expect("initialize answers");
+        let value: Value = serde_json::from_str(&resp).unwrap();
+        assert_eq!(value["jsonrpc"], "2.0");
+        assert_eq!(value["id"], 1);
+        assert_eq!(value["result"]["protocolVersion"], MCP_PROTOCOL_VERSION);
+        assert_eq!(
+            value["result"]["capabilities"]["tools"]["listChanged"],
+            false
+        );
+        assert_eq!(value["result"]["serverInfo"]["name"], MCP_SERVER_NAME);
+        assert_eq!(value["result"]["serverInfo"]["version"], MCP_SERVER_VERSION);
+        assert!(value["result"]["instructions"].as_str().is_some());
+    }
+
+    #[test]
+    fn initialize_with_another_version_still_answers_with_the_supported_version() {
+        let (mut server, _, _) = test_server();
+        let mut params = initialize_params();
+        params["protocolVersion"] = json!("2024-11-05");
+        let line = request(1, "initialize", params);
+        let resp = server.handle_line(&line, NOW).expect("initialize answers");
+        let value: Value = serde_json::from_str(&resp).unwrap();
+        // The spec: the server MUST respond with another version it
+        // supports. This server speaks exactly one.
+        assert_eq!(value["result"]["protocolVersion"], MCP_PROTOCOL_VERSION);
+    }
+
+    #[test]
+    fn initialize_without_client_info_is_an_invalid_params_error() {
+        let (mut server, _, _) = test_server();
+        let line = request(
+            1,
+            "initialize",
+            json!({ "protocolVersion": MCP_PROTOCOL_VERSION, "capabilities": {} }),
+        );
+        let resp = server.handle_line(&line, NOW).expect("initialize answers");
+        let value: Value = serde_json::from_str(&resp).unwrap();
+        assert_eq!(value["error"]["code"], INVALID_PARAMS);
+    }
+
+    #[test]
+    fn ping_returns_an_empty_result() {
+        let (mut server, _, _) = test_server();
+        let value = initialized_response(&mut server, &request(2, "ping", json!({})));
+        assert_eq!(value["result"], json!({}));
+    }
+
+    #[test]
+    fn tools_list_returns_all_five_tools_with_schemas() {
+        let (mut server, _, _) = test_server();
+        let value = initialized_response(&mut server, &request(3, "tools/list", json!({})));
+        let tools = value["result"]["tools"].as_array().unwrap();
+        assert_eq!(tools.len(), 5);
+        let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
+        assert_eq!(
+            names,
+            [
+                "twin_verify_identity",
+                "twin_route_task",
+                "twin_memory_read",
+                "twin_memory_write",
+                "twin_attest_presence",
+            ]
+        );
+        for tool in tools {
+            assert_eq!(tool["inputSchema"]["type"], "object");
+            assert!(tool["description"].as_str().is_some());
+            assert!(tool["outputSchema"]["type"] == "object");
+        }
+    }
+
+    #[test]
+    fn tools_call_before_initialize_is_refused() {
+        let (mut server, paired, _) = test_server();
+        let line = request(
+            1,
+            "tools/call",
+            json!({
+                "name": "twin_memory_read",
+                "arguments": { "key": "pref.tone" },
+                "_meta": { "twin_identity": proof(&paired) },
+            }),
+        );
+        let resp = server.handle_line(&line, NOW).expect("an error answers");
+        let value: Value = serde_json::from_str(&resp).unwrap();
+        assert_eq!(value["error"]["code"], INVALID_PARAMS);
+        assert!(value["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("initialize"));
+    }
+
+    #[test]
+    fn malformed_json_is_a_parse_error_with_null_id() {
+        let (mut server, _, _) = test_server();
+        let resp = server
+            .handle_line("{not json", NOW)
+            .expect("parse error answers");
+        let value: Value = serde_json::from_str(&resp).unwrap();
+        assert_eq!(value["error"]["code"], PARSE_ERROR);
+        assert_eq!(value["id"], Value::Null);
+    }
+
+    #[test]
+    fn non_object_message_is_an_invalid_request() {
+        let (mut server, _, _) = test_server();
+        let resp = server
+            .handle_line("[1, 2, 3]", NOW)
+            .expect("invalid request answers");
+        let value: Value = serde_json::from_str(&resp).unwrap();
+        assert_eq!(value["error"]["code"], INVALID_REQUEST);
+    }
+
+    #[test]
+    fn wrong_jsonrpc_version_is_an_invalid_request() {
+        let (mut server, _, _) = test_server();
+        let resp = server
+            .handle_line(r#"{"jsonrpc": "1.0", "id": 1, "method": "ping"}"#, NOW)
+            .expect("invalid request answers");
+        let value: Value = serde_json::from_str(&resp).unwrap();
+        assert_eq!(value["error"]["code"], INVALID_REQUEST);
+        assert_eq!(value["id"], 1);
+    }
+
+    #[test]
+    fn unknown_method_is_method_not_found() {
+        let (mut server, _, _) = test_server();
+        let value = initialized_response(&mut server, &request(9, "resources/list", json!({})));
+        assert_eq!(value["error"]["code"], METHOD_NOT_FOUND);
+    }
+
+    #[test]
+    fn unknown_tool_is_a_protocol_error_not_a_tool_error() {
+        let (mut server, paired, _) = test_server();
+        let value = call_tool(&mut server, 5, "twin_do_anything", json!({}), &paired);
+        assert_eq!(value["error"]["code"], INVALID_PARAMS);
+        assert!(value["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("Unknown tool: twin_do_anything"));
+    }
+
+    #[test]
+    fn notifications_get_no_response() {
+        let (mut server, _, _) = test_server();
+        // No id: a notification, even for a real method.
+        assert!(server
+            .handle_line(
+                r#"{"jsonrpc": "2.0", "method": "notifications/initialized"}"#,
+                NOW
+            )
+            .is_none());
+        assert!(server
+            .handle_line(r#"{"jsonrpc": "2.0", "method": "ping"}"#, NOW)
+            .is_none());
+        // A response to a request this server never sent: ignored.
+        assert!(server
+            .handle_line(r#"{"jsonrpc": "2.0", "id": 1, "result": {}}"#, NOW)
+            .is_none());
+    }
+
+    #[test]
+    fn empty_lines_are_ignored() {
+        let (mut server, _, _) = test_server();
+        assert!(server.handle_line("", NOW).is_none());
+        assert!(server.handle_line("   ", NOW).is_none());
+    }
+
+    // ---- the Twin gate ----
+
+    #[test]
+    fn tool_call_without_an_identity_proof_is_rejected_at_the_gate() {
+        let (mut server, _, _) = test_server();
+        let line = request(
+            1,
+            "tools/call",
+            json!({ "name": "twin_memory_read", "arguments": { "key": "pref.tone" } }),
+        );
+        let value = initialized_response(&mut server, &line);
+        assert_eq!(value["error"]["code"], GATE_ERROR);
+        assert!(value["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("missing signed identity proof"));
+    }
+
+    #[test]
+    fn tool_call_with_a_tampered_proof_is_rejected_at_the_gate() {
+        let (mut server, paired, _) = test_server();
+        let mut proof_value = proof(&paired);
+        // Tamper with the signature bytes after signing.
+        proof_value["signature"][0] = json!(proof_value["signature"][0].as_u64().unwrap() ^ 0xff);
+        let line = request(
+            1,
+            "tools/call",
+            json!({
+                "name": "twin_memory_read",
+                "arguments": { "key": "pref.tone" },
+                "_meta": { "twin_identity": proof_value },
+            }),
+        );
+        let value = initialized_response(&mut server, &line);
+        assert_eq!(value["error"]["code"], GATE_ERROR);
+        assert!(value["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("signature does not verify"));
+    }
+
+    #[test]
+    fn tool_call_with_a_proof_for_another_device_id_is_rejected() {
+        let (mut server, paired, _) = test_server();
+        let mut proof_value = proof(&paired);
+        // Claim a different device id than the key that signed it.
+        proof_value["device_id"] = json!("someone-else");
+        let line = request(
+            1,
+            "tools/call",
+            json!({
+                "name": "twin_memory_read",
+                "arguments": { "key": "pref.tone" },
+                "_meta": { "twin_identity": proof_value },
+            }),
+        );
+        let value = initialized_response(&mut server, &line);
+        assert_eq!(value["error"]["code"], GATE_ERROR);
+    }
+
+    // ---- twin_verify_identity ----
+
+    #[test]
+    fn verify_identity_reports_a_paired_device_as_verified_and_paired() {
+        let (mut server, paired, _) = test_server();
+        let value = call_tool(
+            &mut server,
+            1,
+            "twin_verify_identity",
+            json!({ "signed_capability": proof(&paired) }),
+            &paired,
+        );
+        assert!(!is_tool_error(&value));
+        let payload = tool_payload(&value);
+        assert_eq!(payload["verified"], true);
+        assert_eq!(payload["device_id"], paired.device_id().0);
+        assert_eq!(payload["trust"], "paired");
+    }
+
+    #[test]
+    fn verify_identity_reports_an_untrusted_device_as_verified_but_untrusted() {
+        let (mut server, paired, stranger) = test_server();
+        let value = call_tool(
+            &mut server,
+            1,
+            "twin_verify_identity",
+            json!({ "signed_capability": proof(&stranger) }),
+            &paired,
+        );
+        assert!(!is_tool_error(&value));
+        let payload = tool_payload(&value);
+        // The signature is real — key possession is proven — but
+        // the device is not paired, so trust is untrusted.
+        assert_eq!(payload["verified"], true);
+        assert_eq!(payload["trust"], "untrusted");
+    }
+
+    #[test]
+    fn verify_identity_reports_a_tampered_capability_as_not_verified() {
+        let (mut server, paired, _) = test_server();
+        let mut presented = proof(&paired);
+        presented["capability"]["ram_gb"] = json!(1024.0);
+        let value = call_tool(
+            &mut server,
+            1,
+            "twin_verify_identity",
+            json!({ "signed_capability": presented }),
+            &paired,
+        );
+        assert!(!is_tool_error(&value));
+        let payload = tool_payload(&value);
+        assert_eq!(payload["verified"], false);
+        assert_eq!(payload["trust"], "untrusted");
+        assert!(payload["reason"].as_str().unwrap().contains("signature"));
+    }
+
+    // ---- twin_route_task ----
+
+    #[test]
+    fn private_task_from_a_paired_caller_runs_on_the_paired_device() {
+        let (mut server, paired, _) = test_server();
+        let value = call_tool(
+            &mut server,
+            1,
+            "twin_route_task",
+            json!({
+                "task_id": "t1",
+                "prompt": "Summarise this. Second sentence.",
+                "sensitivity": "private",
+                "kind": "summarise",
+            }),
+            &paired,
+        );
+        assert!(!is_tool_error(&value), "tool failed: {}", tool_text(&value));
+        let payload = tool_payload(&value);
+        assert_eq!(payload["device"], paired.device_id().0);
+        assert!(payload["output"]
+            .as_str()
+            .unwrap()
+            .contains("Summarise this"));
+        assert_eq!(payload["checkpoint"]["completed_steps"], 2);
+        assert_eq!(payload["checkpoint"]["total_steps"], 2);
+        assert_eq!(payload["checkpoint"]["progress_percent"], 100);
+    }
+
+    #[test]
+    fn private_task_from_an_untrusted_caller_is_refused_before_routing() {
+        let (mut server, _, stranger) = test_server();
+        let value = call_tool(
+            &mut server,
+            1,
+            "twin_route_task",
+            json!({
+                "task_id": "t1",
+                "prompt": "Secret prompt that must never leave paired devices.",
+                "sensitivity": "private",
+                "kind": "generate",
+            }),
+            &stranger,
+        );
+        assert_eq!(value["error"]["code"], GATE_ERROR);
+        assert!(value["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("private task refused"));
+    }
+
+    #[test]
+    fn public_task_from_an_untrusted_caller_may_use_the_fastest_device() {
+        let (mut server, _, stranger) = test_server();
+        let value = call_tool(
+            &mut server,
+            1,
+            "twin_route_task",
+            json!({
+                "task_id": "t1",
+                "prompt": "Summarise this. Second sentence.",
+                "sensitivity": "public",
+                "kind": "summarise",
+            }),
+            &stranger,
+        );
+        assert!(!is_tool_error(&value), "tool failed: {}", tool_text(&value));
+        let payload = tool_payload(&value);
+        // The stranger's 64-core device wins routing for public work.
+        assert_eq!(payload["device"], stranger.device_id().0);
+    }
+
+    #[test]
+    fn route_task_with_no_eligible_device_is_a_tool_error_not_a_leak() {
+        let paired = DeviceIdentity::generate();
+        let devices: Vec<KnownDevice> = vec![];
+        let mut server = McpServer::new("twin-under-test", devices);
+        // The caller is unknown to this server, so untrusted; a
+        // public task is allowed through the gate, then routing
+        // finds no device at all.
+        let value = call_tool(
+            &mut server,
+            1,
+            "twin_route_task",
+            json!({
+                "task_id": "t1",
+                "prompt": "Hello.",
+                "sensitivity": "public",
+            }),
+            &paired,
+        );
+        assert!(is_tool_error(&value));
+        assert!(
+            tool_text(&value).contains("NoEligibleDevice")
+                || tool_text(&value).contains("no eligible device")
+        );
+    }
+
+    #[test]
+    fn route_task_rejects_an_unknown_sensitivity_as_invalid_params() {
+        let (mut server, paired, _) = test_server();
+        let value = call_tool(
+            &mut server,
+            1,
+            "twin_route_task",
+            json!({ "task_id": "t1", "prompt": "Hi.", "sensitivity": "secret" }),
+            &paired,
+        );
+        assert_eq!(value["error"]["code"], INVALID_PARAMS);
+    }
+
+    // ---- twin_memory_read / twin_memory_write ----
+
+    #[test]
+    fn memory_write_then_read_round_trips_with_bumping_versions() {
+        let (mut server, paired, _) = test_server();
+        let written = call_tool(
+            &mut server,
+            1,
+            "twin_memory_write",
+            json!({ "key": "pref.tone", "value": "warm", "private": true }),
+            &paired,
+        );
+        assert!(
+            !is_tool_error(&written),
+            "write failed: {}",
+            tool_text(&written)
+        );
+        let record = tool_payload(&written);
+        assert_eq!(record["version"], 1);
+        assert_eq!(record["value"], "warm");
+        assert_eq!(record["private"], true);
+
+        let written2 = call_tool(
+            &mut server,
+            2,
+            "twin_memory_write",
+            json!({ "key": "pref.tone", "value": "direct", "private": true }),
+            &paired,
+        );
+        assert_eq!(tool_payload(&written2)["version"], 2);
+
+        let read = call_tool(
+            &mut server,
+            3,
+            "twin_memory_read",
+            json!({ "key": "pref.tone" }),
+            &paired,
+        );
+        assert_eq!(tool_payload(&read)["value"], "direct");
+        assert_eq!(tool_payload(&read)["version"], 2);
+    }
+
+    #[test]
+    fn private_memory_write_from_an_untrusted_caller_is_refused() {
+        let (mut server, _, stranger) = test_server();
+        let value = call_tool(
+            &mut server,
+            1,
+            "twin_memory_write",
+            json!({ "key": "secret.pin", "value": "1234", "private": true }),
+            &stranger,
+        );
+        assert_eq!(value["error"]["code"], GATE_ERROR);
+        assert!(value["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("private memory write refused"));
+    }
+
+    #[test]
+    fn private_memory_write_refusal_leaves_nothing_stored() {
+        let (mut server, paired, stranger) = test_server();
+        let refused = call_tool(
+            &mut server,
+            1,
+            "twin_memory_write",
+            json!({ "key": "secret.pin", "value": "1234", "private": true }),
+            &stranger,
+        );
+        assert_eq!(refused["error"]["code"], GATE_ERROR);
+        let read = call_tool(
+            &mut server,
+            2,
+            "twin_memory_read",
+            json!({ "key": "secret.pin" }),
+            &paired,
+        );
+        assert!(is_tool_error(&read));
+        assert!(tool_text(&read).contains("not found"));
+    }
+
+    #[test]
+    fn private_memory_read_by_an_untrusted_caller_does_not_leak_existence() {
+        let (mut server, paired, stranger) = test_server();
+        let written = call_tool(
+            &mut server,
+            1,
+            "twin_memory_write",
+            json!({ "key": "secret.pin", "value": "1234", "private": true }),
+            &paired,
+        );
+        assert!(!is_tool_error(&written));
+        let read = call_tool(
+            &mut server,
+            2,
+            "twin_memory_read",
+            json!({ "key": "secret.pin" }),
+            &stranger,
+        );
+        assert!(is_tool_error(&read));
+        let text = tool_text(&read);
+        assert!(text.contains("not found"));
+        assert!(!text.contains("1234"), "private value leaked in error text");
+    }
+
+    #[test]
+    fn public_memory_is_readable_by_an_untrusted_caller() {
+        let (mut server, paired, stranger) = test_server();
+        let written = call_tool(
+            &mut server,
+            1,
+            "twin_memory_write",
+            json!({ "key": "fact.city", "value": "London", "private": false }),
+            &paired,
+        );
+        assert!(!is_tool_error(&written));
+        let read = call_tool(
+            &mut server,
+            2,
+            "twin_memory_read",
+            json!({ "key": "fact.city" }),
+            &stranger,
+        );
+        assert!(!is_tool_error(&read));
+        assert_eq!(tool_payload(&read)["value"], "London");
+    }
+
+    #[test]
+    fn missing_memory_key_is_a_tool_error() {
+        let (mut server, paired, _) = test_server();
+        let value = call_tool(
+            &mut server,
+            1,
+            "twin_memory_read",
+            json!({ "key": "no.such.key" }),
+            &paired,
+        );
+        assert!(is_tool_error(&value));
+        assert!(tool_text(&value).contains("not found"));
+    }
+
+    // ---- twin_attest_presence ----
+
+    fn attestation_json(
+        attester: &str,
+        owner: &str,
+        device_id: &str,
+        issued_at: u64,
+        expires_at: u64,
+        method: &str,
+    ) -> Value {
+        json!({
+            "attester": attester,
+            "owner": owner,
+            "issued_at": issued_at,
+            "expires_at": expires_at,
+            "method": method,
+            "device_id": device_id,
+            "peer_endpoint_id": "endpoint-a",
+            "transport": "iroh",
+            "signature": vec![0u8; 64],
+        })
+    }
+
+    /// A test-only verifier that approves every signature. It proves
+    /// the tool's plumbing end to end; it trusts nothing and must
+    /// never be used outside tests — the real verifier is
+    /// `acm-twin::attestation::verify_attestation`, wired by the
+    /// coordinator.
+    struct AllowAllVerifier;
+
+    impl AttestationVerifier for AllowAllVerifier {
+        fn verify_signature(&self, _claim: &AttestationClaim) -> Result<(), McpError> {
+            Ok(())
+        }
+    }
+
+    fn attestation_server() -> (McpServer, DeviceIdentity, DeviceIdentity) {
+        let (server, paired, stranger) = test_server();
+        let server = server.with_attestation_verifier(Box::new(AllowAllVerifier));
+        (server, paired, stranger)
+    }
+
+    #[test]
+    fn attestation_from_a_paired_device_is_accepted_when_the_verifier_passes() {
+        let (mut server, paired, _) = attestation_server();
+        let twin = "twin-under-test";
+        let value = call_tool(
+            &mut server,
+            1,
+            "twin_attest_presence",
+            json!({ "attestation": attestation_json(
+                twin, twin, &paired.device_id().0, NOW, NOW + 300, "os-biometric"
+            ) }),
+            &paired,
+        );
+        assert!(
+            !is_tool_error(&value),
+            "attest failed: {}",
+            tool_text(&value)
+        );
+        let payload = tool_payload(&value);
+        assert_eq!(payload["accepted"], true);
+        assert_eq!(payload["signature_verified"], true);
+        assert_eq!(payload["method"], "os-biometric");
+    }
+
+    #[test]
+    fn attestation_with_the_default_verifier_is_refused_not_quietly_passed() {
+        // No coordinator-wired verifier: the signature cannot be
+        // checked, so the attestation is an error, never accepted.
+        let (mut server, paired, _) = test_server();
+        let twin = "twin-under-test";
+        let value = call_tool(
+            &mut server,
+            1,
+            "twin_attest_presence",
+            json!({ "attestation": attestation_json(
+                twin, twin, &paired.device_id().0, NOW, NOW + 300, "os-biometric"
+            ) }),
+            &paired,
+        );
+        assert!(is_tool_error(&value));
+        let text = tool_text(&value);
+        assert!(text.contains("acm-twin::attestation::verify_attestation"));
+    }
+
+    #[test]
+    fn expired_attestation_is_rejected() {
+        let (mut server, paired, _) = attestation_server();
+        let twin = "twin-under-test";
+        let value = call_tool(
+            &mut server,
+            1,
+            "twin_attest_presence",
+            json!({ "attestation": attestation_json(
+                twin, twin, &paired.device_id().0, NOW - 400, NOW - 100, "os-biometric"
+            ) }),
+            &paired,
+        );
+        assert!(is_tool_error(&value));
+        assert!(tool_text(&value).contains("expired"));
+    }
+
+    #[test]
+    fn attestation_from_an_unpaired_device_is_rejected() {
+        let (mut server, paired, stranger) = attestation_server();
+        let twin = "twin-under-test";
+        let value = call_tool(
+            &mut server,
+            1,
+            "twin_attest_presence",
+            json!({ "attestation": attestation_json(
+                twin, twin, &stranger.device_id().0, NOW, NOW + 300, "os-biometric"
+            ) }),
+            &paired,
+        );
+        assert!(is_tool_error(&value));
+        assert!(tool_text(&value).contains("not in the paired-device list"));
+    }
+
+    #[test]
+    fn attestation_for_a_different_owner_is_rejected() {
+        let (mut server, paired, _) = attestation_server();
+        let value = call_tool(
+            &mut server,
+            1,
+            "twin_attest_presence",
+            json!({ "attestation": attestation_json(
+                "twin-under-test", "some-other-twin", &paired.device_id().0, NOW, NOW + 300, "os-biometric"
+            ) }),
+            &paired,
+        );
+        assert!(is_tool_error(&value));
+        assert!(tool_text(&value).contains("own Twin"));
+    }
+
+    #[test]
+    fn attestation_with_an_unknown_method_is_rejected() {
+        let (mut server, paired, _) = attestation_server();
+        let twin = "twin-under-test";
+        let value = call_tool(
+            &mut server,
+            1,
+            "twin_attest_presence",
+            json!({ "attestation": attestation_json(
+                twin, twin, &paired.device_id().0, NOW, NOW + 300, "retina-scan-v9"
+            ) }),
+            &paired,
+        );
+        assert!(is_tool_error(&value));
+        assert!(tool_text(&value).contains("unknown attestation method"));
+    }
+
+    #[test]
+    fn attestation_from_a_revoked_twin_is_rejected() {
+        let (server, paired, _) = test_server();
+        let mut server = server
+            .with_attestation_verifier(Box::new(AllowAllVerifier))
+            .with_revoked_twin_ids(vec!["twin-under-test".to_string()]);
+        let twin = "twin-under-test";
+        let value = call_tool(
+            &mut server,
+            1,
+            "twin_attest_presence",
+            json!({ "attestation": attestation_json(
+                twin, twin, &paired.device_id().0, NOW, NOW + 300, "os-biometric"
+            ) }),
+            &paired,
+        );
+        assert!(is_tool_error(&value));
+        assert!(tool_text(&value).contains("revoked"));
+    }
+
+    #[test]
+    fn attestation_from_an_untrusted_caller_is_refused_at_the_gate() {
+        let (mut server, _, stranger) = attestation_server();
+        let twin = "twin-under-test";
+        let value = call_tool(
+            &mut server,
+            1,
+            "twin_attest_presence",
+            json!({ "attestation": attestation_json(
+                twin, twin, &stranger.device_id().0, NOW, NOW + 300, "os-biometric"
+            ) }),
+            &stranger,
+        );
+        assert_eq!(value["error"]["code"], GATE_ERROR);
+    }
+
+    // ---- stdio transport ----
+
+    #[test]
+    fn serve_stdio_answers_each_line_and_ignores_notifications() {
+        let (mut server, _paired, _) = test_server();
+        let input = format!(
+            "{}\n{}\n{}\n",
+            request(1, "initialize", initialize_params()),
+            r#"{"jsonrpc": "2.0", "method": "notifications/initialized"}"#,
+            request(2, "ping", json!({})),
+        );
+        let mut output: Vec<u8> = Vec::new();
+        server
+            .serve_stdio(std::io::Cursor::new(input), &mut output)
+            .unwrap();
+        let text = String::from_utf8(output).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        // Two responses (initialize + ping); the notification gets none.
+        assert_eq!(lines.len(), 2);
+        let first: Value = serde_json::from_str(lines[0]).unwrap();
+        assert_eq!(first["result"]["protocolVersion"], MCP_PROTOCOL_VERSION);
+        let second: Value = serde_json::from_str(lines[1]).unwrap();
+        assert_eq!(second["id"], 2);
+        assert_eq!(second["result"], json!({}));
     }
 }
 ```
@@ -1672,6 +3873,503 @@ mod tests {
 }
 ```
 
+## `acm-ai/src/summarise.rs`
+
+```rust
+//! Memory summarisation: compress a finished assistant turn into a
+//! signed Twin Memory entry (the claude-mem pattern).
+//!
+//! The problem, from the Twin's point of view: the assistant's
+//! conversation history and `MemoryStore` live in one process on
+//! one device. When the device dies, or the user moves to another
+//! device, the record of what was said — and what was learned
+//! about the user — does not travel. Twin Memory already solves
+//! the travelling part for keyed entries; this module is the
+//! bridge from a finished turn to one of those entries.
+//!
+//! What happens after a turn finishes:
+//! 1. The turn (user message + answer) is compressed
+//!    deterministically into a [`TurnSummary`]: a short summary
+//!    plus key facts. The summarisation is LocalBackend-style —
+//!    first sentence, cue-word fact extraction — no model
+//!    download, no cloud, no new dependency.
+//! 2. The summary is written into a one-entry delta
+//!    [`TwinMemoryStore`], signed by the Twin, and that delta is
+//!    merged into the caller's store with
+//!    [`TwinMemoryStore::merge`]. The merge path is the point:
+//!    the entry is signature-checked, a same-version different
+//!    value is reported as a conflict (never silently
+//!    overwritten), a private entry from an untrusted peer is
+//!    dropped, and an entry from a different Twin is rejected.
+//!    This module never signs anything itself — signing and
+//!    verification are [`TwinMemoryStore`]'s job, reused here.
+//!
+//! Rules and limits, stated plainly:
+//! - Empty turns produce no entry. A turn with no content (both
+//!   the user message and the answer blank after trimming) has
+//!   nothing to remember; writing a signed entry that says
+//!   nothing would add version churn and noise. [`summarise_turn`]
+//!   returns `None` for such a turn, and [`TurnSummariser::record`]
+//!   returns `Ok(None)`.
+//! - One entry per turn, keyed `turn.summary.<task_id>`. The
+//!   `task_id` is sanitised (anything outside
+//!   `[A-Za-z0-9._-]` becomes `-`) so the key cannot smuggle
+//!   separators into the signed payload. Reusing a `task_id`
+//!   for a different turn does not overwrite the first summary:
+//!   both summaries are version 1, so the merge reports a
+//!   conflict and keeps the local value. Use a fresh `task_id`
+//!   per turn.
+//! - A summary failure never fails the turn. The answer was
+//!   already produced and stored in the conversation and the
+//!   assistant's memory; failing the turn after that would
+//!   pretend it never happened. [`TurnSummariser::record`]
+//!   returns its error to a direct caller, and the assistant
+//!   wire-in records it on the summariser (`last_error`) while
+//!   the turn stands.
+//! - A signature proves the Twin signed the summary. It does
+//!   not prove the summary is true, and it does not prove the
+//!   writer should be trusted. Trust comes from pairing, as
+//!   everywhere else in the Twin.
+//! - This is not a full memory system: no embeddings, no
+//!   retrieval, no cross-device transport. The entry travels
+//!   wherever Twin Memory travels; the transport is someone
+//!   else's job.
+
+use acm_core::device::{DeviceId, TrustLevel};
+use acm_twin::memory::{MemoryError, MergeReport, TwinMemoryStore};
+use acm_twin::TwinIdentity;
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+/// Errors from turn summarisation.
+#[derive(Debug, Error)]
+pub enum SummariseError {
+    #[error("summary entry failed signature verification")]
+    BadSignature,
+    #[error("summary belongs to a different Twin")]
+    WrongTwin,
+    #[error("could not serialise the turn summary: {0}")]
+    Serialize(String),
+    #[error("twin memory error: {0}")]
+    Memory(#[from] MemoryError),
+}
+
+/// The compressed form of one assistant turn: a short summary
+/// plus the key facts it established about the user.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TurnSummary {
+    pub task_id: String,
+    pub summary: String,
+    pub facts: Vec<String>,
+}
+
+impl TurnSummary {
+    /// The Twin Memory key for this summary. One entry per turn.
+    pub fn key(&self) -> String {
+        summary_key(&self.task_id)
+    }
+
+    /// The value stored in Twin Memory: the summary and its
+    /// facts as JSON, so a reader on another device can parse
+    /// it without knowing how it was built.
+    pub fn to_value(&self) -> Result<String, SummariseError> {
+        serde_json::to_string(self).map_err(|e| SummariseError::Serialize(e.to_string()))
+    }
+}
+
+/// The Twin Memory key for a turn's summary, from its `task_id`.
+/// Anything outside `[A-Za-z0-9._-]` becomes `-`, so the key
+/// cannot smuggle separators into the signed payload.
+pub fn summary_key(task_id: &str) -> String {
+    let safe: String = task_id
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == '_' {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    let safe = if safe.trim_matches('-').is_empty() {
+        "unknown".to_string()
+    } else {
+        safe
+    };
+    format!("turn.summary.{safe}")
+}
+
+/// First sentence of `text`, LocalBackend-style: split on
+/// `.`, `!`, `?` and take the first chunk, capped at 24 words
+/// and 200 characters. Deterministic, no model.
+fn first_sentence(text: &str) -> String {
+    let first = text.split(['.', '!', '?']).next().unwrap_or(text).trim();
+    let words: Vec<&str> = first.split_whitespace().take(24).collect();
+    let mut out = words.join(" ");
+    if out.len() > 200 {
+        out.truncate(200);
+    }
+    out.trim().to_string()
+}
+
+/// Sentences from the exchange that look like facts about the
+/// user: they contain a cue word — a stated preference, a name,
+/// where someone lives or works, or something to remember.
+/// Capped at 5, in order, deduplicated. Deterministic.
+fn extract_facts(user_message: &str, answer: &str) -> Vec<String> {
+    const CUES: [&str; 8] = [
+        "favourite",
+        "favorite",
+        "prefer",
+        "my name is",
+        "i am",
+        "i live",
+        "i work",
+        "remember",
+    ];
+    let exchange = format!("{user_message}\n{answer}");
+    let mut facts = Vec::new();
+    for sentence in exchange.split(['.', '!', '?']) {
+        let trimmed = sentence.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let lower = trimmed.to_lowercase();
+        if !CUES.iter().any(|cue| lower.contains(cue)) {
+            continue;
+        }
+        let mut fact: String = trimmed.chars().take(160).collect();
+        fact = fact.trim().to_string();
+        if !fact.is_empty() && !facts.contains(&fact) {
+            facts.push(fact);
+        }
+        if facts.len() >= 5 {
+            break;
+        }
+    }
+    facts
+}
+
+/// Compress one finished turn into a [`TurnSummary`].
+///
+/// Returns `None` when the turn has no content — both the user
+/// message and the answer blank after trimming. An empty turn
+/// produces no Twin Memory entry (see the module docs).
+pub fn summarise_turn(task_id: &str, user_message: &str, answer: &str) -> Option<TurnSummary> {
+    if user_message.trim().is_empty() && answer.trim().is_empty() {
+        return None;
+    }
+    // The summary is the answer's first sentence; if the answer
+    // is empty, the user's message is all there is to summarise.
+    let summary = if answer.trim().is_empty() {
+        first_sentence(user_message)
+    } else {
+        first_sentence(answer)
+    };
+    Some(TurnSummary {
+        task_id: task_id.to_string(),
+        summary,
+        facts: extract_facts(user_message, answer),
+    })
+}
+
+/// Records finished turns as signed Twin Memory entries.
+///
+/// Built once per assistant (or per session) and handed to the
+/// summarised turn path. The caller owns the identity and the
+/// store; this only borrows them for the duration of a record.
+pub struct TurnSummariser<'a> {
+    identity: &'a TwinIdentity,
+    store: &'a mut TwinMemoryStore,
+    device_id: DeviceId,
+    private: bool,
+    peer_trust: TrustLevel,
+    last_report: Option<MergeReport>,
+    last_error: Option<SummariseError>,
+}
+
+impl<'a> TurnSummariser<'a> {
+    /// A summariser for `identity`'s store, writing entries as
+    /// `device_id`.
+    ///
+    /// `private` marks the summary entries private: they never
+    /// sync to an untrusted peer. `peer_trust` is how much the
+    /// merge trusts the source of the summary — `Paired` for a
+    /// summary this device built itself, `Untrusted` when the
+    /// summary arrived from a device that has not been paired.
+    pub fn new(
+        identity: &'a TwinIdentity,
+        store: &'a mut TwinMemoryStore,
+        device_id: DeviceId,
+        private: bool,
+        peer_trust: TrustLevel,
+    ) -> Self {
+        Self {
+            identity,
+            store,
+            device_id,
+            private,
+            peer_trust,
+            last_report: None,
+            last_error: None,
+        }
+    }
+
+    /// The merge report from the most recent successful record,
+    /// if any. A conflict or a rejection is in here — check it;
+    /// a record that "succeeded" may still have been refused
+    /// by the merge rules.
+    pub fn last_report(&self) -> Option<&MergeReport> {
+        self.last_report.as_ref()
+    }
+
+    /// The error from the most recent failed record, if any.
+    /// A failed record leaves the store untouched.
+    pub fn last_error(&self) -> Option<&SummariseError> {
+        self.last_error.as_ref()
+    }
+
+    /// Compress a finished turn and record it as a signed Twin
+    /// Memory entry. Returns the merge report, or `None` when
+    /// the turn had no content and produced no entry.
+    pub fn record(
+        &mut self,
+        task_id: &str,
+        user_message: &str,
+        answer: &str,
+    ) -> Result<Option<MergeReport>, SummariseError> {
+        let Some(summary) = summarise_turn(task_id, user_message, answer) else {
+            return Ok(None);
+        };
+        match self.record_summary(&summary) {
+            Ok(report) => {
+                self.last_report = Some(report.clone());
+                self.last_error = None;
+                Ok(Some(report))
+            }
+            Err(e) => {
+                self.last_report = None;
+                self.last_error = Some(e);
+                Err(self.last_error.take().expect("last_error was just set"))
+            }
+        }
+    }
+
+    /// Record an already-built summary. The summary goes through
+    /// the Twin Memory merge path: it is signed into a one-entry
+    /// delta store, verified, and merged into the main store, so
+    /// every trust rule applies — bad signatures rejected,
+    /// same-version conflicts reported, private entries dropped
+    /// for untrusted peers.
+    pub fn record_summary(&mut self, summary: &TurnSummary) -> Result<MergeReport, SummariseError> {
+        let value = summary.to_value()?;
+        let key = summary.key();
+        let mut delta = TwinMemoryStore::new(self.identity);
+        let entry = delta
+            .set(self.identity, &key, &value, self.private, &self.device_id)
+            .map_err(|e| match e {
+                MemoryError::WrongTwin => SummariseError::WrongTwin,
+                other => SummariseError::Memory(other),
+            })?;
+        // Defence in depth: verify the entry just signed before
+        // it goes anywhere. If this ever fails, the store is not
+        // merged and the error surfaces instead of a bad entry.
+        entry
+            .verify(&self.identity.verifying_key())
+            .map_err(|_| SummariseError::BadSignature)?;
+        Ok(self.store.merge(&delta, self.peer_trust))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use acm_core::device::DeviceId;
+
+    fn dev(name: &str) -> DeviceId {
+        DeviceId(name.into())
+    }
+
+    fn summariser<'a>(
+        twin: &'a TwinIdentity,
+        store: &'a mut TwinMemoryStore,
+    ) -> TurnSummariser<'a> {
+        TurnSummariser::new(twin, store, dev("desktop"), false, TrustLevel::Paired)
+    }
+
+    #[test]
+    fn summarise_turn_extracts_summary_and_facts() {
+        let summary = summarise_turn(
+            "turn-1",
+            "My favourite colour is blue.",
+            "Noted, blue it is. I will remember that.",
+        )
+        .unwrap();
+        assert_eq!(summary.task_id, "turn-1");
+        assert_eq!(summary.key(), "turn.summary.turn-1");
+        assert!(summary.summary.contains("Noted"));
+        assert!(!summary.summary.contains("remember"));
+        assert!(
+            summary.facts.iter().any(|f| f.contains("favourite colour")),
+            "facts: {:?}",
+            summary.facts
+        );
+    }
+
+    #[test]
+    fn empty_turn_produces_no_summary() {
+        assert!(summarise_turn("turn-1", "", "").is_none());
+        assert!(summarise_turn("turn-1", "   ", "\n\t").is_none());
+    }
+
+    #[test]
+    fn summary_key_sanitises_task_id() {
+        assert_eq!(summary_key("turn-1"), "turn.summary.turn-1");
+        assert_eq!(summary_key("a/b|c d"), "turn.summary.a-b-c-d");
+        assert_eq!(summary_key(""), "turn.summary.unknown");
+    }
+
+    #[test]
+    fn record_produces_entry_verifying_against_twin_key() {
+        let twin = TwinIdentity::generate();
+        let mut store = TwinMemoryStore::new(&twin);
+        let mut s = summariser(&twin, &mut store);
+        let report = s
+            .record("turn-1", "My favourite colour is blue.", "Noted, blue.")
+            .unwrap()
+            .unwrap();
+        assert_eq!(report.applied, vec!["turn.summary.turn-1".to_string()]);
+        assert!(report.conflicts.is_empty());
+        assert!(report.rejected.is_empty());
+        let entry = s.store.get("turn.summary.turn-1").unwrap();
+        assert!(entry.verify(&twin.verifying_key()).is_ok());
+        assert_eq!(entry.version, 1);
+        assert!(entry.value.contains("Noted"));
+        assert!(entry.value.contains("favourite colour"));
+        assert!(s.last_report().is_some());
+        assert!(s.last_error().is_none());
+    }
+
+    #[test]
+    fn empty_turn_produces_no_entry() {
+        let twin = TwinIdentity::generate();
+        let mut store = TwinMemoryStore::new(&twin);
+        let mut s = summariser(&twin, &mut store);
+        assert!(s.record("turn-1", "", "").unwrap().is_none());
+        assert!(s.store.is_empty());
+        assert!(s.last_report().is_none());
+    }
+
+    #[test]
+    fn conflicting_summary_is_reported_not_overwritten() {
+        let twin = TwinIdentity::generate();
+        let mut store = TwinMemoryStore::new(&twin);
+        let mut s = summariser(&twin, &mut store);
+        s.record("turn-1", "My favourite colour is blue.", "Noted, blue.")
+            .unwrap();
+        // Same task_id, different turn content: both summaries are
+        // version 1, so the merge must report a conflict and keep
+        // the first summary — never silently overwrite it.
+        let report = s
+            .record("turn-1", "My favourite colour is red.", "Noted, red.")
+            .unwrap()
+            .unwrap();
+        assert_eq!(report.conflicts, vec!["turn.summary.turn-1".to_string()]);
+        assert!(report.applied.is_empty());
+        let entry = s.store.get("turn.summary.turn-1").unwrap();
+        assert!(entry.value.contains("blue"));
+        assert!(!entry.value.contains("red"));
+    }
+
+    #[test]
+    fn summary_from_another_twin_is_rejected_not_applied() {
+        let twin = TwinIdentity::generate();
+        let other_twin = TwinIdentity::generate();
+        let mut store = TwinMemoryStore::new(&twin);
+        // A summariser for the other Twin, writing into this
+        // Twin's store: the merge verifies against this store's
+        // key, so the entry is rejected, not applied.
+        let mut s = summariser(&other_twin, &mut store);
+        let report = s
+            .record("turn-1", "My favourite colour is blue.", "Noted, blue.")
+            .unwrap()
+            .unwrap();
+        assert_eq!(report.rejected, vec!["turn.summary.turn-1".to_string()]);
+        assert!(report.applied.is_empty());
+        assert!(s.store.is_empty());
+    }
+
+    #[test]
+    fn tampered_entry_fails_verification_and_replay_rejects_it() {
+        let twin = TwinIdentity::generate();
+        let mut store = TwinMemoryStore::new(&twin);
+        let mut s = summariser(&twin, &mut store);
+        s.record("turn-1", "My favourite colour is blue.", "Noted, blue.")
+            .unwrap();
+        let mut entry = s.store.get("turn.summary.turn-1").unwrap().clone();
+        entry.value = "tampered".to_string();
+        assert!(matches!(
+            entry.verify(&twin.verifying_key()),
+            Err(MemoryError::BadSignature)
+        ));
+
+        // The same tampering at the journal level: a committed
+        // record whose value was changed after signing must fail
+        // replay, not rebuild a store with a forged summary.
+        let mut journal = s.store.journal().to_vec();
+        journal[0].entry.value = "tampered".to_string();
+        let twin_id = s.store.twin_id().clone();
+        let key = twin.public_key_bytes();
+        assert!(matches!(
+            TwinMemoryStore::replay(&journal, &twin_id, key),
+            Err(MemoryError::BadSignature)
+        ));
+    }
+
+    #[test]
+    fn private_summary_dropped_for_untrusted_peer_but_kept_for_paired() {
+        let twin = TwinIdentity::generate();
+        let mut store = TwinMemoryStore::new(&twin);
+        let mut s = TurnSummariser::new(
+            &twin,
+            &mut store,
+            dev("desktop"),
+            true, // private
+            TrustLevel::Untrusted,
+        );
+        let report = s
+            .record("turn-1", "My favourite colour is blue.", "Noted, blue.")
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            report.dropped_private,
+            vec!["turn.summary.turn-1".to_string()]
+        );
+        assert!(s.store.is_empty());
+
+        // The same private summary, from a paired peer, is kept.
+        let mut store = TwinMemoryStore::new(&twin);
+        let mut s =
+            TurnSummariser::new(&twin, &mut store, dev("desktop"), true, TrustLevel::Paired);
+        let report = s
+            .record("turn-1", "My favourite colour is blue.", "Noted, blue.")
+            .unwrap()
+            .unwrap();
+        assert!(report.dropped_private.is_empty());
+        assert_eq!(report.applied, vec!["turn.summary.turn-1".to_string()]);
+        assert!(s.store.get("turn.summary.turn-1").unwrap().private);
+    }
+
+    #[test]
+    fn summary_value_round_trips_as_json() {
+        let summary = summarise_turn("turn-1", "My favourite colour is blue.", "Noted.").unwrap();
+        let value = summary.to_value().unwrap();
+        let back: TurnSummary = serde_json::from_str(&value).unwrap();
+        assert_eq!(back, summary);
+    }
+}
+```
+
 ## `acm-ai/src/task.rs`
 
 ```rust
@@ -2148,6 +4846,307 @@ mod tests {
 }
 ```
 
+## `acm-core/src/capability.rs`
+
+```rust
+//! GPU memory + home workload sharing: capability advertisement and
+//! workload-aware routing for the home mesh.
+//!
+//! Design note — what is real here, and what is NOT built:
+//!
+//! REAL (implemented and tested in this module):
+//! - Devices advertise CPU cores, total RAM and NPU through
+//!   [`crate::device::Capability`], and GPU presence plus GPU memory
+//!   through [`GpuInfo`]. The two are composed into
+//!   [`AdvertisedCapability`]: one advertisement for one device.
+//! - Capability claims travel inside signed data only. A device
+//!   self-signs its [`crate::device::Capability`] as a
+//!   [`crate::identity::SignedCapability`]; [`AdvertisedCapability::from_signed`]
+//!   verifies that signature and [`collect_verified`] drops anything
+//!   that fails it — an unsigned or tampered capability claim is
+//!   ignored, never routed on. A GPU claim is never taken from the
+//!   device itself: it only counts when it arrives inside a
+//!   Twin-signed manifest (see `acm-twin`, `TwinManifest::
+//!   verified_gpu_claims`), so a device cannot upgrade itself to
+//!   "has a GPU" just by saying so.
+//! - Routing prefers GPU-bearing devices for model work and
+//!   idle/plugged-in devices for background work
+//!   ([`AdvertisedCapability::score_for`], [`WorkloadKind`]), while
+//!   honouring the existing Private/Public tags: a Private task
+//!   never leaves paired devices, even if an untrusted device
+//!   claims the better GPU.
+//!
+//! NOT BUILT here, and not pretended:
+//! - No GPU compute. Nothing in this module touches a GPU, runs a
+//!   kernel, or allocates GPU memory. This sandbox has no GPU, and
+//!   no code here claims otherwise.
+//! - No model runs. There is no inference, no embedding and no
+//!   model loading here — only the routing decision about *where*
+//!   model work would go, if a backend existed.
+//! - No 6G. 6G is a docs matter handled elsewhere; there is no 6G
+//!   code in this module.
+//! - No hardware verification. [`GpuInfo`] is a self-reported claim.
+//!   The signature proves *who* made the claim, not that the GPU
+//!   really exists or really has that much memory. Routing treats
+//!   the claim as a hint, and the Private/Public rule still bounds
+//!   where work may go.
+//!
+//! Why [`AdvertisedCapability`] composes [`crate::device::Capability`]
+//! instead of extending it: `Capability` is constructed literally in
+//! `identity`, `self_resolve`, `acm-ai` and `acm-node`, so adding a
+//! field to it would break those call sites. The GPU claim therefore
+//! rides alongside it, and only becomes part of routing once it has
+//! arrived through a signed manifest.
+
+use serde::{Deserialize, Serialize};
+
+use crate::device::Capability;
+use crate::identity::{IdentityError, SignedCapability};
+
+/// What kind of work a task is, for routing. Model work wants a GPU;
+/// background work wants a device that is idle and not on battery.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum WorkloadKind {
+    /// Model work: inference, embeddings, anything that benefits
+    /// from a GPU. Prefers GPU-bearing devices.
+    Model,
+    /// Background work: syncing, indexing, housekeeping. Prefers
+    /// idle, plugged-in devices; a GPU buys nothing here.
+    Background,
+}
+
+/// A device's GPU, as the device (and then the Twin, in the signed
+/// manifest) claims it. `None` means "no GPU". Memory is in whole
+/// megabytes when known, `None` when unknown — an integer, so this
+/// stays `Eq`, and so "8 GiB" is `Some(8192)`, never a float.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GpuInfo {
+    /// Human-readable GPU name, when known. A claim, not a fact:
+    /// nothing here probes hardware.
+    pub name: Option<String>,
+    /// GPU memory in megabytes, when known.
+    pub memory_mb: Option<u32>,
+}
+
+impl GpuInfo {
+    pub fn new(name: Option<String>, memory_mb: Option<u32>) -> Self {
+        Self { name, memory_mb }
+    }
+
+    /// GPU memory in gigabytes, when known.
+    pub fn memory_gb(&self) -> Option<f64> {
+        self.memory_mb.map(|mb| mb as f64 / 1024.0)
+    }
+
+    /// A claim of zero megabytes of GPU memory is not a GPU.
+    /// Unknown memory (`None`) is valid — it just means "unknown".
+    pub fn is_valid(&self) -> bool {
+        self.memory_mb.map(|mb| mb > 0).unwrap_or(true)
+    }
+}
+
+/// One device's full capability advertisement: CPU, total memory and
+/// NPU from [`Capability`], plus the GPU claim, if any.
+///
+/// The GPU claim is `None` unless it arrived through a signed
+/// manifest — see the module docs. A bare `AdvertisedCapability`
+/// built by hand carries no GPU, and
+/// [`AdvertisedCapability::from_signed`] never invents one: a
+/// device self-signed advertisement covers CPU/RAM/NPU only.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AdvertisedCapability {
+    pub capability: Capability,
+    pub gpu: Option<GpuInfo>,
+}
+
+impl AdvertisedCapability {
+    /// An advertisement with no GPU claim.
+    pub fn new(capability: Capability) -> Self {
+        Self {
+            capability,
+            gpu: None,
+        }
+    }
+
+    /// Attach a GPU claim. Callers must only pass claims that came
+    /// from a verified signed manifest
+    /// (`TwinManifest::verified_gpu_claims`); this constructor does
+    /// not check provenance itself.
+    pub fn with_gpu(mut self, gpu: GpuInfo) -> Self {
+        self.gpu = Some(gpu);
+        self
+    }
+
+    /// Build an advertisement from a device-signed capability,
+    /// verifying the signature first. A tampered or unsigned claim
+    /// fails here and must be dropped by the caller — see
+    /// [`collect_verified`]. The GPU claim stays `None`: a device
+    /// cannot self-certify a GPU.
+    pub fn from_signed(signed: &SignedCapability) -> Result<Self, IdentityError> {
+        signed.verify()?;
+        Ok(Self {
+            capability: signed.capability.clone(),
+            gpu: None,
+        })
+    }
+
+    /// Total system memory in gigabytes. GPU memory is separate —
+    /// see [`GpuInfo::memory_gb`].
+    pub fn total_memory_gb(&self) -> f64 {
+        self.capability.ram_gb
+    }
+
+    /// Extra routing score for model work from the GPU claim.
+    /// Zero when there is no GPU, or when the claim is invalid
+    /// (e.g. zero megabytes). Deliberately large enough that a
+    /// modest GPU device beats a stronger CPU-only device for
+    /// model work: for model work, the GPU is the point. The
+    /// bonus is scaled by the same power factor as the base
+    /// score, so a GPU device on a nearly dead battery still
+    /// loses to a plugged-in CPU device.
+    pub fn gpu_bonus(&self) -> f64 {
+        match &self.gpu {
+            Some(gpu) if gpu.is_valid() => {
+                (16.0 + gpu.memory_gb().unwrap_or(0.0).min(32.0)) * self.capability.power_factor()
+            }
+            _ => 0.0,
+        }
+    }
+
+    /// Routing score for a kind of work. Model work adds the GPU
+    /// bonus on top of the base routing score; background work
+    /// uses the base score alone, so a GPU buys nothing and the
+    /// idle/plugged-in preference already in
+    /// [`Capability::routing_score`] decides.
+    pub fn score_for(&self, workload: WorkloadKind) -> f64 {
+        match workload {
+            WorkloadKind::Model => self.capability.routing_score() + self.gpu_bonus(),
+            WorkloadKind::Background => self.capability.routing_score(),
+        }
+    }
+}
+
+/// Keep only the advertisements whose signatures verify. Anything
+/// unsigned, tampered, or signed by a key that does not match its
+/// device ID is ignored — it never reaches routing.
+pub fn collect_verified(ads: &[SignedCapability]) -> Vec<AdvertisedCapability> {
+    ads.iter()
+        .filter_map(|a| AdvertisedCapability::from_signed(a).ok())
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::identity::DeviceIdentity;
+
+    fn cap(cores: u32, ram: f64, plugged: bool, batt: Option<u8>) -> Capability {
+        Capability {
+            device_name: "test".into(),
+            cpu_cores: cores,
+            ram_gb: ram,
+            has_npu: false,
+            battery_percent: batt,
+            plugged_in: plugged,
+        }
+    }
+
+    fn gpu(mb: u32) -> GpuInfo {
+        GpuInfo::new(Some("Test GPU".into()), Some(mb))
+    }
+
+    #[test]
+    fn gpu_memory_gb_converts_from_mb() {
+        assert_eq!(gpu(8192).memory_gb(), Some(8.0));
+        assert_eq!(GpuInfo::new(None, None).memory_gb(), None);
+    }
+
+    #[test]
+    fn zero_mb_gpu_is_not_valid() {
+        assert!(!GpuInfo::new(None, Some(0)).is_valid());
+        assert!(gpu(8192).is_valid());
+        assert!(GpuInfo::new(None, None).is_valid());
+    }
+
+    #[test]
+    fn invalid_gpu_gives_no_bonus() {
+        let ad = AdvertisedCapability::new(cap(4, 8.0, true, None))
+            .with_gpu(GpuInfo::new(None, Some(0)));
+        assert_eq!(ad.gpu_bonus(), 0.0);
+    }
+
+    #[test]
+    fn model_work_prefers_gpu_device_over_stronger_cpu_only_device() {
+        let gpu_device = AdvertisedCapability::new(cap(4, 8.0, true, None)).with_gpu(gpu(8192));
+        let cpu_device = AdvertisedCapability::new(cap(16, 16.0, true, None));
+        assert!(
+            gpu_device.score_for(WorkloadKind::Model) > cpu_device.score_for(WorkloadKind::Model)
+        );
+    }
+
+    #[test]
+    fn background_work_gives_gpu_no_advantage() {
+        let gpu_device = AdvertisedCapability::new(cap(4, 8.0, true, None)).with_gpu(gpu(8192));
+        let cpu_device = AdvertisedCapability::new(cap(4, 8.0, true, None));
+        assert_eq!(
+            gpu_device.score_for(WorkloadKind::Background),
+            cpu_device.score_for(WorkloadKind::Background)
+        );
+    }
+
+    #[test]
+    fn background_work_prefers_plugged_in_over_low_battery() {
+        let plugged = AdvertisedCapability::new(cap(8, 16.0, true, Some(15)));
+        let drained = AdvertisedCapability::new(cap(8, 16.0, false, Some(15)));
+        assert!(
+            plugged.score_for(WorkloadKind::Background)
+                > drained.score_for(WorkloadKind::Background)
+        );
+    }
+
+    #[test]
+    fn gpu_device_on_dead_battery_loses_for_model_work() {
+        let drained_gpu =
+            AdvertisedCapability::new(cap(4, 8.0, false, Some(10))).with_gpu(gpu(8192));
+        let plugged_cpu = AdvertisedCapability::new(cap(16, 16.0, true, None));
+        assert!(
+            drained_gpu.score_for(WorkloadKind::Model) < plugged_cpu.score_for(WorkloadKind::Model)
+        );
+    }
+
+    #[test]
+    fn signed_advertisement_verifies_and_carries_no_gpu() {
+        let id = DeviceIdentity::generate();
+        let signed = id.sign_capability(cap(8, 16.0, true, None)).unwrap();
+        let ad = AdvertisedCapability::from_signed(&signed).unwrap();
+        assert_eq!(ad.capability.cpu_cores, 8);
+        assert_eq!(ad.total_memory_gb(), 16.0);
+        // A device cannot self-certify a GPU.
+        assert!(ad.gpu.is_none());
+    }
+
+    #[test]
+    fn collect_verified_drops_tampered_claim() {
+        let id = DeviceIdentity::generate();
+        let good = id.sign_capability(cap(8, 16.0, true, None)).unwrap();
+        let mut tampered = id.sign_capability(cap(8, 16.0, true, None)).unwrap();
+        tampered.capability.ram_gb = 1024.0;
+        let ads = vec![good, tampered];
+        let kept = collect_verified(&ads);
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].capability.ram_gb, 16.0);
+    }
+
+    #[test]
+    fn advertisement_serde_round_trip() {
+        let ad = AdvertisedCapability::new(cap(8, 16.0, true, None)).with_gpu(gpu(12288));
+        let json = serde_json::to_string(&ad).unwrap();
+        let back: AdvertisedCapability = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, ad);
+    }
+}
+```
+
 ## `acm-core/src/device.rs`
 
 ```rust
@@ -2168,7 +5167,15 @@ pub enum TrustLevel {
     PairedWithEnclave,
 }
 
-/// What a device reports about itself.
+/// What a device reports about itself: CPU, total memory, NPU, and
+/// power state.
+///
+/// The GPU is advertised separately, in
+/// [`crate::capability::AdvertisedCapability`]: this struct is
+/// constructed literally in `identity`, `self_resolve`, `acm-ai`
+/// and `acm-node`, so adding a field here would break those call
+/// sites. The GPU claim rides alongside it and only counts once it
+/// has arrived through a Twin-signed manifest.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Capability {
     pub device_name: String,
@@ -2180,18 +5187,38 @@ pub struct Capability {
 }
 
 impl Capability {
-    /// Rough single-number score used for routing. Not a benchmark.
-    pub fn routing_score(&self) -> f64 {
-        let base = self.cpu_cores as f64 * 1.0 + self.ram_gb * 0.5;
-        let npu_bonus = if self.has_npu { 4.0 } else { 0.0 };
-        let power_factor = match (self.plugged_in, self.battery_percent) {
+    /// Total system memory in gigabytes, as advertised. GPU memory
+    /// is separate — see `crate::capability::GpuInfo::memory_gb`.
+    pub fn total_memory_gb(&self) -> f64 {
+        self.ram_gb
+    }
+
+    /// True when the device is on mains power. Background work
+    /// prefers mains-powered devices; see
+    /// `crate::capability::AdvertisedCapability::score_for`.
+    pub fn is_mains_powered(&self) -> bool {
+        self.plugged_in
+    }
+
+    /// Power factor from the power state: mains power counts
+    /// fully, a low battery counts for little. Routing multiplies
+    /// scores by this, so a device on a nearly dead battery is
+    /// never picked for real work, GPU or not.
+    pub fn power_factor(&self) -> f64 {
+        match (self.plugged_in, self.battery_percent) {
             (true, _) => 1.0,
             (false, Some(b)) if b >= 50 => 0.8,
             (false, Some(b)) if b >= 20 => 0.5,
             (false, Some(_)) => 0.1,
             (false, None) => 1.0,
-        };
-        (base + npu_bonus) * power_factor
+        }
+    }
+
+    /// Rough single-number score used for routing. Not a benchmark.
+    pub fn routing_score(&self) -> f64 {
+        let base = self.cpu_cores as f64 * 1.0 + self.ram_gb * 0.5;
+        let npu_bonus = if self.has_npu { 4.0 } else { 0.0 };
+        (base + npu_bonus) * self.power_factor()
     }
 }
 
@@ -2222,6 +5249,15 @@ mod tests {
         let without = cap(8, 16.0, false, None, true);
         let with = cap(8, 16.0, true, None, true);
         assert!(with.routing_score() > without.routing_score());
+    }
+
+    #[test]
+    fn total_memory_and_mains_accessors() {
+        let c = cap(8, 16.0, false, None, true);
+        assert_eq!(c.total_memory_gb(), 16.0);
+        assert!(c.is_mains_powered());
+        let battery = cap(8, 16.0, false, Some(80), false);
+        assert!(!battery.is_mains_powered());
     }
 }
 ```
@@ -2380,6 +5416,7 @@ mod tests {
 //! Not included: encryption of task payloads, consensus, FHE, ZK proofs.
 
 pub mod attempt;
+pub mod capability;
 pub mod device;
 pub mod identity;
 pub mod pairing;
@@ -2387,6 +5424,7 @@ pub mod self_resolve;
 pub mod task;
 
 pub use attempt::{AttemptError, AttemptLog, AttemptRecord, AttemptStatus};
+pub use capability::{collect_verified, AdvertisedCapability, GpuInfo, WorkloadKind};
 pub use device::{Capability, DeviceId, TrustLevel};
 pub use identity::{DeviceIdentity, IdentityError, SignedCapability};
 pub use pairing::{fresh_nonce, PairingCode, PairingError, SignedHandshake};
@@ -2394,7 +5432,7 @@ pub use self_resolve::{
     on_wake_up, resolve_task_failure, FailureKind, Resolution, SelfResolveError, TaskCheckpoint,
     WakeUpDecision, MAX_ATTEMPTS,
 };
-pub use task::{route_task, KnownDevice, Sensitivity, Task, TaskError};
+pub use task::{route_task, route_task_for_workload, KnownDevice, Sensitivity, Task, TaskError};
 ```
 
 ## `acm-core/src/pairing.rs`
@@ -3066,6 +6104,7 @@ mod property_tests {
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use crate::capability::{AdvertisedCapability, GpuInfo, WorkloadKind};
 use crate::device::{Capability, DeviceId, TrustLevel};
 
 #[derive(Debug, Error, PartialEq)]
@@ -3118,6 +6157,58 @@ pub fn route_task<'a>(
                 .unwrap_or(std::cmp::Ordering::Equal)
         })
         .ok_or(TaskError::NoEligibleDevice)
+}
+
+/// Route with a workload preference: model work prefers GPU-bearing
+/// devices, background work prefers idle/plugged-in devices and
+/// gives a GPU no advantage.
+///
+/// The trust rule is identical to [`route_task`]: Private tasks only
+/// ever go to paired devices — even if an untrusted device claims
+/// the better GPU. Public tasks may go anywhere.
+///
+/// `gpu_claims` is the list of GPU claims for these devices, joined
+/// by device ID. It must only contain claims that arrived through a
+/// verified signed manifest (`TwinManifest::verified_gpu_claims` in
+/// `acm-twin`); a claim that is not in this list is treated as "no
+/// GPU". There is no path here for an unsigned GPU claim to reach
+/// routing.
+pub fn route_task_for_workload<'a>(
+    task: &Task,
+    workload: WorkloadKind,
+    devices: &'a [KnownDevice],
+    gpu_claims: &[(DeviceId, GpuInfo)],
+) -> Result<&'a KnownDevice, TaskError> {
+    devices
+        .iter()
+        .filter(|d| match task.sensitivity {
+            Sensitivity::Private => d.trust != TrustLevel::Untrusted,
+            Sensitivity::Public => true,
+        })
+        .max_by(|a, b| {
+            workload_score(a, workload, gpu_claims)
+                .partial_cmp(&workload_score(b, workload, gpu_claims))
+                .unwrap_or(std::cmp::Ordering::Equal)
+        })
+        .ok_or(TaskError::NoEligibleDevice)
+}
+
+/// One device's score for a kind of work: its advertised capability
+/// plus the GPU claim for it, if any verified claim exists.
+fn workload_score(
+    device: &KnownDevice,
+    workload: WorkloadKind,
+    gpu_claims: &[(DeviceId, GpuInfo)],
+) -> f64 {
+    let gpu = gpu_claims
+        .iter()
+        .find(|(id, _)| id == &device.id)
+        .map(|(_, gpu)| gpu.clone());
+    let mut ad = AdvertisedCapability::new(device.capability.clone());
+    if let Some(gpu) = gpu {
+        ad = ad.with_gpu(gpu);
+    }
+    ad.score_for(workload)
 }
 
 #[cfg(test)]
@@ -3180,6 +6271,94 @@ mod tests {
             route_task(&task(Sensitivity::Private), &devices).unwrap_err(),
             TaskError::NoEligibleDevice
         );
+    }
+
+    fn gpu_claim(name: &str, mb: u32) -> (DeviceId, GpuInfo) {
+        (
+            DeviceId(name.into()),
+            GpuInfo::new(Some("Test GPU".into()), Some(mb)),
+        )
+    }
+
+    #[test]
+    fn model_work_prefers_gpu_device_over_stronger_cpu_only_device() {
+        let devices = vec![
+            dev("gpu-box", 4, TrustLevel::Paired),
+            dev("cpu-box", 16, TrustLevel::Paired),
+        ];
+        let claims = vec![gpu_claim("gpu-box", 8192)];
+        let chosen = route_task_for_workload(
+            &task(Sensitivity::Public),
+            WorkloadKind::Model,
+            &devices,
+            &claims,
+        )
+        .unwrap();
+        assert_eq!(chosen.id, DeviceId("gpu-box".into()));
+    }
+
+    #[test]
+    fn background_work_prefers_strong_cpu_and_ignores_gpu() {
+        let devices = vec![
+            dev("gpu-box", 4, TrustLevel::Paired),
+            dev("cpu-box", 16, TrustLevel::Paired),
+        ];
+        let claims = vec![gpu_claim("gpu-box", 8192)];
+        let chosen = route_task_for_workload(
+            &task(Sensitivity::Public),
+            WorkloadKind::Background,
+            &devices,
+            &claims,
+        )
+        .unwrap();
+        assert_eq!(chosen.id, DeviceId("cpu-box".into()));
+    }
+
+    #[test]
+    fn private_model_task_never_goes_to_untrusted_gpu_device() {
+        let devices = vec![
+            dev("stranger", 4, TrustLevel::Untrusted), // claims the big GPU
+            dev("my-laptop", 8, TrustLevel::Paired),
+        ];
+        let claims = vec![gpu_claim("stranger", 24576)];
+        let chosen = route_task_for_workload(
+            &task(Sensitivity::Private),
+            WorkloadKind::Model,
+            &devices,
+            &claims,
+        )
+        .unwrap();
+        assert_eq!(chosen.id, DeviceId("my-laptop".into()));
+    }
+
+    #[test]
+    fn public_model_task_may_use_untrusted_gpu_device() {
+        let devices = vec![dev("stranger", 4, TrustLevel::Untrusted)];
+        let claims = vec![gpu_claim("stranger", 8192)];
+        let chosen = route_task_for_workload(
+            &task(Sensitivity::Public),
+            WorkloadKind::Model,
+            &devices,
+            &claims,
+        )
+        .unwrap();
+        assert_eq!(chosen.id, DeviceId("stranger".into()));
+    }
+
+    #[test]
+    fn model_work_without_gpu_claims_routes_like_plain_routing() {
+        let devices = vec![
+            dev("a", 4, TrustLevel::Paired),
+            dev("b", 16, TrustLevel::Paired),
+        ];
+        let chosen = route_task_for_workload(
+            &task(Sensitivity::Public),
+            WorkloadKind::Model,
+            &devices,
+            &[],
+        )
+        .unwrap();
+        assert_eq!(chosen.id, DeviceId("b".into()));
     }
 }
 
@@ -4703,7 +7882,681 @@ fn main() {
     assert!(!conflict_b.conflicts.is_empty());
     assert_eq!(sync_b.get("pref.tone").unwrap().value, "cold");
 
+    // 17. A2A handshake: the Twin's Agent Card, signed by the Twin
+    //    key and derived from the signed manifest. A peer agent
+    //    verifies the card against the Twin id it already
+    //    authenticated over iroh — no HTTPS, no API key, no central
+    //    server. (In-process exchange here: a live two-machine
+    //    exchange needs UDP, which this sandbox blocks. The
+    //    `node a2a-listen` / `node a2a-send` commands are the
+    //    real-channel form for real hardware.)
+    use acm_twin::{
+        build_send_message_request, parse_send_message_response, sign_agent_card,
+        verify_signed_card, A2aMessage, A2aServer, AgentCard, TaskState,
+    };
+    let card = AgentCard::from_manifest(&manifest).unwrap();
+    let signed = sign_agent_card(&twin, &card).unwrap();
+    println!("\n17. A2A handshake: signed Agent Card from the Twin manifest");
+    println!(
+        "    card verifies against its Twin id: {}",
+        verify_signed_card(&signed, Some(&twin.twin_id().0)).is_ok()
+    );
+    let mut a2a_server = A2aServer::new();
+    let a2a_message = A2aMessage::user_text("msg-1", "summarise my notes");
+    let a2a_request = build_send_message_request("req-1", &a2a_message).unwrap();
+    let a2a_response = a2a_server.handle_request(&a2a_request, &|prompt: &str| {
+        Ok(format!("summary of: {prompt}"))
+    });
+    let a2a_task = parse_send_message_response(&a2a_response).unwrap();
+    println!(
+        "    one SendMessage in, one completed Task out: {:?}",
+        a2a_task.status.state
+    );
+    assert!(verify_signed_card(&signed, Some(&twin.twin_id().0)).is_ok());
+    assert_eq!(a2a_task.status.state, TaskState::Completed);
+
+    // 18. MCP server: the Twin as an MCP server (protocol
+    //    2025-06-18, stdio, no API key, no cloud). Every tool call
+    //    passes the Twin gate first — a signed identity proof in
+    //    `params._meta.twin_identity`. A call with no proof is
+    //    refused before any tool runs.
+    use acm_ai::mcp::McpServer;
+    let mcp_device = DeviceIdentity::generate();
+    let mcp_cap = cap("mcp-laptop", 8, 16.0, false);
+    let mcp_known = vec![KnownDevice {
+        id: mcp_device.device_id(),
+        trust: TrustLevel::Paired,
+        capability: mcp_cap.clone(),
+    }];
+    let mut mcp = McpServer::new(&manifest.twin_id.0, mcp_known);
+    let init = mcp
+        .handle_line(
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"demo","version":"0.1.0"}}}"#,
+            now_secs,
+        )
+        .unwrap();
+    let proof = serde_json::to_value(mcp_device.sign_capability(mcp_cap.clone()).unwrap()).unwrap();
+    let list = mcp
+        .handle_line(
+            r#"{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}"#,
+            now_secs,
+        )
+        .unwrap();
+    let call = mcp
+        .handle_line(
+            &format!(
+                r#"{{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{{"name":"twin_verify_identity","arguments":{{"signed_capability":{}}},"_meta":{{"twin_identity":{}}}}}}}"#,
+                proof, proof
+            ),
+            now_secs,
+        )
+        .unwrap();
+    let no_proof = mcp
+        .handle_line(
+            r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"twin_verify_identity","arguments":{}}}"#,
+            now_secs,
+        )
+        .unwrap();
+    println!("\n18. MCP server for the Twin (stdio, behind the Twin gate)");
+    println!(
+        "    initialize answers protocol 2025-06-18: {}",
+        init.contains("2025-06-18")
+    );
+    println!(
+        "    tools/list exposes twin_verify_identity: {}",
+        list.contains("twin_verify_identity")
+    );
+    println!(
+        "    signed call verifies the identity: {}",
+        call.contains("\"verified\":true")
+    );
+    println!(
+        "    call with no proof refused (-32002): {}",
+        no_proof.contains("-32002")
+    );
+    assert!(init.contains("2025-06-18"));
+    assert!(list.contains("twin_verify_identity"));
+    assert!(call.contains("\"verified\":true"));
+    assert!(no_proof.contains("-32002"));
+
+    // 19. Memory summarisation: a finished assistant turn is
+    //    compressed into a signed Twin Memory entry (the
+    //    claude-mem pattern) — summary plus key facts, versioned
+    //    and signed by the Twin, merged through the normal trust
+    //    rules. The entry is private and on-device, so it never
+    //    leaves this machine for an untrusted peer.
+    use acm_ai::summarise::TurnSummariser;
+    let mut sum_store = TwinMemoryStore::new(&twin);
+    let mut summariser = TurnSummariser::new(
+        &twin,
+        &mut sum_store,
+        DeviceId("laptop".into()),
+        true,
+        TrustLevel::Paired,
+    );
+    let mut assistant2 = Assistant::new();
+    let t_sum = assistant2
+        .turn_summarised(
+            "My name is Alex and I prefer warm light.",
+            "turn-sum-1",
+            Sensitivity::Private,
+            &known,
+            &LocalBackend,
+            Some(&mut summariser),
+        )
+        .unwrap();
+    drop(summariser);
+    let sum_entry_present = sum_store.get("turn.summary.turn-sum-1").is_some();
+    println!("\n19. Memory summarisation: turn compressed into a signed entry");
+    println!(
+        "    turn produced a summary report: {}",
+        t_sum.summary_report.is_some()
+    );
+    println!("    signed entry stored: {}", sum_entry_present);
+    println!(
+        "    private entry never leaves for an untrusted peer: {}",
+        !sum_store.can_leave_device("turn.summary.turn-sum-1", TrustLevel::Untrusted)
+    );
+    println!(
+        "    the same entry may travel to a paired device: {}",
+        sum_store.can_leave_device("turn.summary.turn-sum-1", TrustLevel::Paired)
+    );
+    // A fresh local write is OnDevice by default: pinned here,
+    // it never leaves at all — not even for a paired device.
+    sum_store
+        .set(
+            &twin,
+            "note.local-only",
+            "scribbled on this device",
+            false,
+            &DeviceId("laptop".into()),
+        )
+        .unwrap();
+    println!(
+        "    fresh local (OnDevice) entry never leaves, even paired: {}",
+        !sum_store.can_leave_device("note.local-only", TrustLevel::Paired)
+    );
+    assert!(t_sum.summary_report.is_some());
+    assert!(sum_entry_present);
+    assert!(!sum_store.can_leave_device("turn.summary.turn-sum-1", TrustLevel::Untrusted));
+    assert!(sum_store.can_leave_device("turn.summary.turn-sum-1", TrustLevel::Paired));
+    assert!(!sum_store.can_leave_device("note.local-only", TrustLevel::Paired));
+
+    // 20. GPU memory + home workload sharing: devices advertise
+    //    capability, including a GPU claim carried inside the
+    //    signed manifest — so the signature proves who claimed it.
+    //    Model work prefers the GPU box; background work does not
+    //    care about the GPU; and a Private task never goes to the
+    //    untrusted stranger, even though it claims the biggest GPU.
+    //    (Claims are self-reported — nothing here probes hardware
+    //    or runs a model. No GPU exists in this sandbox.)
+    use acm_core::capability::{GpuInfo, WorkloadKind};
+    use acm_core::task::route_task_for_workload;
+    let gpu_devices = vec![
+        PairedDevice::new(DeviceId("gpu-box".into()), TrustLevel::Paired, "gpu-box")
+            .with_gpu(GpuInfo::new(Some("Demo GPU".into()), Some(16384))),
+        PairedDevice::new(
+            DeviceId("desktop".into()),
+            TrustLevel::PairedWithEnclave,
+            "desktop",
+        ),
+    ];
+    let gpu_manifest = twin
+        .sign_manifest(
+            TwinProfile::new("Alex"),
+            manifest.context.clone(),
+            gpu_devices,
+        )
+        .unwrap();
+    let gpu_claims = gpu_manifest.verified_gpu_claims();
+    let mut tampered_gpu = gpu_manifest.clone();
+    tampered_gpu.context.set("pref.tone", "cold");
+    println!("\n20. GPU capability + home workload routing");
+    println!(
+        "    verified GPU claims from the signed manifest: {}",
+        gpu_claims.len()
+    );
+    println!(
+        "    tampered manifest yields no claims: {}",
+        tampered_gpu.verified_gpu_claims().is_empty()
+    );
+    let home_known = vec![
+        KnownDevice {
+            id: DeviceId("stranger-gpu".into()),
+            trust: TrustLevel::Untrusted,
+            capability: cap("stranger-gpu", 64, 128.0, true),
+        },
+        KnownDevice {
+            id: DeviceId("desktop".into()),
+            trust: TrustLevel::PairedWithEnclave,
+            capability: cap("desktop", 16, 32.0, true),
+        },
+        KnownDevice {
+            id: DeviceId("gpu-box".into()),
+            trust: TrustLevel::Paired,
+            capability: cap("gpu-box", 4, 8.0, false),
+        },
+    ];
+    let home_gpu_claims = vec![
+        (
+            DeviceId("gpu-box".into()),
+            GpuInfo::new(Some("Demo GPU".into()), Some(16384)),
+        ),
+        (
+            DeviceId("stranger-gpu".into()),
+            GpuInfo::new(Some("Stranger GPU".into()), Some(16384)),
+        ),
+    ];
+    let model_task = Task {
+        id: "model-1".into(),
+        sensitivity: Sensitivity::Private,
+        payload: "run the model".into(),
+    };
+    let model_choice = route_task_for_workload(
+        &model_task,
+        WorkloadKind::Model,
+        &home_known,
+        &home_gpu_claims,
+    )
+    .unwrap();
+    let bg_choice = route_task_for_workload(
+        &model_task,
+        WorkloadKind::Background,
+        &home_known,
+        &home_gpu_claims,
+    )
+    .unwrap();
+    println!("    model work routed to: {}", model_choice.id.0);
+    println!("    background work routed to: {}", bg_choice.id.0);
+    assert_eq!(gpu_claims.len(), 1);
+    assert!(tampered_gpu.verified_gpu_claims().is_empty());
+    assert_eq!(model_choice.id.0, "gpu-box");
+    assert_eq!(bg_choice.id.0, "desktop");
+
     println!("\n=== demo complete ===");
+}
+```
+
+## `acm-node/src/bin/mcp_wiring/mod.rs`
+
+```rust
+//! Wire the real Twin into the MCP server (`acm-ai::mcp`).
+//!
+//! The MCP server in `acm-ai` cannot verify signatures itself — that
+//! crate has no Ed25519 dependency, by design. It therefore exposes
+//! two seams: a [`McpMemoryStore`] trait and an
+//! [`AttestationVerifier`] trait, with an unsigned in-memory store
+//! and a refusing verifier as defaults. This module closes both
+//! seams with the real Twin:
+//!
+//! - [`TwinMemoryAdapter`] — a `McpMemoryStore` over the signed
+//!   [`TwinMemoryStore`]. Writes are signed by the Twin key, so
+//!   entries read back through MCP are real signed entries that
+//!   verify against the Twin. The privacy rules are enforced
+//!   twice: once by the server's gate, once here.
+//! - [`TwinAttestationVerifier`] — an `AttestationVerifier` over
+//!   [`verify_attestation`]. A presented attestation is accepted
+//!   only if the full check passes: known method, owner ==
+//!   attester, paired device, not revoked, unexpired, and a valid
+//!   Ed25519 signature by the attester Twin.
+//!
+//! [`wired_server`] builds an [`McpServer`] with both adapters
+//! fitted. `node mcp-serve` (in `node.rs`) runs it over stdio.
+//!
+//! Honest limits, stated here so they are not discovered later:
+//! - The store this module wraps is the node's plain Twin Memory
+//!   store (`twin-memory.json`). The MCP server never sees the
+//!   Loro CRDT sync path; memory written over MCP lands in the
+//!   plain store, like any other local write.
+//! - The verifier checks expiry against the wall clock at the
+//!   moment of the call, not the server's deterministic `now_secs`
+//!   — the trait has no time parameter. The server's structural
+//!   checks (method, owner, paired, revoked, expiry window) still
+//!   run first, against `now_secs`.
+//! - A signature proves the attester Twin signed the claim, not
+//!   that the owner was really in the room. That part is the OS
+//!   biometric gate on the capturing device, which this sandbox
+//!   cannot run.
+
+use acm_ai::mcp::{
+    AttestationClaim, AttestationVerifier, McpError, McpMemoryStore, McpServer, MemoryRecord,
+};
+use acm_core::{DeviceId, KnownDevice, TrustLevel};
+use acm_twin::attestation::{verify_attestation, Attestation};
+use acm_twin::{PairedDevice, TwinId, TwinIdentity, TwinMemoryStore};
+use std::cell::RefCell;
+use std::rc::Rc;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+/// A [`McpMemoryStore`] over the signed [`TwinMemoryStore`].
+///
+/// The store is shared (`Rc<RefCell<..>>`) so the caller keeps a
+/// handle on it after the server is built — e.g. to save it to
+/// disk, or to check in a test that a write landed as a signed
+/// entry. The Twin identity is shared the same way: writes are
+/// signed by the Twin key.
+pub struct TwinMemoryAdapter {
+    identity: Rc<TwinIdentity>,
+    store: Rc<RefCell<TwinMemoryStore>>,
+}
+
+impl TwinMemoryAdapter {
+    pub fn new(identity: Rc<TwinIdentity>, store: Rc<RefCell<TwinMemoryStore>>) -> Self {
+        Self { identity, store }
+    }
+}
+
+impl McpMemoryStore for TwinMemoryAdapter {
+    fn read(&self, key: &str, caller_trust: TrustLevel) -> Result<Option<MemoryRecord>, McpError> {
+        let store = self.store.borrow();
+        match store.get(key) {
+            None => Ok(None),
+            // A private entry read by an untrusted caller is
+            // indistinguishable from a missing key: no leak, not
+            // even to confirm the key exists. The server's gate
+            // enforces this too; this is the second layer.
+            Some(entry) if entry.private && caller_trust == TrustLevel::Untrusted => Ok(None),
+            Some(entry) => Ok(Some(MemoryRecord {
+                key: entry.key.clone(),
+                value: entry.value.clone(),
+                version: entry.version,
+                private: entry.private,
+                device_id: entry.device_id.clone(),
+            })),
+        }
+    }
+
+    fn write(
+        &mut self,
+        key: &str,
+        value: &str,
+        private: bool,
+        caller_trust: TrustLevel,
+        device_id: &DeviceId,
+    ) -> Result<MemoryRecord, McpError> {
+        // Second layer behind the server's gate: a private write
+        // from an untrusted caller never reaches the store.
+        if private && caller_trust == TrustLevel::Untrusted {
+            return Err(McpError::Gate(
+                "private memory write refused for an untrusted caller".to_string(),
+            ));
+        }
+        let mut store = self.store.borrow_mut();
+        let entry = store
+            .set(&self.identity, key, value, private, device_id)
+            .map_err(|e| McpError::InvalidArguments(format!("twin memory write failed: {e}")))?;
+        Ok(MemoryRecord {
+            key: entry.key.clone(),
+            value: entry.value.clone(),
+            version: entry.version,
+            private: entry.private,
+            device_id: entry.device_id.clone(),
+        })
+    }
+}
+
+/// An [`AttestationVerifier`] over
+/// [`acm_twin::attestation::verify_attestation`].
+///
+/// The paired-device list and revoked Twin ids are fixed when
+/// the verifier is built. The caller is responsible for keeping
+/// them current — e.g. rebuilding the server after a pairing or
+/// a revocation.
+pub struct TwinAttestationVerifier {
+    paired_devices: Vec<PairedDevice>,
+    revoked_twin_ids: Vec<TwinId>,
+}
+
+impl TwinAttestationVerifier {
+    pub fn new(paired_devices: Vec<PairedDevice>, revoked_twin_ids: Vec<TwinId>) -> Self {
+        Self {
+            paired_devices,
+            revoked_twin_ids,
+        }
+    }
+}
+
+impl AttestationVerifier for TwinAttestationVerifier {
+    fn verify_signature(&self, claim: &AttestationClaim) -> Result<(), McpError> {
+        let attestation = Attestation {
+            attester: TwinId(claim.attester.clone()),
+            owner: TwinId(claim.owner.clone()),
+            issued_at: claim.issued_at,
+            expires_at: claim.expires_at,
+            method: claim.method.clone(),
+            device_id: DeviceId(claim.device_id.clone()),
+            peer_endpoint_id: claim.peer_endpoint_id.clone(),
+            transport: claim.transport.clone(),
+            signature: claim.signature.clone(),
+        };
+        // The trait carries no time parameter, so expiry is
+        // checked against the wall clock here. The server's own
+        // structural checks already ran against its `now_secs`.
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        verify_attestation(
+            &attestation,
+            &self.paired_devices,
+            &self.revoked_twin_ids,
+            now,
+        )
+        .map_err(|e| McpError::Attestation(format!("attestation rejected: {e}")))
+    }
+}
+
+/// Build an [`McpServer`] for this Twin with the real signed
+/// memory store and the real attestation verifier fitted.
+///
+/// `devices` is the server's paired-device list for the Twin
+/// gate (device ids, not Twin ids). `paired_devices` is the
+/// Twin manifest's paired-device list, used by the attestation
+/// verifier. `revoked_twin_ids` are the Twin ids revoked in the
+/// store — they are refused by both the verifier and the server.
+#[allow(clippy::too_many_arguments)]
+pub fn wired_server(
+    twin_id: &str,
+    devices: Vec<KnownDevice>,
+    identity: Rc<TwinIdentity>,
+    store: Rc<RefCell<TwinMemoryStore>>,
+    paired_devices: Vec<PairedDevice>,
+    revoked_twin_ids: Vec<TwinId>,
+) -> McpServer {
+    let adapter = TwinMemoryAdapter::new(Rc::clone(&identity), Rc::clone(&store));
+    let verifier = TwinAttestationVerifier::new(paired_devices, revoked_twin_ids.clone());
+    McpServer::new(twin_id, devices)
+        .with_memory_store(Box::new(adapter))
+        .with_attestation_verifier(Box::new(verifier))
+        .with_revoked_twin_ids(revoked_twin_ids.iter().map(|t| t.0.clone()).collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use acm_core::{Capability, DeviceIdentity};
+    use acm_twin::attestation::{issue_attestation, LocalOwnerCheck, Proximity};
+    use serde_json::{json, Value};
+
+    fn capability() -> Capability {
+        Capability {
+            device_name: "laptop".into(),
+            cpu_cores: 8,
+            ram_gb: 16.0,
+            has_npu: false,
+            battery_percent: None,
+            plugged_in: true,
+        }
+    }
+
+    fn proof(identity: &DeviceIdentity) -> Value {
+        let signed = identity.sign_capability(capability()).unwrap();
+        serde_json::to_value(&signed).unwrap()
+    }
+
+    fn request(id: i64, method: &str, params: Value) -> String {
+        serde_json::to_string(&json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": method,
+            "params": params,
+        }))
+        .unwrap()
+    }
+
+    /// A wired server plus the handles the test needs: the shared
+    /// store, the Twin, and the paired laptop's device identity.
+    /// The laptop is paired (gate: Paired) and is in the Twin
+    /// manifest's paired-device list (attestation: paired).
+    /// Time is the wall clock throughout: the verifier checks
+    /// expiry against it, so the tests must too.
+    fn wired() -> (
+        McpServer,
+        Rc<RefCell<TwinMemoryStore>>,
+        Rc<TwinIdentity>,
+        DeviceIdentity,
+    ) {
+        let twin = Rc::new(TwinIdentity::generate());
+        let device = DeviceIdentity::generate();
+        let store = Rc::new(RefCell::new(TwinMemoryStore::new(&twin)));
+        let devices = vec![KnownDevice {
+            id: device.device_id(),
+            trust: TrustLevel::Paired,
+            capability: capability(),
+        }];
+        let paired = vec![PairedDevice::new(
+            device.device_id(),
+            TrustLevel::Paired,
+            "laptop",
+        )];
+        let server = wired_server(
+            &twin.twin_id().0,
+            devices,
+            Rc::clone(&twin),
+            Rc::clone(&store),
+            paired,
+            vec![],
+        );
+        (server, store, twin, device)
+    }
+
+    fn now_secs() -> u64 {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0)
+    }
+
+    fn initialize(server: &mut McpServer) {
+        let line = request(
+            1,
+            "initialize",
+            json!({
+                "protocolVersion": "2025-06-18",
+                "capabilities": {},
+                "clientInfo": {"name": "test", "version": "0.1.0"},
+            }),
+        );
+        let reply = server.handle_line(&line, now_secs()).unwrap();
+        assert!(reply.contains("2025-06-18"), "{reply}");
+    }
+
+    fn call(server: &mut McpServer, id: i64, name: &str, arguments: Value, proof: &Value) -> Value {
+        let line = request(
+            id,
+            "tools/call",
+            json!({
+                "name": name,
+                "arguments": arguments,
+                "_meta": {"twin_identity": proof},
+            }),
+        );
+        let reply = server.handle_line(&line, now_secs()).unwrap();
+        serde_json::from_str(&reply).unwrap()
+    }
+
+    #[test]
+    fn memory_write_lands_as_signed_entry() {
+        let (mut server, store, twin, device) = wired();
+        initialize(&mut server);
+        let p = proof(&device);
+        let out = call(
+            &mut server,
+            2,
+            "twin_memory_write",
+            json!({"key": "fact.colour", "value": "blue", "private": true}),
+            &p,
+        );
+        assert!(
+            out["result"]["structuredContent"]["value"] == "blue",
+            "{out}"
+        );
+        // The entry in the shared store is a real signed entry.
+        let stored = store.borrow().get("fact.colour").unwrap().clone();
+        assert_eq!(stored.value, "blue");
+        assert!(stored.private);
+        assert!(stored.verify(&twin.verifying_key()).is_ok());
+        // And it reads back through MCP.
+        let read = call(
+            &mut server,
+            3,
+            "twin_memory_read",
+            json!({"key": "fact.colour"}),
+            &p,
+        );
+        assert!(
+            read["result"]["structuredContent"]["value"] == "blue",
+            "{read}"
+        );
+    }
+
+    #[test]
+    fn private_write_from_untrusted_caller_stores_nothing() {
+        let (mut server, store, _twin, _device) = wired();
+        initialize(&mut server);
+        // A stranger: valid signature, but not in the paired list.
+        let stranger = DeviceIdentity::generate();
+        let p = proof(&stranger);
+        let out = call(
+            &mut server,
+            2,
+            "twin_memory_write",
+            json!({"key": "fact.secret", "value": "hidden", "private": true}),
+            &p,
+        );
+        // The gate refuses the call before the tool runs.
+        assert!(out.get("error").is_some(), "{out}");
+        assert!(store.borrow().get("fact.secret").is_none());
+        // A private read by the stranger also finds nothing: the
+        // tool reports not-found, identical to a missing key.
+        let read = call(
+            &mut server,
+            3,
+            "twin_memory_read",
+            json!({"key": "fact.secret"}),
+            &p,
+        );
+        assert!(
+            read["result"]["isError"] == true || read.get("error").is_some(),
+            "{read}"
+        );
+    }
+
+    #[test]
+    fn attestation_accepted_with_real_signature() {
+        let (mut server, _store, twin, device) = wired();
+        initialize(&mut server);
+        let p = proof(&device);
+        let now = now_secs();
+        let check = LocalOwnerCheck::new("os-biometric", now);
+        let proximity = Proximity::new(device.device_id(), &twin.twin_id().0, "iroh");
+        let att = issue_attestation(&twin, &twin.twin_id(), &check, &proximity, now, 300).unwrap();
+        let att_json = serde_json::to_value(&att).unwrap();
+        // The claim the MCP tool takes: the attestation plus the
+        // signature as bytes. `issue_attestation` signs over the
+        // same fields the verifier checks.
+        let out = call(
+            &mut server,
+            2,
+            "twin_attest_presence",
+            json!({"attestation": att_json}),
+            &p,
+        );
+        assert!(
+            out["result"]["structuredContent"]["accepted"] == true,
+            "{out}"
+        );
+        assert!(
+            out["result"]["structuredContent"]["signature_verified"] == true,
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn attestation_with_tampered_signature_rejected() {
+        let (mut server, _store, twin, device) = wired();
+        initialize(&mut server);
+        let p = proof(&device);
+        let now = now_secs();
+        let check = LocalOwnerCheck::new("os-biometric", now);
+        let proximity = Proximity::new(device.device_id(), &twin.twin_id().0, "iroh");
+        let mut att =
+            issue_attestation(&twin, &twin.twin_id(), &check, &proximity, now, 300).unwrap();
+        att.signature[0] ^= 0xff;
+        let att_json = serde_json::to_value(&att).unwrap();
+        let out = call(
+            &mut server,
+            2,
+            "twin_attest_presence",
+            json!({"attestation": att_json}),
+            &p,
+        );
+        // Rejected, as a tool error (isError), not a crash.
+        assert!(
+            out["result"]["isError"] == true || out.get("error").is_some(),
+            "{out}"
+        );
+    }
 }
 ```
 
@@ -4763,11 +8616,34 @@ fn main() {
 //! module's honest limits. Like everything else here, a live sync
 //! is unproven in this sandbox (UDP is blocked); run it on real
 //! hardware with `ACM_NET_LIVE=1` tests as the guide.
+//!
+//! A2A (`a2a-card` / `a2a-listen` / `a2a-send`): the Twin's A2A
+//! Agent Card (A2A v1.0, `acm-twin::a2a`), signed by the Twin key,
+//! and one A2A task exchange over the same iroh channel. The
+//! listener sends its signed card as the first frame after pairing;
+//! the sender verifies the card (the `kid` must be the peer's
+//! endpoint id) before sending a `SendMessage` JSON-RPC request,
+//! and the listener answers with a completed (or failed) Task.
+//! The exchange is JSON-RPC 2.0 over iroh frames — no HTTPS, no
+//! central server. A live two-machine A2A exchange is unproven in
+//! this sandbox, like the rest of the live transport; the
+//! round-trip is covered in-process by the `acm-twin` tests.
+//!
+//! MCP (`mcp-serve`): the Twin as an MCP server over stdio
+//! (`acm-ai::mcp`, protocol 2025-06-18), with the real signed
+//! Twin Memory store and the real attestation verifier wired in
+//! (`mcp_wiring.rs`). Paired device ids for the Twin gate come
+//! from `$ACM_MCP_PAIRED_DEVICES` (comma-separated hex device
+//! ids); with it unset, every caller is untrusted and only
+//! public work runs. Memory written over MCP is saved to
+//! `twin-memory.json` after each line.
 
+use std::cell::RefCell;
 use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::io::{BufRead, Write};
 use std::net::{IpAddr, SocketAddr, UdpSocket};
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use acm_ai::{run_ai_task, AiKind, AiTask, LocalBackend};
@@ -4775,8 +8651,15 @@ use acm_core::{fresh_nonce, Capability, DeviceId, KnownDevice, SignedHandshake, 
 use acm_net::{EndpointId, FramedChannel, IrohTransport, PairingSession};
 use acm_twin::revocation::RevocationList;
 use acm_twin::sync::{FrameTransport, SyncError, SyncedMemory};
-use acm_twin::{TwinIdentity, TwinMemoryStore};
+use acm_twin::{
+    build_send_message_request, parse_send_message_response, sign_agent_card, verify_signed_card,
+    A2aMessage, A2aServer, AgentCard, PairedDevice, SignedAgentCard, TwinContext, TwinId,
+    TwinIdentity, TwinMemoryStore, TwinProfile,
+};
 use serde_json::json;
+
+#[path = "mcp_wiring/mod.rs"]
+mod mcp_wiring;
 
 const KEY_BYTES: usize = 64;
 
@@ -4862,6 +8745,14 @@ fn usage() -> ! {
         "  node sync-listen [port]                  wait for memory sync (paired peers only)"
     );
     eprintln!("  node sync-send <endpoint-id> <socket-addr>");
+    eprintln!(
+        "  node a2a-card                             print this Twin's signed A2A Agent Card"
+    );
+    eprintln!(
+        "  node a2a-listen [port]                   wait for A2A task exchanges (paired peers)"
+    );
+    eprintln!("  node a2a-send <endpoint-id> <socket-addr> <message words...>");
+    eprintln!("  node mcp-serve                           Twin as MCP server on stdio");
     eprintln!();
     eprintln!("Twin key file: $ACM_TWIN_KEY, else ./twin.key (created on first run).");
     eprintln!("Paired peers: $ACM_TWIN_PAIRED, else ./paired.json (written by listen).");
@@ -4939,6 +8830,41 @@ async fn main() {
             };
             run_sync_send(peer_id, addr).await
         }
+        Some("a2a-card") => run_a2a_card(),
+        Some("a2a-listen") => {
+            let port = match args.get(1) {
+                Some(p) => match p.parse::<u16>() {
+                    Ok(n) => n,
+                    Err(_) => {
+                        eprintln!("bad port: {p}");
+                        usage();
+                    }
+                },
+                None => 0,
+            };
+            run_a2a_listen(port).await
+        }
+        Some("a2a-send") => {
+            if args.len() < 4 {
+                usage();
+            }
+            let peer_id = match args[1].parse::<EndpointId>() {
+                Ok(id) => id,
+                Err(e) => {
+                    eprintln!("bad endpoint id '{}': {e}", args[1]);
+                    usage();
+                }
+            };
+            let addr = match args[2].parse::<SocketAddr>() {
+                Ok(a) => a,
+                Err(e) => {
+                    eprintln!("bad socket address '{}': {e}", args[2]);
+                    usage();
+                }
+            };
+            run_a2a_send(peer_id, addr, args[3..].join(" ")).await
+        }
+        Some("mcp-serve") => run_mcp_serve(),
         _ => usage(),
     };
     if let Err(e) = result {
@@ -5017,69 +8943,12 @@ async fn run_listen(port: u16) -> Result<(), String> {
         let remote = channel.remote_id();
         println!("\nconnection from {remote}");
 
-        // 1. Hello: the sender states its id; it must match the
-        //    TLS-authenticated endpoint id.
-        let hello = match channel.recv_frame().await {
-            Ok(Some(frame)) => frame,
-            Ok(None) => {
-                println!("  peer went away before hello");
-                continue;
-            }
-            Err(e) => {
-                println!("  hello read failed: {e}");
-                continue;
-            }
+        // 1–3. Hello, pairing code + nonce, auth. Shared with
+        //    `a2a-listen`; see `listener_pair`.
+        let remote = match listener_pair(&mut channel, remote).await {
+            Ok(remote) => remote,
+            Err(_) => continue,
         };
-        let hello_id = serde_json::from_slice::<serde_json::Value>(&hello)
-            .ok()
-            .and_then(|v| v.get("hello")?.as_str().map(String::from));
-        if hello_id.as_deref() != Some(remote.to_string().as_str()) {
-            let _ = channel
-                .send_frame(
-                    json!({"status":"rejected","reason":"hello id does not match the authenticated endpoint id"})
-                        .to_string()
-                        .as_bytes(),
-                )
-                .await;
-            println!("  rejected: hello id {hello_id:?} != authenticated {remote}");
-            continue;
-        }
-
-        // 2. Fresh pairing code for this connection, and a nonce.
-        let session = PairingSession::start();
-        println!(
-            "  pairing code (type it on the sender): {}",
-            session.code_display()
-        );
-        let nonce = fresh_nonce();
-        if channel.send_frame(&nonce).await.is_err() {
-            println!("  could not send the nonce challenge");
-            continue;
-        }
-
-        // 3. Auth: code + signed handshake over the nonce.
-        let auth = match channel.recv_frame().await {
-            Ok(Some(frame)) => frame,
-            _ => {
-                println!("  peer went away before auth");
-                continue;
-            }
-        };
-        let reply = authenticate(&session, &auth, &remote);
-        let authed = reply["status"] == "ok";
-        if channel
-            .send_frame(reply.to_string().as_bytes())
-            .await
-            .is_err()
-        {
-            println!("  could not send the auth result");
-            continue;
-        }
-        if !authed {
-            println!("  rejected: {}", reply["reason"].as_str().unwrap_or("?"));
-            continue;
-        }
-        println!("  paired with {remote}");
         note_paired(&paired_path(), &remote.to_string());
 
         // 4. One task, routed by the existing rules, run locally.
@@ -5186,24 +9055,87 @@ fn parse_handshake(v: &serde_json::Value) -> Result<SignedHandshake, String> {
     })
 }
 
-async fn run_send(peer_id: EndpointId, addr: SocketAddr, task_text: String) -> Result<(), String> {
-    let twin = load_or_create_twin(&key_path())?;
-    let twin_id = twin.twin_id().0.clone();
-    let transport = IrohTransport::open(&twin.signing_private_key_bytes())
-        .await
-        .map_err(|e| e.to_string())?;
+/// The listener side of pairing, shared by `listen` and
+/// `a2a-listen`: hello check, fresh pairing code + nonce, then
+/// code + signed handshake. Prints stage diagnostics itself and
+/// returns the authenticated remote id on success; callers just
+/// `continue` on `Err`.
+async fn listener_pair(
+    channel: &mut FramedChannel,
+    remote: EndpointId,
+) -> Result<EndpointId, String> {
+    // 1. Hello: the sender states its id; it must match the
+    //    TLS-authenticated endpoint id.
+    let hello = match channel.recv_frame().await {
+        Ok(Some(frame)) => frame,
+        Ok(None) => {
+            println!("  peer went away before hello");
+            return Err("peer went away before hello".into());
+        }
+        Err(e) => {
+            println!("  hello read failed: {e}");
+            return Err(format!("hello read failed: {e}"));
+        }
+    };
+    let hello_id = serde_json::from_slice::<serde_json::Value>(&hello)
+        .ok()
+        .and_then(|v| v.get("hello")?.as_str().map(String::from));
+    if hello_id.as_deref() != Some(remote.to_string().as_str()) {
+        let _ = channel
+            .send_frame(
+                json!({"status":"rejected","reason":"hello id does not match the authenticated endpoint id"})
+                    .to_string()
+                    .as_bytes(),
+            )
+            .await;
+        println!("  rejected: hello id {hello_id:?} != authenticated {remote}");
+        return Err("hello id does not match the authenticated endpoint id".into());
+    }
+
+    // 2. Fresh pairing code for this connection, and a nonce.
+    let session = PairingSession::start();
     println!(
-        "our endpoint id (= Twin id): {}",
-        transport.endpoint_id_hex()
+        "  pairing code (type it on the sender): {}",
+        session.code_display()
     );
-    println!("dialling {peer_id} at {addr} …");
-    let mut channel = transport
-        .open_channel(acm_net::peer_addr(peer_id, &[addr]))
+    let nonce = fresh_nonce();
+    if channel.send_frame(&nonce).await.is_err() {
+        println!("  could not send the nonce challenge");
+        return Err("could not send the nonce challenge".into());
+    }
+
+    // 3. Auth: code + signed handshake over the nonce.
+    let auth = match channel.recv_frame().await {
+        Ok(Some(frame)) => frame,
+        _ => {
+            println!("  peer went away before auth");
+            return Err("peer went away before auth".into());
+        }
+    };
+    let reply = authenticate(&session, &auth, &remote);
+    let authed = reply["status"] == "ok";
+    if channel
+        .send_frame(reply.to_string().as_bytes())
         .await
-        .map_err(|e| {
-            format!("connect failed: {e} (is the listener running, and is the address right?)")
-        })?;
-    println!("connected to {peer_id}");
+        .is_err()
+    {
+        println!("  could not send the auth result");
+        return Err("could not send the auth result".into());
+    }
+    if !authed {
+        let reason = reply["reason"].as_str().unwrap_or("?");
+        println!("  rejected: {reason}");
+        return Err(reason.to_string());
+    }
+    println!("  paired with {remote}");
+    Ok(remote)
+}
+
+/// The sender side of pairing, shared by `send` and `a2a-send`:
+/// hello, nonce challenge, then the user types the code shown on
+/// the listener and we prove we hold the Twin key.
+async fn sender_pair(channel: &mut FramedChannel, twin: &TwinIdentity) -> Result<(), String> {
+    let twin_id = twin.twin_id().0.clone();
 
     // 1. Hello with our id.
     channel
@@ -5266,6 +9198,234 @@ async fn run_send(peer_id: EndpointId, addr: SocketAddr, task_text: String) -> R
             auth_json["reason"].as_str().unwrap_or("?")
         ));
     }
+    Ok(())
+}
+
+// ── A2A: signed Agent Card + one task exchange ──────────────────────
+//
+// The card is derived from this Twin's signed manifest (see
+// `acm-twin::a2a`). `a2a-card` prints it. `a2a-listen` pairs as
+// usual, then sends its signed card as the first frame and answers
+// one `SendMessage` JSON-RPC request per connection with a Task
+// run by the local AI backend. `a2a-send` pairs, verifies the
+// card against the peer's authenticated endpoint id, then sends
+// one `SendMessage` and prints the Task. One exchange per
+// connection; run `a2a-send` again for another task.
+
+/// Build this Twin's manifest for the card. The card only uses the
+/// profile name and the Twin id, so the context is empty and no
+/// devices are listed; the manifest is signed and verified in the
+/// usual way before the card is derived from it.
+fn twin_manifest_for_card(twin: &TwinIdentity) -> Result<AgentCard, String> {
+    let manifest = twin
+        .sign_manifest(TwinProfile::new("Guy"), TwinContext::new(), vec![])
+        .map_err(|e| e.to_string())?;
+    AgentCard::from_manifest(&manifest).map_err(|e| e.to_string())
+}
+
+fn run_a2a_card() -> Result<(), String> {
+    let twin = load_or_create_twin(&key_path())?;
+    let card = twin_manifest_for_card(&twin)?;
+    let signed = sign_agent_card(&twin, &card).map_err(|e| e.to_string())?;
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&signed).map_err(|e| e.to_string())?
+    );
+    Ok(())
+}
+
+async fn run_a2a_listen(port: u16) -> Result<(), String> {
+    let twin = load_or_create_twin(&key_path())?;
+    let twin_id = twin.twin_id().0.clone();
+    let transport = IrohTransport::open_with_port(&twin.signing_private_key_bytes(), port)
+        .await
+        .map_err(|e| e.to_string())?;
+    println!("ACM node A2A listener");
+    println!("  endpoint id (= Twin id): {}", transport.endpoint_id_hex());
+    println!("  relays: disabled (local-only)");
+    if let Some(addr) = first_ip_addr(&transport) {
+        println!("  listening on: {addr}");
+        println!(
+            "  dial from localhost: node a2a-send {} 127.0.0.1:{} <message>",
+            transport.endpoint_id_hex(),
+            addr.port()
+        );
+    }
+    println!("  waiting for connections (Ctrl-C to stop)…");
+
+    loop {
+        let mut channel = match transport.accept_channel().await {
+            Ok(ch) => ch,
+            Err(e) => {
+                eprintln!("accept failed: {e}");
+                continue;
+            }
+        };
+        let remote = channel.remote_id();
+        println!("\nconnection from {remote}");
+        let remote = match listener_pair(&mut channel, remote).await {
+            Ok(remote) => remote,
+            Err(_) => continue,
+        };
+        note_paired(&paired_path(), &remote.to_string());
+
+        // First frame after pairing: our signed Agent Card, so the
+        // peer can check who it is talking to before sending a task.
+        let card = match twin_manifest_for_card(&twin)
+            .and_then(|card| sign_agent_card(&twin, &card).map_err(|e| e.to_string()))
+        {
+            Ok(signed) => signed,
+            Err(e) => {
+                println!("  could not build our Agent Card: {e}");
+                continue;
+            }
+        };
+        let card_bytes = match serde_json::to_vec(&card) {
+            Ok(b) => b,
+            Err(e) => {
+                println!("  could not serialize our Agent Card: {e}");
+                continue;
+            }
+        };
+        if channel.send_frame(&card_bytes).await.is_err() {
+            println!("  could not send our Agent Card");
+            continue;
+        }
+        println!(
+            "  sent signed Agent Card ({}), awaiting one A2A task",
+            card.card.name
+        );
+
+        // One A2A task exchange: a JSON-RPC 2.0 SendMessage frame,
+        // answered with a Task. The task runs through the same
+        // routing as `listen`: Private, local backend only.
+        let request_frame = match channel.recv_frame().await {
+            Ok(Some(frame)) => frame,
+            _ => {
+                println!("  peer went away before the A2A request");
+                continue;
+            }
+        };
+        let request_text = String::from_utf8_lossy(&request_frame).into_owned();
+        let twin_id_for_task = twin_id.clone();
+        let mut server = A2aServer::new();
+        let response = server.handle_request(&request_text, &|prompt: &str| {
+            let known = known_devices(&twin_id_for_task);
+            let ai = AiTask {
+                id: format!(
+                    "a2a-{}",
+                    SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .map(|d| d.as_secs())
+                        .unwrap_or(0)
+                ),
+                prompt: prompt.to_string(),
+                sensitivity: acm_core::Sensitivity::Private,
+                kind: AiKind::Summarise,
+                model: None,
+            };
+            run_ai_task(&ai, &known, &LocalBackend)
+                .map(|r| r.output)
+                .map_err(|e| e.to_string())
+        });
+        println!("  A2A task answered");
+        if channel.send_frame(response.as_bytes()).await.is_err() {
+            println!("  could not send the A2A response");
+            continue;
+        }
+        let _ = channel.finish();
+    }
+}
+
+async fn run_a2a_send(peer_id: EndpointId, addr: SocketAddr, text: String) -> Result<(), String> {
+    let twin = load_or_create_twin(&key_path())?;
+    let transport = IrohTransport::open(&twin.signing_private_key_bytes())
+        .await
+        .map_err(|e| e.to_string())?;
+    println!(
+        "our endpoint id (= Twin id): {}",
+        transport.endpoint_id_hex()
+    );
+    println!("dialling {peer_id} at {addr} …");
+    let mut channel = transport
+        .open_channel(acm_net::peer_addr(peer_id, &[addr]))
+        .await
+        .map_err(|e| {
+            format!("connect failed: {e} (is the listener running, and is the address right?)")
+        })?;
+    println!("connected to {peer_id}");
+    sender_pair(&mut channel, &twin).await?;
+    println!("paired with {peer_id}");
+
+    // First frame after pairing: the peer's signed Agent Card.
+    // It is only trusted if the signature checks out AND the `kid`
+    // is the peer we just authenticated over TLS.
+    let card_frame = match channel.recv_frame().await.map_err(|e| e.to_string())? {
+        Some(frame) => frame,
+        None => return Err("listener closed the connection before sending its Agent Card".into()),
+    };
+    let signed_card: SignedAgentCard = serde_json::from_slice(&card_frame)
+        .map_err(|e| format!("peer sent a card that is not a signed Agent Card: {e}"))?;
+    verify_signed_card(&signed_card, Some(&peer_id.to_string()))
+        .map_err(|e| format!("peer's Agent Card failed verification: {e}"))?;
+    println!(
+        "verified Agent Card for '{}' (Twin {})",
+        signed_card.card.name, peer_id
+    );
+
+    // One A2A task exchange: a SendMessage request, answered with
+    // a Task.
+    let message_id = format!(
+        "msg-{}",
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0)
+    );
+    let message = A2aMessage::user_text(&message_id, &text);
+    let request = build_send_message_request(&format!("req-{message_id}"), &message)
+        .map_err(|e| e.to_string())?;
+    channel
+        .send_frame(request.as_bytes())
+        .await
+        .map_err(|e| e.to_string())?;
+    let reply_frame = match channel.recv_frame().await.map_err(|e| e.to_string())? {
+        Some(frame) => frame,
+        None => return Err("listener closed the connection before answering".into()),
+    };
+    let reply_text = String::from_utf8_lossy(&reply_frame).into_owned();
+    let task = parse_send_message_response(&reply_text).map_err(|e| e.to_string())?;
+    println!("task {}: {:?}", task.id, task.status.state);
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&task).map_err(|e| e.to_string())?
+    );
+    let _ = channel.finish();
+    transport.close().await;
+    Ok(())
+}
+
+async fn run_send(peer_id: EndpointId, addr: SocketAddr, task_text: String) -> Result<(), String> {
+    let twin = load_or_create_twin(&key_path())?;
+    let transport = IrohTransport::open(&twin.signing_private_key_bytes())
+        .await
+        .map_err(|e| e.to_string())?;
+    println!(
+        "our endpoint id (= Twin id): {}",
+        transport.endpoint_id_hex()
+    );
+    println!("dialling {peer_id} at {addr} …");
+    let mut channel = transport
+        .open_channel(acm_net::peer_addr(peer_id, &[addr]))
+        .await
+        .map_err(|e| {
+            format!("connect failed: {e} (is the listener running, and is the address right?)")
+        })?;
+    println!("connected to {peer_id}");
+
+    // 1–3. Hello, nonce, code + handshake. Shared with `a2a-send`;
+    //    see `sender_pair`.
+    sender_pair(&mut channel, &twin).await?;
     println!("paired with {peer_id}");
 
     // 4. The task: always Private — it must only run on a paired device.
@@ -5544,6 +9704,85 @@ async fn run_sync_send(peer_id: EndpointId, addr: SocketAddr) -> Result<(), Stri
     Ok(())
 }
 
+/// `mcp-serve`: the Twin as an MCP server over stdio, with the
+/// real signed Twin Memory store and the real attestation
+/// verifier wired in (see `mcp_wiring.rs`).
+///
+/// Paired device ids for the Twin gate come from
+/// `$ACM_MCP_PAIRED_DEVICES` (comma-separated hex device ids).
+/// The gate cares about trust, not scores, so the capability
+/// recorded for each listed device is a placeholder — the real
+/// capability advertisements live in the signed manifest, which
+/// this node does not persist yet. With the variable unset,
+/// every caller is untrusted and only public work runs.
+///
+/// Memory written over MCP is saved to `twin-memory.json`
+/// after each line, so a restart keeps it. Revoked Twin ids
+/// are read from that same store.
+fn run_mcp_serve() -> Result<(), String> {
+    let twin = Rc::new(load_or_create_twin(&key_path())?);
+    let store = Rc::new(RefCell::new(load_or_create_memory(&twin)?));
+    let paired_ids: Vec<String> = std::env::var("ACM_MCP_PAIRED_DEVICES")
+        .unwrap_or_default()
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect();
+    let devices: Vec<KnownDevice> = paired_ids
+        .iter()
+        .map(|id| KnownDevice {
+            id: DeviceId(id.clone()),
+            trust: TrustLevel::Paired,
+            capability: Capability {
+                device_name: id.clone(),
+                cpu_cores: 1,
+                ram_gb: 1.0,
+                has_npu: false,
+                battery_percent: None,
+                plugged_in: true,
+            },
+        })
+        .collect();
+    let paired_devices: Vec<PairedDevice> = paired_ids
+        .iter()
+        .map(|id| PairedDevice::new(DeviceId(id.clone()), TrustLevel::Paired, id))
+        .collect();
+    let (rev_list, _rejected) =
+        RevocationList::collect_from_store(&store.borrow(), &twin.verifying_key());
+    let revoked: Vec<TwinId> = rev_list
+        .entries()
+        .values()
+        .filter_map(|e| e.public_key_hex.clone())
+        .map(TwinId)
+        .collect();
+    let mut server = mcp_wiring::wired_server(
+        &twin.twin_id().0,
+        devices,
+        Rc::clone(&twin),
+        Rc::clone(&store),
+        paired_devices,
+        revoked,
+    );
+    eprintln!(
+        "mcp-serve: Twin {} — reading JSON-RPC lines on stdin",
+        twin.twin_id().0
+    );
+    let stdin = std::io::stdin();
+    for line in stdin.lock().lines() {
+        let line = line.map_err(|e| format!("stdin read failed: {e}"))?;
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        if let Some(reply) = server.handle_line(&line, now) {
+            println!("{reply}");
+        }
+        let _ = store.borrow().save(&memory_path());
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5735,6 +9974,43 @@ mod tests {
         let paired = vec![twin.twin_id().0.clone()];
         let err = sync_peer_allowed(&paired, &list, &twin.twin_id().0).unwrap_err();
         assert!(err.contains("revoked"));
+    }
+
+    #[test]
+    fn a2a_card_for_local_twin_verifies() {
+        let twin = TwinIdentity::generate();
+        let card = twin_manifest_for_card(&twin).unwrap();
+        assert_eq!(card.name, "Guy");
+        assert_eq!(card.supported_interfaces[0].protocol_binding, "JSONRPC");
+        let signed = sign_agent_card(&twin, &card).unwrap();
+        assert!(verify_signed_card(&signed, Some(&twin.twin_id().0)).is_ok());
+    }
+
+    #[test]
+    fn a2a_card_rejected_for_wrong_peer() {
+        let twin = TwinIdentity::generate();
+        let other = TwinIdentity::generate();
+        let card = twin_manifest_for_card(&twin).unwrap();
+        let signed = sign_agent_card(&twin, &card).unwrap();
+        assert!(verify_signed_card(&signed, Some(&other.twin_id().0)).is_err());
+    }
+
+    #[test]
+    fn a2a_task_exchange_roundtrip() {
+        // The same handler `a2a-listen` uses, driven in-process:
+        // one SendMessage in, one completed Task out.
+        let mut server = A2aServer::new();
+        let message = A2aMessage::user_text("msg-1", "summarise my notes");
+        let request = build_send_message_request("req-1", &message).unwrap();
+        let response = server.handle_request(&request, &|prompt: &str| {
+            Ok(format!("summary of: {prompt}"))
+        });
+        let task = parse_send_message_response(&response).unwrap();
+        assert_eq!(task.status.state, acm_twin::TaskState::Completed);
+        assert_eq!(
+            task.artifacts.unwrap()[0].parts[0],
+            acm_twin::A2aPart::text("summary of: summarise my notes")
+        );
     }
 }
 ```
@@ -6490,6 +10766,1486 @@ fn cli_without_args_explains_itself() {
     let (ok, out) = run(&[]);
     assert!(!ok);
     assert!(out.contains("usage:"), "{out}");
+}
+```
+
+## `acm-twin/src/a2a.rs`
+
+```rust
+//! A2A (Agent-to-Agent) handshake prototype.
+//!
+//! Target: **A2A v1.0.0** (a2aproject/A2A, Linux Foundation), JSON-RPC 2.0
+//! binding, carried over the existing iroh channel — no HTTPS, no API
+//! keys, no central server. Field names were checked against the real
+//! specification (`docs/specification.md`, v1.0.0) and the official Java
+//! SDK's `AgentCard` record, not invented:
+//!
+//! - `AgentCard`: `name`, `description`, `version`,
+//!   `supportedInterfaces` (each `url`, `protocolBinding`,
+//!   `protocolVersion`; first entry is preferred), `capabilities`,
+//!   `defaultInputModes`, `defaultOutputModes`, `skills`; optional
+//!   `provider`, `documentationUrl`, `iconUrl`, `signatures`.
+//! - `AgentCapabilities`: `streaming`, `pushNotifications`,
+//!   `extendedAgentCard`.
+//! - `AgentSkill`: `id`, `name`, `description`, `tags`, `examples`,
+//!   `inputModes`, `outputModes`.
+//! - `AgentCardSignature`: `protected`, `signature`, optional `header`
+//!   — JWS (RFC 7515) over the card canonicalized with JCS (RFC 8785),
+//!   payload = card without `signatures`, protected header carrying
+//!   `alg`, `typ: "JOSE"` and `kid` (spec §8.3).
+//! - JSON-RPC 2.0: `{"jsonrpc": "2.0", "id", "method", "params"}`;
+//!   v1.0 method names are PascalCase: `SendMessage`, `GetTask`.
+//!   `SendMessage` returns `{"task": {...}}` or `{"message": {...}}`.
+//! - `Task`: `id`, `contextId`, `status`, `artifacts`, `history`,
+//!   `updatedAt`. `TaskStatus`: `state`, `message`, `timestamp`.
+//!   `TaskState` values are ProtoJSON `TASK_STATE_*` (`TASK_STATE_SUBMITTED`,
+//!   `TASK_STATE_WORKING`, `TASK_STATE_COMPLETED`, `TASK_STATE_FAILED`,
+//!   `TASK_STATE_CANCELED`, `TASK_STATE_REJECTED`,
+//!   `TASK_STATE_INPUT_REQUIRED`, `TASK_STATE_AUTH_REQUIRED`).
+//! - `Message`: `messageId`, `role` (`ROLE_USER` / `ROLE_AGENT`),
+//!   `parts`, optional `contextId`, `taskId`. A `Part` holds exactly
+//!   one of `text`, `raw`, `url`, `data` — no `kind` discriminator in
+//!   v1.0 (that was v0.3).
+//! - `Artifact`: `artifactId`, `name`, `parts`.
+//! - JSON-RPC error codes used here are the standard ones (-32700,
+//!   -32600, -32601, -32602) plus the A2A `TaskNotFoundError` (-32001).
+//!   Other A2A error codes were not verified well enough to emit, so
+//!   they are not used.
+//!
+//! Twin binding: the card is derived from the signed Twin manifest
+//! (`AgentCard::from_manifest` verifies the manifest first), and
+//! signed with the Twin key. The JWS `alg` is `EdDSA` (RFC 8037 —
+//! the Twin key is Ed25519; the spec's examples use ES256/RS256, but
+//! EdDSA is the registered JWS algorithm for this key type), and
+//! `kid` is the Twin id, which is the hex of the Twin public key.
+//! Verification therefore needs no JWKS fetch: the key is the id,
+//! and the caller can additionally bind it to the TLS-authenticated
+//! iroh endpoint id it already has.
+//!
+//! Deliberate deviations from a stock A2A deployment, all labelled:
+//! - The `supportedInterfaces[0].url` is `iroh://<twin-id-hex>`, not
+//!   an HTTPS URL. There is no HTTPS server here; the JSON-RPC
+//!   endpoint is the iroh channel. A standard A2A client over HTTPS
+//!   cannot dial it.
+//! - No `securitySchemes` / `securityRequirements`: authentication is
+//!   the iroh TLS endpoint identity plus the pairing handshake, not
+//!   an HTTP/OpenAPI scheme, so there is nothing truthful to declare
+//!   there.
+//! - No `provider`: the Twin is a personal agent, not an organisation.
+//! - Only text parts, only the unary `SendMessage` (blocking) and
+//!   `GetTask` operations. Left out, with reasons, at the bottom of
+//!   this module: streaming, push notifications, file/data parts,
+//!   `ListTasks`, `CancelTask`, extended cards.
+//!
+//! Honest limits:
+//! - The JCS canonicalizer is exact for the JSON this prototype
+//!   produces (strings, booleans, null, arrays, objects, integers).
+//!   Non-integral numbers are rejected rather than approximated,
+//!   because a subtly wrong ES6 `Number::toString` would produce
+//!   signatures no other implementation could verify.
+//! - Key sorting in canonicalization is byte order, which equals the
+//!   RFC 8785 UTF-16 code-unit order for the ASCII keys this
+//!   prototype emits.
+//! - A signature proves the Twin key signed the card, not that the
+//!   Twin is trustworthy. Trust still comes from pairing.
+//! - Live two-machine exchange is unproven in this sandbox (UDP is
+//!   blocked); the round-trip test runs the same handler in-process,
+//!   and `node a2a-listen` / `node a2a-send` are the real-channel
+//!   form, to be run on real hardware.
+
+use std::collections::HashMap;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use ed25519_dalek::{Signature, Verifier, VerifyingKey};
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+use crate::identity::{unhex, TwinError, TwinIdentity};
+use crate::manifest::TwinManifest;
+
+/// A2A protocol version this prototype speaks.
+pub const A2A_PROTOCOL_VERSION: &str = "1.0";
+/// Version of this agent implementation, carried in the card.
+pub const A2A_CARD_VERSION: &str = "0.1.0";
+/// The one skill this prototype offers: local summarisation.
+pub const A2A_SKILL_SUMMARISE: &str = "summarise";
+
+#[derive(Debug, Error, PartialEq)]
+pub enum A2aError {
+    #[error("agent card has no signatures")]
+    Unsigned,
+    #[error("signature verification failed")]
+    BadSignature,
+    #[error("malformed public key")]
+    BadKey,
+    #[error("malformed JWS protected header")]
+    BadProtectedHeader,
+    #[error("unsupported JWS algorithm (expected EdDSA)")]
+    WrongAlgorithm,
+    #[error("signature key id does not match the expected Twin id")]
+    KidMismatch,
+    #[error("card endpoint does not match the signing Twin id")]
+    EndpointMismatch,
+    #[error("not valid JSON: {0}")]
+    BadJson(String),
+    #[error("invalid JSON-RPC request: {0}")]
+    InvalidRequest(String),
+    #[error("unknown JSON-RPC method: {0}")]
+    MethodNotFound(String),
+    #[error("invalid parameters: {0}")]
+    InvalidParams(String),
+    #[error("task not found: {0}")]
+    TaskNotFound(String),
+    #[error("task is in a terminal state: {0}")]
+    TaskTerminal(String),
+    #[error("only text parts are supported")]
+    UnsupportedPart,
+    #[error("value cannot be canonicalized (non-integral number)")]
+    Canonicalize,
+    #[error("Twin manifest problem: {0}")]
+    Manifest(#[from] TwinError),
+}
+
+// ── base64url (RFC 4648 §5), no padding ─────────────────────────────
+
+const B64URL_ALPHABET: &[u8; 64] =
+    b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+
+/// Base64url-encode without padding, as JWS requires.
+pub fn b64url_encode(data: &[u8]) -> String {
+    let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
+    for chunk in data.chunks(3) {
+        let b = [
+            chunk[0] as u32,
+            *chunk.get(1).unwrap_or(&0) as u32,
+            *chunk.get(2).unwrap_or(&0) as u32,
+        ];
+        let n = (b[0] << 16) | (b[1] << 8) | b[2];
+        out.push(B64URL_ALPHABET[(n >> 18) as usize & 63] as char);
+        out.push(B64URL_ALPHABET[(n >> 12) as usize & 63] as char);
+        if chunk.len() > 1 {
+            out.push(B64URL_ALPHABET[(n >> 6) as usize & 63] as char);
+        }
+        if chunk.len() > 2 {
+            out.push(B64URL_ALPHABET[n as usize & 63] as char);
+        }
+    }
+    out
+}
+
+fn b64url_value(c: u8) -> Result<u32, A2aError> {
+    match c {
+        b'A'..=b'Z' => Ok((c - b'A') as u32),
+        b'a'..=b'z' => Ok((c - b'a' + 26) as u32),
+        b'0'..=b'9' => Ok((c - b'0' + 52) as u32),
+        b'-' => Ok(62),
+        b'_' => Ok(63),
+        _ => Err(A2aError::BadProtectedHeader),
+    }
+}
+
+/// Base64url-decode, accepting the unpadded JWS form. `=` padding is
+/// rejected: JWS base64url has none, and accepting it would let two
+/// spellings of one value through.
+pub fn b64url_decode(s: &str) -> Result<Vec<u8>, A2aError> {
+    if s.bytes().any(|b| b == b'=') {
+        return Err(A2aError::BadProtectedHeader);
+    }
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len() * 3 / 4);
+    for chunk in bytes.chunks(4) {
+        let mut vals = [0u32; 4];
+        for (i, &c) in chunk.iter().enumerate() {
+            vals[i] = b64url_value(c)?;
+        }
+        let n = (vals[0] << 18) | (vals[1] << 12) | (vals[2] << 6) | vals[3];
+        out.push((n >> 16) as u8);
+        if chunk.len() > 2 {
+            out.push((n >> 8) as u8);
+        }
+        if chunk.len() > 3 {
+            out.push(n as u8);
+        }
+    }
+    // A trailing chunk of length 1 can never be valid base64url.
+    if bytes.len() % 4 == 1 {
+        return Err(A2aError::BadProtectedHeader);
+    }
+    Ok(out)
+}
+
+// ── JCS canonicalization (RFC 8785), prototype scope ───────────────
+
+/// Canonicalize a JSON value per RFC 8785 (JCS): object keys sorted,
+/// no whitespace. Exact for the values this prototype produces; see
+/// the module docs for the two documented limits (ASCII keys,
+/// no non-integral numbers).
+pub fn canonical_json(value: &serde_json::Value) -> Result<String, A2aError> {
+    let mut out = String::new();
+    write_canonical(value, &mut out)?;
+    Ok(out)
+}
+
+fn write_canonical(v: &serde_json::Value, out: &mut String) -> Result<(), A2aError> {
+    match v {
+        serde_json::Value::Null => out.push_str("null"),
+        serde_json::Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
+        serde_json::Value::Number(n) => out.push_str(&canonical_number(n)?),
+        serde_json::Value::String(s) => {
+            // serde_json escapes exactly the characters JCS escapes
+            // (", \, and control characters), and leaves the rest raw.
+            out.push_str(&serde_json::to_string(s).map_err(|_| A2aError::Canonicalize)?);
+        }
+        serde_json::Value::Array(items) => {
+            out.push('[');
+            for (i, item) in items.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                write_canonical(item, out)?;
+            }
+            out.push(']');
+        }
+        serde_json::Value::Object(map) => {
+            // serde_json::Map iterates in byte-lexicographic key order
+            // (BTreeMap); that equals RFC 8785's UTF-16 code-unit
+            // order for ASCII keys, which is all we emit.
+            out.push('{');
+            for (i, (k, val)) in map.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                out.push_str(&serde_json::to_string(k).map_err(|_| A2aError::Canonicalize)?);
+                out.push(':');
+                write_canonical(val, out)?;
+            }
+            out.push('}');
+        }
+    }
+    Ok(())
+}
+
+/// ES6 `Number::toString` for the numbers we can represent exactly:
+/// integers, and integral floats. Anything else is refused rather
+/// than approximated (see module docs).
+fn canonical_number(n: &serde_json::Number) -> Result<String, A2aError> {
+    if let Some(i) = n.as_i64() {
+        return Ok(i.to_string());
+    }
+    if let Some(u) = n.as_u64() {
+        return Ok(u.to_string());
+    }
+    let f = n.as_f64().ok_or(A2aError::Canonicalize)?;
+    if !f.is_finite() || f.fract() != 0.0 || f.abs() >= 1e21 {
+        return Err(A2aError::Canonicalize);
+    }
+    Ok(format!("{f:.0}"))
+}
+
+// ── RFC 3339 timestamps (no time crate in this workspace) ───────────
+
+fn now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// Format a Unix timestamp as RFC 3339 UTC (`2024-03-15T10:15:00Z`),
+/// the form A2A `TaskStatus.timestamp` uses.
+pub fn rfc3339_from_unix(secs: u64) -> String {
+    let days = (secs / 86_400) as i64;
+    let secs_of_day = secs % 86_400;
+    let (year, month, day) = civil_from_days(days);
+    let (hh, mm, ss) = (
+        secs_of_day / 3600,
+        (secs_of_day % 3600) / 60,
+        secs_of_day % 60,
+    );
+    format!("{year:04}-{month:02}-{day:02}T{hh:02}:{mm:02}:{ss:02}Z")
+}
+
+pub fn rfc3339_now() -> String {
+    rfc3339_from_unix(now_secs())
+}
+
+/// Days since the Unix epoch to (year, month, day). Howard Hinnant's
+/// civil-from-days algorithm; valid for the whole range we can meet.
+fn civil_from_days(z: i64) -> (i64, u32, u32) {
+    let z = z + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    (if m <= 2 { y + 1 } else { y }, m, d)
+}
+
+// ── Agent Card (A2A §4.4) ───────────────────────────────────────────
+
+/// One entry of `AgentCard.supportedInterfaces`: a protocol binding
+/// plus the endpoint that speaks it. The first entry is preferred.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentInterface {
+    pub url: String,
+    pub protocol_binding: String,
+    pub protocol_version: String,
+}
+
+/// `AgentCard.capabilities`: streaming, push notifications and the
+/// extended card are all unsupported here, so all three are `false`
+/// — stated explicitly, as the spec's own signing example does.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentCapabilities {
+    pub streaming: bool,
+    pub push_notifications: bool,
+    pub extended_agent_card: bool,
+}
+
+/// `AgentCard.skills[]`: one discrete capability the agent offers.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentSkill {
+    pub id: String,
+    pub name: String,
+    pub description: String,
+    pub tags: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub examples: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub input_modes: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub output_modes: Option<Vec<String>>,
+}
+
+/// `AgentCard` (A2A §4.4.1), unsigned form. The signature lives in
+/// [`SignedAgentCard`], not here, so the signed payload is exactly
+/// this struct serialized — the card without `signatures`, per
+/// spec §8.3.2.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentCard {
+    pub name: String,
+    pub description: String,
+    pub version: String,
+    pub supported_interfaces: Vec<AgentInterface>,
+    pub capabilities: AgentCapabilities,
+    pub default_input_modes: Vec<String>,
+    pub default_output_modes: Vec<String>,
+    pub skills: Vec<AgentSkill>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub provider: Option<AgentProvider>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub documentation_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub icon_url: Option<String>,
+}
+
+/// `AgentCard.provider`. Unused by this prototype (a personal Twin
+/// has no organisation); kept because the field is part of the spec.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentProvider {
+    pub organization: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+}
+
+/// `AgentCardSignature` (A2A §4.4.7): the JWS components. `protected`
+/// and `signature` are base64url; `header` (unprotected header) is
+/// not used here.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentCardSignature {
+    pub protected: String,
+    pub signature: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub header: Option<serde_json::Value>,
+}
+
+/// A signed Agent Card: the card plus its `signatures` array.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SignedAgentCard {
+    #[serde(flatten)]
+    pub card: AgentCard,
+    pub signatures: Vec<AgentCardSignature>,
+}
+
+impl AgentCard {
+    /// Derive a card from a signed Twin manifest. The manifest is
+    /// verified first: a card must never be built from a manifest
+    /// whose signature does not check out.
+    ///
+    /// What comes from the manifest: the agent name (the Twin
+    /// profile's display name) and the Twin id, which names the
+    /// iroh endpoint (`iroh://<twin-id-hex>`) and becomes the
+    /// signature `kid`. Everything else is fixed by what this
+    /// prototype actually implements: JSON-RPC 2.0 over iroh,
+    /// text in/out, one skill (`summarise`), no streaming, no push
+    /// notifications, no extended card.
+    pub fn from_manifest(manifest: &TwinManifest) -> Result<Self, TwinError> {
+        manifest.verify()?;
+        let twin_id = manifest.twin_id.0.clone();
+        Ok(Self {
+            name: manifest.profile.display_name.clone(),
+            description: "A personal AI assistant that runs on the owner's own devices. \
+                It answers and summarises locally, and only takes tasks from paired devices."
+                .to_string(),
+            version: A2A_CARD_VERSION.to_string(),
+            supported_interfaces: vec![AgentInterface {
+                // Not an HTTPS URL: there is no HTTPS server. This
+                // names the iroh endpoint that speaks JSON-RPC 2.0.
+                url: format!("iroh://{twin_id}"),
+                protocol_binding: "JSONRPC".to_string(),
+                protocol_version: A2A_PROTOCOL_VERSION.to_string(),
+            }],
+            capabilities: AgentCapabilities::default(),
+            default_input_modes: vec!["text/plain".to_string()],
+            default_output_modes: vec!["text/plain".to_string()],
+            skills: vec![AgentSkill {
+                id: A2A_SKILL_SUMMARISE.to_string(),
+                name: "Summarise text".to_string(),
+                description: "Summarise the supplied text locally on the Twin's own device. \
+                    The work never leaves the owner's devices."
+                    .to_string(),
+                tags: vec!["summarise".to_string(), "text".to_string()],
+                examples: Some(vec!["Summarise my meeting notes".to_string()]),
+                input_modes: Some(vec!["text/plain".to_string()]),
+                output_modes: Some(vec!["text/plain".to_string()]),
+            }],
+            provider: None,
+            documentation_url: None,
+            icon_url: None,
+        })
+    }
+
+    /// The card as JSON, without signatures — the JWS payload.
+    pub fn canonical_payload(&self) -> Result<String, A2aError> {
+        let value = serde_json::to_value(self).map_err(|_| A2aError::Canonicalize)?;
+        canonical_json(&value)
+    }
+}
+
+/// Sign an Agent Card with the Twin key, JWS-style (spec §8.3.2):
+/// canonicalize the card (no `signatures`), base64url it, build the
+/// protected header `{"alg":"EdDSA","typ":"JOSE","kid":<twin-id>}`,
+/// sign `ASCII(b64url(protected) || '.' || b64url(payload))` with
+/// the Twin's Ed25519 key, and attach the result as `signatures`.
+pub fn sign_agent_card(twin: &TwinIdentity, card: &AgentCard) -> Result<SignedAgentCard, A2aError> {
+    let payload = card.canonical_payload()?;
+    let protected_json = serde_json::json!({
+        "alg": "EdDSA",
+        "typ": "JOSE",
+        "kid": twin.twin_id().0,
+    });
+    let protected = b64url_encode(protected_json.to_string().as_bytes());
+    let signing_input = format!("{protected}.{}", b64url_encode(payload.as_bytes()));
+    let signature = b64url_encode(&twin.sign_bytes(signing_input.as_bytes()));
+    Ok(SignedAgentCard {
+        card: card.clone(),
+        signatures: vec![AgentCardSignature {
+            protected,
+            signature,
+            header: None,
+        }],
+    })
+}
+
+/// Verify a signed Agent Card (spec §8.3.3): at least one signature
+/// must check out against the canonical card payload. The `kid`
+/// must be a 32-byte hex key; when `expected_twin_id` is given it
+/// must equal the `kid` — that is how a caller binds the card to
+/// the iroh endpoint id it already authenticated. The card's first
+/// interface URL must also name that same Twin id, so a card cannot
+/// be re-pointed at a different endpoint than its key.
+///
+/// An unsigned card (no `signatures` member) cannot even be parsed
+/// as a `SignedAgentCard`; an empty `signatures` array fails here.
+pub fn verify_signed_card(
+    signed: &SignedAgentCard,
+    expected_twin_id: Option<&str>,
+) -> Result<(), A2aError> {
+    if signed.signatures.is_empty() {
+        return Err(A2aError::Unsigned);
+    }
+    let payload = signed.card.canonical_payload()?;
+    let payload_b64 = b64url_encode(payload.as_bytes());
+    let mut last_err = A2aError::BadSignature;
+    for sig in &signed.signatures {
+        match verify_one_signature(sig, &payload_b64, expected_twin_id) {
+            // The signature checked out; the card must also point at
+            // the endpoint its key names.
+            Ok(kid) => return verify_card_endpoint(&signed.card, &kid),
+            Err(e) => last_err = e,
+        }
+    }
+    Err(last_err)
+}
+
+fn verify_one_signature(
+    sig: &AgentCardSignature,
+    payload_b64: &str,
+    expected_twin_id: Option<&str>,
+) -> Result<String, A2aError> {
+    let protected_bytes = b64url_decode(&sig.protected)?;
+    let protected: serde_json::Value =
+        serde_json::from_slice(&protected_bytes).map_err(|e| A2aError::BadJson(e.to_string()))?;
+    if protected.get("alg").and_then(|a| a.as_str()) != Some("EdDSA") {
+        return Err(A2aError::WrongAlgorithm);
+    }
+    let kid = protected
+        .get("kid")
+        .and_then(|k| k.as_str())
+        .ok_or(A2aError::BadProtectedHeader)?
+        .to_string();
+    if let Some(expected) = expected_twin_id {
+        if kid != expected {
+            return Err(A2aError::KidMismatch);
+        }
+    }
+    let key_bytes = unhex(&kid).map_err(|_| A2aError::BadKey)?;
+    let public_key: [u8; 32] = key_bytes.try_into().map_err(|_| A2aError::BadKey)?;
+    let vk = VerifyingKey::from_bytes(&public_key).map_err(|_| A2aError::BadKey)?;
+    let sig_bytes = b64url_decode(&sig.signature)?;
+    let sig_array: [u8; 64] = sig_bytes.try_into().map_err(|_| A2aError::BadSignature)?;
+    let signature = Signature::from_bytes(&sig_array);
+    let signing_input = format!("{}.{}", sig.protected, payload_b64);
+    vk.verify(signing_input.as_bytes(), &signature)
+        .map_err(|_| A2aError::BadSignature)?;
+    Ok(kid)
+}
+
+/// Check the card's first interface URL names the signing Twin id.
+pub fn verify_card_endpoint(card: &AgentCard, twin_id: &str) -> Result<(), A2aError> {
+    match card.supported_interfaces.first() {
+        Some(iface) if iface.url == format!("iroh://{twin_id}") => Ok(()),
+        _ => Err(A2aError::EndpointMismatch),
+    }
+}
+
+// ── A2A data objects (A2A §4.1) ─────────────────────────────────────
+
+/// `TaskState`, ProtoJSON spelling (`TASK_STATE_*`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TaskState {
+    #[serde(rename = "TASK_STATE_SUBMITTED")]
+    Submitted,
+    #[serde(rename = "TASK_STATE_WORKING")]
+    Working,
+    #[serde(rename = "TASK_STATE_COMPLETED")]
+    Completed,
+    #[serde(rename = "TASK_STATE_FAILED")]
+    Failed,
+    #[serde(rename = "TASK_STATE_CANCELED")]
+    Canceled,
+    #[serde(rename = "TASK_STATE_REJECTED")]
+    Rejected,
+    #[serde(rename = "TASK_STATE_INPUT_REQUIRED")]
+    InputRequired,
+    #[serde(rename = "TASK_STATE_AUTH_REQUIRED")]
+    AuthRequired,
+}
+
+impl TaskState {
+    /// Terminal states (spec §4.1.3): the server MUST NOT accept
+    /// further messages for the task.
+    pub fn is_terminal(self) -> bool {
+        matches!(
+            self,
+            Self::Completed | Self::Failed | Self::Canceled | Self::Rejected
+        )
+    }
+}
+
+/// `Role`: `ROLE_USER` for client → server, `ROLE_AGENT` for the
+/// agent's own turns.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum A2aRole {
+    #[serde(rename = "ROLE_USER")]
+    User,
+    #[serde(rename = "ROLE_AGENT")]
+    Agent,
+}
+
+/// `Part`, v1.0 form: exactly one of `text`, `raw`, `url`, `data`.
+/// This prototype implements text only; a part carrying any other
+/// member is rejected by [`extract_text_parts`], not silently
+/// dropped.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum A2aPart {
+    Text(TextPart),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TextPart {
+    pub text: String,
+}
+
+impl A2aPart {
+    pub fn text(text: &str) -> Self {
+        A2aPart::Text(TextPart {
+            text: text.to_string(),
+        })
+    }
+}
+
+/// `Message`: one communication turn.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct A2aMessage {
+    pub message_id: String,
+    pub role: A2aRole,
+    pub parts: Vec<A2aPart>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub context_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub task_id: Option<String>,
+}
+
+impl A2aMessage {
+    pub fn user_text(message_id: &str, text: &str) -> Self {
+        Self {
+            message_id: message_id.to_string(),
+            role: A2aRole::User,
+            parts: vec![A2aPart::text(text)],
+            context_id: None,
+            task_id: None,
+        }
+    }
+
+    pub fn agent_text(message_id: &str, text: &str) -> Self {
+        Self {
+            message_id: message_id.to_string(),
+            role: A2aRole::Agent,
+            parts: vec![A2aPart::text(text)],
+            context_id: None,
+            task_id: None,
+        }
+    }
+
+    /// The text of this message's parts, joined. Only text parts
+    /// exist in this prototype, so this is the whole content.
+    pub fn text_content(&self) -> String {
+        self.parts
+            .iter()
+            .map(|p| match p {
+                A2aPart::Text(t) => t.text.as_str(),
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+}
+
+/// `TaskStatus`: the task's current state, an optional agent
+/// message, and an RFC 3339 timestamp.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TaskStatus {
+    pub state: TaskState,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub message: Option<A2aMessage>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub timestamp: Option<String>,
+}
+
+/// `Artifact`: one output the agent produced for the task.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct A2aArtifact {
+    pub artifact_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    pub parts: Vec<A2aPart>,
+}
+
+/// `Task`: the stateful unit of work.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct A2aTask {
+    pub id: String,
+    pub context_id: String,
+    pub status: TaskStatus,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub artifacts: Option<Vec<A2aArtifact>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub history: Option<Vec<A2aMessage>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub updated_at: Option<String>,
+}
+
+// ── JSON-RPC 2.0 envelope ───────────────────────────────────────────
+
+/// A JSON-RPC 2.0 request. `id` is kept as a raw value so string
+/// and numeric ids both round-trip.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct JsonRpcRequest {
+    pub jsonrpc: String,
+    pub id: serde_json::Value,
+    pub method: String,
+    #[serde(default)]
+    pub params: serde_json::Value,
+}
+
+/// A JSON-RPC 2.0 response: exactly one of `result` / `error`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct JsonRpcResponse {
+    pub jsonrpc: String,
+    pub id: serde_json::Value,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub result: Option<serde_json::Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<JsonRpcError>,
+}
+
+/// A JSON-RPC 2.0 error object.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JsonRpcError {
+    pub code: i64,
+    pub message: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub data: Option<serde_json::Value>,
+}
+
+/// Standard JSON-RPC 2.0 error codes.
+pub mod rpc_codes {
+    pub const PARSE_ERROR: i64 = -32700;
+    pub const INVALID_REQUEST: i64 = -32600;
+    pub const METHOD_NOT_FOUND: i64 = -32601;
+    pub const INVALID_PARAMS: i64 = -32602;
+    /// A2A `TaskNotFoundError` (§3.3.2).
+    pub const TASK_NOT_FOUND: i64 = -32001;
+}
+
+fn ok_response(id: serde_json::Value, result: serde_json::Value) -> String {
+    serde_json::to_string(&JsonRpcResponse {
+        jsonrpc: "2.0".to_string(),
+        id,
+        result: Some(result),
+        error: None,
+    })
+    .unwrap_or_else(|_| "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32603,\"message\":\"internal error\"}}".to_string())
+}
+
+fn err_response(id: serde_json::Value, code: i64, message: &str) -> String {
+    serde_json::to_string(&JsonRpcResponse {
+        jsonrpc: "2.0".to_string(),
+        id,
+        result: None,
+        error: Some(JsonRpcError {
+            code,
+            message: message.to_string(),
+            data: None,
+        }),
+    })
+    .unwrap_or_else(|_| "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32603,\"message\":\"internal error\"}}".to_string())
+}
+
+// ── Client helpers ──────────────────────────────────────────────────
+
+/// Build a `SendMessage` JSON-RPC 2.0 request carrying one user text
+/// message. `message_id` is client-generated and must be unique
+/// within the task.
+pub fn build_send_message_request(
+    request_id: &str,
+    message: &A2aMessage,
+) -> Result<String, A2aError> {
+    let request = JsonRpcRequest {
+        jsonrpc: "2.0".to_string(),
+        id: serde_json::Value::String(request_id.to_string()),
+        method: "SendMessage".to_string(),
+        params: serde_json::json!({ "message": message }),
+    };
+    serde_json::to_string(&request).map_err(|e| A2aError::BadJson(e.to_string()))
+}
+
+/// Parse a `SendMessage` response: either `{"task": {...}}` or an
+/// error. A direct `{"message": ...}` reply (allowed by the spec for
+/// simple interactions) is rejected here: this prototype always
+/// answers with a task, and a bare message would leave the caller
+/// with nothing to track.
+pub fn parse_send_message_response(response_json: &str) -> Result<A2aTask, A2aError> {
+    let response: JsonRpcResponse =
+        serde_json::from_str(response_json).map_err(|e| A2aError::BadJson(e.to_string()))?;
+    if let Some(err) = response.error {
+        return Err(A2aError::InvalidRequest(format!(
+            "remote error {}: {}",
+            err.code, err.message
+        )));
+    }
+    let result = response
+        .result
+        .ok_or_else(|| A2aError::InvalidRequest("response has neither result nor error".into()))?;
+    if result.get("message").is_some() {
+        return Err(A2aError::InvalidRequest(
+            "remote answered with a bare message, not a task".into(),
+        ));
+    }
+    let task_value = result
+        .get("task")
+        .ok_or_else(|| A2aError::InvalidRequest("response result has no task".into()))?;
+    serde_json::from_value(task_value.clone()).map_err(|e| A2aError::BadJson(e.to_string()))
+}
+
+// ── Server ──────────────────────────────────────────────────────────
+
+/// Pull the text out of a message's raw `parts` array. Every part
+/// must be an object with a string `text` member; a part carrying
+/// `raw`, `url` or `data` is rejected (file/data parts are not
+/// implemented), and an empty parts array is rejected.
+pub fn extract_text_parts(parts: &[serde_json::Value]) -> Result<String, A2aError> {
+    if parts.is_empty() {
+        return Err(A2aError::InvalidParams("message has no parts".to_string()));
+    }
+    let mut texts = Vec::new();
+    for part in parts {
+        let obj = part
+            .as_object()
+            .ok_or_else(|| A2aError::InvalidParams("part is not an object".to_string()))?;
+        if obj.contains_key("raw") || obj.contains_key("url") || obj.contains_key("data") {
+            return Err(A2aError::UnsupportedPart);
+        }
+        let text = obj
+            .get("text")
+            .and_then(|t| t.as_str())
+            .ok_or_else(|| A2aError::InvalidParams("part has no text member".to_string()))?;
+        texts.push(text.to_string());
+    }
+    Ok(texts.join("\n"))
+}
+
+/// The server side of one A2A exchange: a `SendMessage` request is
+/// run synchronously through `execute` and answered with a completed
+/// (or failed) `Task`; `GetTask` reads a task back. The transport
+/// is whatever carries the JSON-RPC frames — here, iroh frames —
+/// so this struct holds no sockets and no HTTP.
+///
+/// Task ids are `task-N`, context ids `ctx-N`, message ids `msg-N`:
+/// counters, not UUIDs, so a round-trip test is deterministic.
+/// That is a prototype simplification, not a protocol requirement.
+pub struct A2aServer {
+    tasks: HashMap<String, A2aTask>,
+    next_id: u64,
+}
+
+impl Default for A2aServer {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl A2aServer {
+    pub fn new() -> Self {
+        Self {
+            tasks: HashMap::new(),
+            next_id: 1,
+        }
+    }
+
+    fn fresh_id(&mut self, prefix: &str) -> String {
+        let id = format!("{prefix}-{}", self.next_id);
+        self.next_id += 1;
+        id
+    }
+
+    /// Handle one JSON-RPC 2.0 request frame and return the response
+    /// frame. Never panics and never returns an error: a malformed
+    /// request gets a JSON-RPC error response, as the spec requires.
+    pub fn handle_request(
+        &mut self,
+        request_json: &str,
+        execute: &dyn Fn(&str) -> Result<String, String>,
+    ) -> String {
+        let request: JsonRpcRequest = match serde_json::from_str(request_json) {
+            Ok(r) => r,
+            Err(e) => {
+                return err_response(
+                    serde_json::Value::Null,
+                    rpc_codes::PARSE_ERROR,
+                    &format!("not valid JSON: {e}"),
+                );
+            }
+        };
+        if request.jsonrpc != "2.0" {
+            return err_response(
+                request.id,
+                rpc_codes::INVALID_REQUEST,
+                "jsonrpc must be \"2.0\"",
+            );
+        }
+        match request.method.as_str() {
+            "SendMessage" => self.send_message(request.id, &request.params, execute),
+            "GetTask" => self.get_task(request.id, &request.params),
+            other => err_response(
+                request.id,
+                rpc_codes::METHOD_NOT_FOUND,
+                &format!("method {other} is not implemented by this prototype"),
+            ),
+        }
+    }
+
+    fn send_message(
+        &mut self,
+        id: serde_json::Value,
+        params: &serde_json::Value,
+        execute: &dyn Fn(&str) -> Result<String, String>,
+    ) -> String {
+        let message_value = match params.get("message") {
+            Some(m) => m,
+            None => {
+                return err_response(
+                    id,
+                    rpc_codes::INVALID_PARAMS,
+                    "SendMessage params have no message",
+                );
+            }
+        };
+        let role = message_value
+            .get("role")
+            .and_then(|r| r.as_str())
+            .unwrap_or("");
+        if role != "ROLE_USER" {
+            return err_response(
+                id,
+                rpc_codes::INVALID_PARAMS,
+                "SendMessage message role must be ROLE_USER",
+            );
+        }
+        let parts = match message_value.get("parts").and_then(|p| p.as_array()) {
+            Some(p) => p.clone(),
+            None => {
+                return err_response(
+                    id,
+                    rpc_codes::INVALID_PARAMS,
+                    "SendMessage message has no parts array",
+                );
+            }
+        };
+        let text = match extract_text_parts(&parts) {
+            Ok(t) => t,
+            Err(A2aError::UnsupportedPart) => {
+                return err_response(
+                    id,
+                    rpc_codes::INVALID_PARAMS,
+                    "only text parts are supported by this prototype",
+                );
+            }
+            Err(e) => {
+                return err_response(id, rpc_codes::INVALID_PARAMS, &e.to_string());
+            }
+        };
+        let message_id = message_value
+            .get("messageId")
+            .and_then(|m| m.as_str())
+            .unwrap_or("")
+            .to_string();
+        if message_id.is_empty() {
+            return err_response(id, rpc_codes::INVALID_PARAMS, "message has no messageId");
+        }
+        // Reuse an existing task only while it is not terminal.
+        let task_id = message_value
+            .get("taskId")
+            .and_then(|t| t.as_str())
+            .map(String::from)
+            .unwrap_or_else(|| self.fresh_id("task"));
+        if let Some(existing) = self.tasks.get(&task_id) {
+            if existing.status.state.is_terminal() {
+                return err_response(
+                    id,
+                    rpc_codes::INVALID_PARAMS,
+                    &format!(
+                        "task {task_id} is in terminal state {:?}",
+                        existing.status.state
+                    ),
+                );
+            }
+        }
+        let context_id = message_value
+            .get("contextId")
+            .and_then(|c| c.as_str())
+            .map(String::from)
+            .unwrap_or_else(|| self.fresh_id("ctx"));
+        let mut user_message = A2aMessage::user_text(&message_id, &text);
+        user_message.context_id = Some(context_id.clone());
+        user_message.task_id = Some(task_id.clone());
+
+        let now = rfc3339_now();
+        let (state, artifacts, agent_message) = match execute(&text) {
+            Ok(output) => {
+                let artifact_id = self.fresh_id("artifact");
+                let artifact = A2aArtifact {
+                    artifact_id,
+                    name: Some("reply".to_string()),
+                    description: None,
+                    parts: vec![A2aPart::text(&output)],
+                };
+                let agent = A2aMessage::agent_text(&self.fresh_id("msg"), &output);
+                (TaskState::Completed, Some(vec![artifact]), Some(agent))
+            }
+            Err(e) => {
+                let agent = A2aMessage::agent_text(
+                    &self.fresh_id("msg"),
+                    &format!("I could not run that task: {e}"),
+                );
+                (TaskState::Failed, None, Some(agent))
+            }
+        };
+        let mut history = vec![user_message.clone()];
+        if let Some(agent) = &agent_message {
+            let mut agent = agent.clone();
+            agent.context_id = Some(context_id.clone());
+            agent.task_id = Some(task_id.clone());
+            history.push(agent);
+        }
+        let task = A2aTask {
+            id: task_id.clone(),
+            context_id: context_id.clone(),
+            status: TaskStatus {
+                state,
+                message: agent_message,
+                timestamp: Some(now.clone()),
+            },
+            artifacts,
+            history: Some(history),
+            updated_at: Some(now),
+        };
+        self.tasks.insert(task_id, task.clone());
+        ok_response(id, serde_json::json!({ "task": task }))
+    }
+
+    fn get_task(&self, id: serde_json::Value, params: &serde_json::Value) -> String {
+        let task_id = match params.get("id").and_then(|t| t.as_str()) {
+            Some(t) => t,
+            None => {
+                return err_response(id, rpc_codes::INVALID_PARAMS, "GetTask params have no id");
+            }
+        };
+        match self.tasks.get(task_id) {
+            Some(task) => {
+                let mut task = task.clone();
+                if let Some(history_length) = params.get("historyLength").and_then(|h| h.as_u64()) {
+                    if let Some(history) = &mut task.history {
+                        let keep = history_length as usize;
+                        if history.len() > keep {
+                            let skip = history.len() - keep;
+                            *history = history[skip..].to_vec();
+                        }
+                    }
+                }
+                ok_response(id, serde_json::json!(task))
+            }
+            None => err_response(
+                id,
+                rpc_codes::TASK_NOT_FOUND,
+                &format!("no task with id {task_id}"),
+            ),
+        }
+    }
+
+    /// Read-only view of the tasks this server has run, for tests.
+    pub fn task(&self, id: &str) -> Option<&A2aTask> {
+        self.tasks.get(id)
+    }
+}
+
+// ── Left out, deliberately ──────────────────────────────────────────
+//
+// - `SendStreamingMessage` / `message/stream` (SSE): the iroh
+//   channel carries discrete frames, not an SSE stream, and this
+//   prototype runs tasks synchronously. A streaming form would need
+//   a frame-per-event mapping that has not been designed.
+// - Push notifications: they need a client webhook URL, which a
+//   local-only Twin has no use for.
+// - File (`raw` / `url`) and structured-data (`data`) parts: the
+//   local backend only consumes and produces text.
+// - `ListTasks`, `CancelTask`, `SubscribeToTask`, extended Agent
+//   Cards, `securitySchemes`: not needed for one task exchange
+//   between two paired devices, and each would be untested surface.
+// - `Task.timeline` (v1.1): `history` is still populated through
+//   the 1.x line, and this prototype targets 1.0.
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::context::TwinContext;
+    use crate::identity::TwinIdentity;
+    use crate::manifest::{PairedDevice, TwinProfile};
+    use acm_core::{DeviceId, TrustLevel};
+
+    fn sample_manifest() -> (TwinIdentity, TwinManifest) {
+        let twin = TwinIdentity::generate();
+        let manifest = twin
+            .sign_manifest(
+                TwinProfile::new("Alex"),
+                TwinContext::new(),
+                vec![PairedDevice::new(
+                    DeviceId("laptop-1".into()),
+                    TrustLevel::Paired,
+                    "laptop",
+                )],
+            )
+            .unwrap();
+        (twin, manifest)
+    }
+
+    fn sample_card() -> (TwinIdentity, AgentCard) {
+        let (twin, manifest) = sample_manifest();
+        let card = AgentCard::from_manifest(&manifest).unwrap();
+        (twin, card)
+    }
+
+    #[test]
+    fn card_derives_from_manifest() {
+        let (twin, manifest) = sample_manifest();
+        let card = AgentCard::from_manifest(&manifest).unwrap();
+        assert_eq!(card.name, "Alex");
+        assert_eq!(card.version, A2A_CARD_VERSION);
+        assert_eq!(card.supported_interfaces.len(), 1);
+        let iface = &card.supported_interfaces[0];
+        assert_eq!(iface.url, format!("iroh://{}", twin.twin_id().0));
+        assert_eq!(iface.protocol_binding, "JSONRPC");
+        assert_eq!(iface.protocol_version, "1.0");
+        assert_eq!(card.default_input_modes, vec!["text/plain"]);
+        assert_eq!(card.default_output_modes, vec!["text/plain"]);
+        assert!(!card.capabilities.streaming);
+        assert!(!card.capabilities.push_notifications);
+        assert!(!card.capabilities.extended_agent_card);
+        assert_eq!(card.skills.len(), 1);
+        assert_eq!(card.skills[0].id, "summarise");
+    }
+
+    #[test]
+    fn card_from_tampered_manifest_fails() {
+        let (_, mut manifest) = sample_manifest();
+        manifest.profile.display_name = "Mallory".to_string();
+        assert!(AgentCard::from_manifest(&manifest).is_err());
+    }
+
+    #[test]
+    fn card_signing_and_verification_roundtrip() {
+        let (twin, card) = sample_card();
+        let signed = sign_agent_card(&twin, &card).unwrap();
+        assert_eq!(signed.signatures.len(), 1);
+        let protected: serde_json::Value =
+            serde_json::from_slice(&b64url_decode(&signed.signatures[0].protected).unwrap())
+                .unwrap();
+        assert_eq!(protected["alg"], "EdDSA");
+        assert_eq!(protected["typ"], "JOSE");
+        assert_eq!(protected["kid"], twin.twin_id().0);
+        assert!(verify_signed_card(&signed, Some(&twin.twin_id().0)).is_ok());
+        // No expected id: the key in the kid still has to check out.
+        assert!(verify_signed_card(&signed, None).is_ok());
+    }
+
+    #[test]
+    fn card_json_uses_spec_field_names() {
+        let (twin, card) = sample_card();
+        let signed = sign_agent_card(&twin, &card).unwrap();
+        let json = serde_json::to_string(&signed).unwrap();
+        for field in [
+            "\"supportedInterfaces\"",
+            "\"protocolBinding\"",
+            "\"protocolVersion\"",
+            "\"defaultInputModes\"",
+            "\"defaultOutputModes\"",
+            "\"capabilities\"",
+            "\"signatures\"",
+            "\"protected\"",
+            "\"signature\"",
+        ] {
+            assert!(json.contains(field), "card JSON missing {field}");
+        }
+        // A signed card parses back and still verifies.
+        let back: SignedAgentCard = serde_json::from_str(&json).unwrap();
+        assert!(verify_signed_card(&back, Some(&twin.twin_id().0)).is_ok());
+    }
+
+    #[test]
+    fn tampered_card_rejected() {
+        let (twin, card) = sample_card();
+        let mut signed = sign_agent_card(&twin, &card).unwrap();
+        signed.card.description = "A totally different agent".to_string();
+        assert_eq!(
+            verify_signed_card(&signed, Some(&twin.twin_id().0)),
+            Err(A2aError::BadSignature)
+        );
+        // Tampering with the signature bytes is also rejected.
+        let mut signed = sign_agent_card(&twin, &card).unwrap();
+        let mut sig = signed.signatures[0].signature.clone();
+        sig.push('A');
+        signed.signatures[0].signature = sig;
+        assert!(verify_signed_card(&signed, Some(&twin.twin_id().0)).is_err());
+    }
+
+    #[test]
+    fn wrong_key_card_rejected() {
+        let (twin, card) = sample_card();
+        let signed = sign_agent_card(&twin, &card).unwrap();
+        let other = TwinIdentity::generate();
+        assert_ne!(other.twin_id(), twin.twin_id());
+        // The caller expected the other Twin's card.
+        assert_eq!(
+            verify_signed_card(&signed, Some(&other.twin_id().0)),
+            Err(A2aError::KidMismatch)
+        );
+        // And a card signed by the other Twin does not verify as this one.
+        let other_card = AgentCard::from_manifest(
+            &other
+                .sign_manifest(TwinProfile::new("Alex"), TwinContext::new(), vec![])
+                .unwrap(),
+        )
+        .unwrap();
+        let other_signed = sign_agent_card(&other, &other_card).unwrap();
+        assert_eq!(
+            verify_signed_card(&other_signed, Some(&twin.twin_id().0)),
+            Err(A2aError::KidMismatch)
+        );
+    }
+
+    #[test]
+    fn unsigned_card_rejected() {
+        let (twin, card) = sample_card();
+        // No signatures member at all: not a signed card.
+        let unsigned_json = serde_json::to_string(&card).unwrap();
+        assert!(serde_json::from_str::<SignedAgentCard>(&unsigned_json).is_err());
+        // An empty signatures array: parses, but verification refuses it.
+        let signed = SignedAgentCard {
+            card,
+            signatures: vec![],
+        };
+        assert_eq!(
+            verify_signed_card(&signed, Some(&twin.twin_id().0)),
+            Err(A2aError::Unsigned)
+        );
+    }
+
+    #[test]
+    fn endpoint_must_match_signing_twin() {
+        let (twin, mut card) = sample_card();
+        card.supported_interfaces[0].url =
+            "iroh://0000000000000000000000000000000000000000000000000000000000000000".to_string();
+        assert_eq!(
+            verify_card_endpoint(&card, &twin.twin_id().0),
+            Err(A2aError::EndpointMismatch)
+        );
+        // A card whose URL names its own Twin verifies.
+        let (twin, card) = sample_card();
+        assert!(verify_card_endpoint(&card, &twin.twin_id().0).is_ok());
+        // A signed card whose URL names a different Twin fails
+        // verification at the endpoint check — even though the
+        // signature itself is valid, because it was signed after
+        // the URL was re-pointed. (Re-pointing after signing fails
+        // earlier, at the signature, as the tamper test shows.)
+        let (twin, mut card) = sample_card();
+        let other = TwinIdentity::generate();
+        card.supported_interfaces[0].url = format!("iroh://{}", other.twin_id().0);
+        let signed = sign_agent_card(&twin, &card).unwrap();
+        assert_eq!(
+            verify_signed_card(&signed, Some(&twin.twin_id().0)),
+            Err(A2aError::EndpointMismatch)
+        );
+    }
+
+    #[test]
+    fn base64url_roundtrip() {
+        for bytes in [&[][..], &[0u8][..], b"hello", &[0xff, 0xfe, 0x00, 0x80]] {
+            let encoded = b64url_encode(bytes);
+            assert!(!encoded.contains(['=', '+', '/']));
+            assert_eq!(b64url_decode(&encoded).unwrap(), bytes);
+        }
+        assert!(b64url_decode("A").is_err());
+        assert!(b64url_decode("AB=C").is_err());
+        assert!(b64url_decode("!!!").is_err());
+    }
+
+    #[test]
+    fn canonical_json_sorts_keys_and_drops_whitespace() {
+        let value = serde_json::json!({"b": 1, "a": {"d": true, "c": [3, 2, "x"]}});
+        assert_eq!(
+            canonical_json(&value).unwrap(),
+            r#"{"a":{"c":[3,2,"x"],"d":true},"b":1}"#
+        );
+        // Non-integral numbers are refused, not approximated.
+        assert_eq!(
+            canonical_json(&serde_json::json!(1.5)),
+            Err(A2aError::Canonicalize)
+        );
+        assert_eq!(canonical_json(&serde_json::json!(2.0)).unwrap(), "2");
+    }
+
+    #[test]
+    fn rfc3339_format() {
+        assert_eq!(rfc3339_from_unix(0), "1970-01-01T00:00:00Z");
+        assert_eq!(rfc3339_from_unix(1_711_000_000), "2024-03-21T05:46:40Z");
+        let now = rfc3339_now();
+        assert!(now.len() == 20 && now.ends_with('Z') && now.contains('T'));
+    }
+
+    fn echo_execute(prompt: &str) -> Result<String, String> {
+        Ok(format!("echo: {prompt}"))
+    }
+
+    #[test]
+    fn task_roundtrip_in_process() {
+        let mut server = A2aServer::new();
+        let mut message = A2aMessage::user_text("msg-1", "summarise my notes");
+        message.context_id = Some("ctx-9".to_string());
+        let request = build_send_message_request("req-1", &message).unwrap();
+        let request_value: serde_json::Value = serde_json::from_str(&request).unwrap();
+        assert_eq!(request_value["jsonrpc"], "2.0");
+        assert_eq!(request_value["method"], "SendMessage");
+        assert_eq!(request_value["params"]["message"]["role"], "ROLE_USER");
+        assert_eq!(
+            request_value["params"]["message"]["parts"][0]["text"],
+            "summarise my notes"
+        );
+
+        let response = server.handle_request(&request, &echo_execute);
+        let task = parse_send_message_response(&response).unwrap();
+        assert_eq!(task.status.state, TaskState::Completed);
+        assert_eq!(task.context_id, "ctx-9");
+        assert_eq!(task.history.as_ref().unwrap().len(), 2);
+        assert_eq!(
+            task.history.as_ref().unwrap()[0].text_content(),
+            "summarise my notes"
+        );
+        let artifacts = task.artifacts.unwrap();
+        assert_eq!(artifacts.len(), 1);
+        assert_eq!(artifacts[0].name.as_deref(), Some("reply"));
+        assert_eq!(
+            artifacts[0].parts[0],
+            A2aPart::text("echo: summarise my notes")
+        );
+        assert!(task.status.timestamp.is_some());
+        assert!(task.updated_at.is_some());
+
+        // The same task reads back over GetTask.
+        let get = serde_json::json!({
+            "jsonrpc": "2.0", "id": "req-2", "method": "GetTask",
+            "params": {"id": task.id}
+        })
+        .to_string();
+        let get_response = server.handle_request(&get, &echo_execute);
+        let get_parsed: JsonRpcResponse = serde_json::from_str(&get_response).unwrap();
+        assert!(get_parsed.error.is_none());
+        assert_eq!(get_parsed.result.unwrap()["id"], task.id);
+    }
+
+    #[test]
+    fn executor_failure_gives_failed_task() {
+        let mut server = A2aServer::new();
+        let message = A2aMessage::user_text("msg-1", "do the impossible");
+        let request = build_send_message_request("req-1", &message).unwrap();
+        let failing =
+            |_: &str| -> Result<String, String> { Err("no route to a paired device".to_string()) };
+        let response = server.handle_request(&request, &failing);
+        let task = parse_send_message_response(&response).unwrap();
+        assert_eq!(task.status.state, TaskState::Failed);
+        let status_message = task.status.message.unwrap();
+        assert_eq!(status_message.role, A2aRole::Agent);
+        assert!(status_message.text_content().contains("no route"));
+        assert!(task.artifacts.is_none());
+    }
+
+    #[test]
+    fn get_task_unknown_id_is_task_not_found() {
+        let mut server = A2aServer::new();
+        let get = serde_json::json!({
+            "jsonrpc": "2.0", "id": "req-1", "method": "GetTask",
+            "params": {"id": "task-999"}
+        })
+        .to_string();
+        let response: JsonRpcResponse =
+            serde_json::from_str(&server.handle_request(&get, &echo_execute)).unwrap();
+        let error = response.error.unwrap();
+        assert_eq!(error.code, rpc_codes::TASK_NOT_FOUND);
+        assert!(response.result.is_none());
+    }
+
+    #[test]
+    fn unknown_method_and_bad_json_are_rpc_errors() {
+        let mut server = A2aServer::new();
+        let unknown = serde_json::json!({
+            "jsonrpc": "2.0", "id": 7, "method": "SendStreamingMessage",
+            "params": {}
+        })
+        .to_string();
+        let response: JsonRpcResponse =
+            serde_json::from_str(&server.handle_request(&unknown, &echo_execute)).unwrap();
+        assert_eq!(response.error.unwrap().code, rpc_codes::METHOD_NOT_FOUND);
+        assert_eq!(response.id, serde_json::json!(7));
+
+        let bad = server.handle_request("{not json", &echo_execute);
+        let response: JsonRpcResponse = serde_json::from_str(&bad).unwrap();
+        assert_eq!(response.error.unwrap().code, rpc_codes::PARSE_ERROR);
+    }
+
+    #[test]
+    fn non_text_part_rejected() {
+        let mut server = A2aServer::new();
+        let request = serde_json::json!({
+            "jsonrpc": "2.0", "id": "req-1", "method": "SendMessage",
+            "params": {"message": {
+                "messageId": "msg-1", "role": "ROLE_USER",
+                "parts": [{"raw": "aGVsbG8=", "filename": "f.bin", "mediaType": "application/octet-stream"}]
+            }}
+        })
+        .to_string();
+        let response: JsonRpcResponse =
+            serde_json::from_str(&server.handle_request(&request, &echo_execute)).unwrap();
+        assert_eq!(response.error.unwrap().code, rpc_codes::INVALID_PARAMS);
+    }
+
+    #[test]
+    fn agent_role_message_rejected() {
+        let mut server = A2aServer::new();
+        let message = A2aMessage::agent_text("msg-1", "I am the agent");
+        let request = build_send_message_request("req-1", &message).unwrap();
+        let response: JsonRpcResponse =
+            serde_json::from_str(&server.handle_request(&request, &echo_execute)).unwrap();
+        assert_eq!(response.error.unwrap().code, rpc_codes::INVALID_PARAMS);
+    }
+
+    #[test]
+    fn message_to_terminal_task_rejected() {
+        let mut server = A2aServer::new();
+        let first = A2aMessage::user_text("msg-1", "hello");
+        let response = server.handle_request(
+            &build_send_message_request("req-1", &first).unwrap(),
+            &echo_execute,
+        );
+        let task = parse_send_message_response(&response).unwrap();
+        assert_eq!(task.status.state, TaskState::Completed);
+
+        let mut follow_up = A2aMessage::user_text("msg-2", "and again");
+        follow_up.task_id = Some(task.id.clone());
+        let response: JsonRpcResponse = serde_json::from_str(&server.handle_request(
+            &build_send_message_request("req-2", &follow_up).unwrap(),
+            &echo_execute,
+        ))
+        .unwrap();
+        assert_eq!(response.error.unwrap().code, rpc_codes::INVALID_PARAMS);
+    }
+
+    #[test]
+    fn extract_text_parts_joins_text_and_rejects_empty() {
+        let parts = vec![
+            serde_json::json!({"text": "one"}),
+            serde_json::json!({"text": "two"}),
+        ];
+        assert_eq!(extract_text_parts(&parts).unwrap(), "one\ntwo");
+        assert!(extract_text_parts(&[]).is_err());
+        assert_eq!(
+            extract_text_parts(&[serde_json::json!({"data": {"a": 1}})]),
+            Err(A2aError::UnsupportedPart)
+        );
+    }
 }
 ```
 
@@ -8396,6 +14152,7 @@ mod tests {
 //! - A signature proves possession of a key, not trust. Trust comes from
 //!   pairing, which is Phase 1 work.
 
+pub mod a2a;
 pub mod attestation;
 pub mod context;
 pub mod export;
@@ -8406,6 +14163,12 @@ pub mod memory;
 pub mod revocation;
 pub mod sync;
 
+pub use a2a::{
+    build_send_message_request, parse_send_message_response, sign_agent_card, verify_card_endpoint,
+    verify_signed_card, A2aArtifact, A2aError, A2aMessage, A2aPart, A2aRole, A2aServer, A2aTask,
+    AgentCapabilities, AgentCard, AgentCardSignature, AgentInterface, AgentSkill, JsonRpcError,
+    JsonRpcRequest, JsonRpcResponse, SignedAgentCard, TaskState, TaskStatus, TextPart,
+};
 pub use context::{ContextEntry, TwinContext};
 pub use export::{EncryptedTwinExport, ExportError};
 pub use identity::{TwinError, TwinId, TwinIdentity};
@@ -8416,6 +14179,7 @@ pub use memory::{JournalRecord, MemoryError, MergeReport, SignedMemoryEntry, Twi
 ## `acm-twin/src/manifest.rs`
 
 ```rust
+use acm_core::capability::GpuInfo;
 use acm_core::{DeviceId, TrustLevel};
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use serde::{Deserialize, Serialize};
@@ -8433,12 +14197,23 @@ fn now_secs() -> u64 {
 
 /// A device your Twin has paired with. Trust is granted by the Twin
 /// signing this list, not by the device claiming it.
+///
+/// The GPU claim rides here, inside the signed manifest, for the
+/// same reason: a device's GPU is only believed once the Twin has
+/// signed this record. The claim is covered by the manifest
+/// signature, so changing it after signing breaks verification.
+/// A GPU claim is a self-report, not a hardware fact — nothing
+/// here probes a GPU — and routing treats it as a hint.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PairedDevice {
     pub device_id: DeviceId,
     pub trust: TrustLevel,
     pub label: String,
     pub paired_at: u64,
+    /// The GPU this device claims, if any. `None` means no GPU
+    /// claimed (or no GPU). Only counts if this manifest verifies
+    /// — see [`TwinManifest::verified_gpu_claims`].
+    pub gpu: Option<GpuInfo>,
 }
 
 impl PairedDevice {
@@ -8448,7 +14223,15 @@ impl PairedDevice {
             trust,
             label: label.to_string(),
             paired_at: now_secs(),
+            gpu: None,
         }
+    }
+
+    /// Attach the GPU this device claims. The claim only becomes
+    /// usable once the manifest carrying it is signed and verifies.
+    pub fn with_gpu(mut self, gpu: GpuInfo) -> Self {
+        self.gpu = Some(gpu);
+        self
     }
 }
 
@@ -8611,6 +14394,41 @@ impl TwinManifest {
             .iter()
             .any(|d| &d.device_id == device_id && d.trust != TrustLevel::Untrusted)
     }
+
+    /// The GPU claims in this manifest, as (device, GPU) pairs —
+    /// but only if this manifest itself verifies. A tampered
+    /// manifest yields no claims at all: an unsigned capability
+    /// claim is ignored, never routed on.
+    ///
+    /// Only paired devices are listed: the home mesh shares work
+    /// between devices the Twin trusts. Invalid claims (for
+    /// example zero megabytes of GPU memory) are dropped too.
+    /// This is the list to hand to `acm_core::route_task_for_workload`
+    /// as its `gpu_claims`.
+    pub fn verified_gpu_claims(&self) -> Vec<(DeviceId, GpuInfo)> {
+        if self.verify().is_err() {
+            return Vec::new();
+        }
+        self.devices
+            .iter()
+            .filter(|d| d.trust != TrustLevel::Untrusted)
+            .filter_map(|d| {
+                d.gpu
+                    .clone()
+                    .filter(|g| g.is_valid())
+                    .map(|g| (d.device_id.clone(), g))
+            })
+            .collect()
+    }
+
+    /// The verified GPU claim for one device, if this manifest
+    /// verifies and the device is a paired device claiming a GPU.
+    pub fn verified_gpu_for(&self, device_id: &DeviceId) -> Option<GpuInfo> {
+        self.verified_gpu_claims()
+            .into_iter()
+            .find(|(id, _)| id == device_id)
+            .map(|(_, gpu)| gpu)
+    }
 }
 
 /// A portable Twin export, for migration to a new device.
@@ -8719,6 +14537,75 @@ mod tests {
         // No valid main signature on a recovery-only manifest.
         assert_eq!(reissued.verify(), Err(TwinError::BadSignature));
     }
+
+    #[test]
+    fn gpu_claim_rides_in_signed_manifest() {
+        use acm_core::capability::GpuInfo;
+        let twin = TwinIdentity::generate();
+        let devices =
+            vec![
+                PairedDevice::new(DeviceId("gpu-box".into()), TrustLevel::Paired, "gpu box")
+                    .with_gpu(GpuInfo::new(Some("Test GPU".into()), Some(8192))),
+            ];
+        let manifest = twin
+            .sign_manifest(TwinProfile::new("Alex"), sample_context(), devices)
+            .unwrap();
+        assert!(manifest.verify().is_ok());
+        assert_eq!(
+            manifest.verified_gpu_for(&DeviceId("gpu-box".into())),
+            Some(GpuInfo::new(Some("Test GPU".into()), Some(8192)))
+        );
+        // A device with no claim has none.
+        assert_eq!(
+            manifest.verified_gpu_for(&DeviceId("no-such-device".into())),
+            None
+        );
+    }
+
+    #[test]
+    fn tampered_gpu_claim_yields_no_verified_claims() {
+        use acm_core::capability::GpuInfo;
+        let twin = TwinIdentity::generate();
+        let devices =
+            vec![
+                PairedDevice::new(DeviceId("gpu-box".into()), TrustLevel::Paired, "gpu box")
+                    .with_gpu(GpuInfo::new(Some("Test GPU".into()), Some(8192))),
+            ];
+        let mut manifest = twin
+            .sign_manifest(TwinProfile::new("Alex"), sample_context(), devices)
+            .unwrap();
+        assert_eq!(manifest.verified_gpu_claims().len(), 1);
+        // Upgrade the claimed GPU after signing: the signature
+        // breaks, so the claim is ignored entirely.
+        manifest.devices[0].gpu = Some(GpuInfo::new(Some("Bigger GPU".into()), Some(24576)));
+        assert_eq!(manifest.verify(), Err(TwinError::BadSignature));
+        assert!(manifest.verified_gpu_claims().is_empty());
+        assert_eq!(manifest.verified_gpu_for(&DeviceId("gpu-box".into())), None);
+    }
+
+    #[test]
+    fn invalid_gpu_claim_and_untrusted_device_are_not_listed() {
+        use acm_core::capability::GpuInfo;
+        let twin = TwinIdentity::generate();
+        let devices = vec![
+            PairedDevice::new(DeviceId("zero-gpu".into()), TrustLevel::Paired, "zero")
+                .with_gpu(GpuInfo::new(None, Some(0))),
+            PairedDevice::new(
+                DeviceId("stranger".into()),
+                TrustLevel::Untrusted,
+                "stranger",
+            )
+            .with_gpu(GpuInfo::new(None, Some(8192))),
+            PairedDevice::new(DeviceId("plain".into()), TrustLevel::Paired, "plain"),
+        ];
+        let manifest = twin
+            .sign_manifest(TwinProfile::new("Alex"), sample_context(), devices)
+            .unwrap();
+        assert!(manifest.verify().is_ok());
+        // Zero megabytes is not a GPU; untrusted devices are not
+        // part of the home mesh; a device with no claim has none.
+        assert!(manifest.verified_gpu_claims().is_empty());
+    }
 }
 ```
 
@@ -8761,6 +14648,20 @@ mod tests {
 //! the same key at the same version will disagree until a human
 //! resolves the conflict, and this module says so instead of
 //! pretending otherwise.
+//!
+//! Memory locality: every entry is tagged with where its
+//! embeddings/computation live — [`MemoryLocality::OnDevice`]
+//! (pinned to the device that wrote it) or
+//! [`MemoryLocality::Mesh`] (lives on the mesh and may travel).
+//! The tag is store-side policy metadata, not part of the signed
+//! entry: `SignedMemoryEntry` is also constructed by revocation
+//! code, so its shape cannot grow here. What IS signed and
+//! enforced is the `private` flag. The outbound gate —
+//! [`TwinMemoryStore::outbound_entries`] — is the code path that
+//! decides what leaves a device: OnDevice entries never leave,
+//! and private entries never go to an untrusted peer. A tag can
+//! only pin or unpin a public entry; it can never leak a private
+//! one, because the private rule does not depend on the tag.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -8772,6 +14673,33 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::identity::{TwinId, TwinIdentity};
+
+/// Where a memory entry's embeddings/computation live.
+///
+/// - [`MemoryLocality::OnDevice`]: pinned to the device that wrote
+///   it. The entry never leaves that device — see
+///   [`TwinMemoryStore::outbound_entries`].
+/// - [`MemoryLocality::Mesh`]: lives on the mesh. The entry may
+///   travel to another device, subject to the private rule: a
+///   private entry never goes to an untrusted peer.
+///
+/// The tag is local policy, not a security boundary — the security
+/// boundary is the signed `private` flag on the entry. A flipped
+/// tag can at worst send a public entry that was meant to stay
+/// put; it cannot leak a private entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MemoryLocality {
+    OnDevice,
+    Mesh,
+}
+
+impl Default for MemoryLocality {
+    /// The safe default: a fresh local write stays here.
+    fn default() -> Self {
+        Self::OnDevice
+    }
+}
 
 /// Errors from Twin Memory.
 #[derive(Debug, Error, PartialEq, Eq)]
@@ -8874,7 +14802,9 @@ pub struct MergeReport {
     pub rejected: Vec<String>,
 }
 
-/// The on-disk format. Version 1.
+/// The on-disk format. Version 1. `localities` is new: files
+/// written before it existed load with every entry defaulting to
+/// [`MemoryLocality::OnDevice`] — the safe direction.
 #[derive(Debug, Serialize, Deserialize)]
 struct PersistedMemoryStore {
     version: u32,
@@ -8882,6 +14812,8 @@ struct PersistedMemoryStore {
     verifying_key_bytes: Vec<u8>,
     entries: Vec<SignedMemoryEntry>,
     journal: Vec<JournalRecord>,
+    #[serde(default)]
+    localities: BTreeMap<String, MemoryLocality>,
 }
 
 /// A versioned memory store for one Twin.
@@ -8898,6 +14830,9 @@ pub struct TwinMemoryStore {
     entries: BTreeMap<String, SignedMemoryEntry>,
     journal: Vec<JournalRecord>,
     next_seq: u64,
+    /// Where each entry's embeddings/computation live. Entries
+    /// with no tag here default to [`MemoryLocality::OnDevice`].
+    localities: BTreeMap<String, MemoryLocality>,
 }
 
 impl TwinMemoryStore {
@@ -8909,6 +14844,7 @@ impl TwinMemoryStore {
             entries: BTreeMap::new(),
             journal: Vec::new(),
             next_seq: 1,
+            localities: BTreeMap::new(),
         }
     }
 
@@ -8942,10 +14878,53 @@ impl TwinMemoryStore {
         VerifyingKey::from_bytes(&self.verifying_key_bytes).map_err(|_| MemoryError::BadSignature)
     }
 
+    /// Where this entry's embeddings/computation live. Entries
+    /// with no tag default to [`MemoryLocality::OnDevice`].
+    pub fn locality_of(&self, key: &str) -> MemoryLocality {
+        self.localities.get(key).copied().unwrap_or_default()
+    }
+
+    /// The outbound gate: the code path that decides whether one
+    /// entry may leave this device for a peer of the given trust.
+    /// - An [`MemoryLocality::OnDevice`] entry never leaves: its
+    ///   embeddings/computation are pinned to this device.
+    /// - A private entry never goes to an untrusted peer.
+    /// - Anything else may leave.
+    ///
+    /// A future sync transport must build what it sends with
+    /// [`TwinMemoryStore::outbound_entries`], not by reading
+    /// `entries()` directly — reading the map bypasses this gate.
+    pub fn can_leave_device(&self, key: &str, peer_trust: TrustLevel) -> bool {
+        let Some(entry) = self.entries.get(key) else {
+            return false;
+        };
+        if self.locality_of(key) == MemoryLocality::OnDevice {
+            return false;
+        }
+        if entry.private && peer_trust == TrustLevel::Untrusted {
+            return false;
+        }
+        true
+    }
+
+    /// The entries that may leave this device for a peer of the
+    /// given trust, in key order. This is the list a sync
+    /// transport sends — nothing else leaves the device.
+    pub fn outbound_entries(&self, peer_trust: TrustLevel) -> Vec<&SignedMemoryEntry> {
+        self.entries
+            .keys()
+            .filter(|key| self.can_leave_device(key, peer_trust))
+            .filter_map(|key| self.entries.get(key))
+            .collect()
+    }
+
     /// Write a memory. The version bumps by 1 for an existing
     /// key, starts at 1 for a new key. The entry is signed by
     /// the Twin and the write is journaled as committed before
-    /// this returns.
+    /// this returns. The entry is tagged
+    /// [`MemoryLocality::OnDevice`]: a fresh local write stays
+    /// here unless the caller says otherwise with
+    /// [`TwinMemoryStore::set_with_locality`].
     pub fn set(
         &mut self,
         identity: &TwinIdentity,
@@ -8953,6 +14932,30 @@ impl TwinMemoryStore {
         value: &str,
         private: bool,
         device_id: &DeviceId,
+    ) -> Result<&SignedMemoryEntry, MemoryError> {
+        self.set_with_locality(
+            identity,
+            key,
+            value,
+            private,
+            device_id,
+            MemoryLocality::OnDevice,
+        )
+    }
+
+    /// Write a memory with an explicit locality tag. Same rules
+    /// as [`TwinMemoryStore::set`], plus the tag: use
+    /// [`MemoryLocality::Mesh`] only for entries whose
+    /// embeddings/computation are meant to live on the mesh and
+    /// travel between devices.
+    pub fn set_with_locality(
+        &mut self,
+        identity: &TwinIdentity,
+        key: &str,
+        value: &str,
+        private: bool,
+        device_id: &DeviceId,
+        locality: MemoryLocality,
     ) -> Result<&SignedMemoryEntry, MemoryError> {
         if identity.twin_id() != self.twin_id {
             return Err(MemoryError::WrongTwin);
@@ -8966,6 +14969,7 @@ impl TwinMemoryStore {
         };
         self.next_seq += 1;
         self.journal.push(record);
+        self.localities.insert(key.to_string(), locality);
         self.entries.insert(key.to_string(), entry);
         Ok(self.entries.get(key).unwrap())
     }
@@ -9029,7 +15033,10 @@ impl TwinMemoryStore {
     }
 
     /// Apply an entry that has already passed verification, and
-    /// journal it as committed.
+    /// journal it as committed. The entry arrived over the mesh,
+    /// so it is tagged [`MemoryLocality::Mesh`]: its
+    /// embeddings/computation live on the mesh, not pinned to
+    /// this device.
     fn apply_entry(&mut self, entry: &SignedMemoryEntry) {
         let record = JournalRecord {
             seq: self.next_seq,
@@ -9038,6 +15045,8 @@ impl TwinMemoryStore {
         };
         self.next_seq += 1;
         self.journal.push(record);
+        self.localities
+            .insert(entry.key.clone(), MemoryLocality::Mesh);
         self.entries.insert(entry.key.clone(), entry.clone());
     }
 
@@ -9061,6 +15070,11 @@ impl TwinMemoryStore {
             entries: BTreeMap::new(),
             journal: Vec::new(),
             next_seq: 1,
+            // The journal carries no locality tags, so rebuilt
+            // entries default to OnDevice — the safe direction:
+            // after a crash, nothing is assumed to live on the
+            // mesh until it is re-shared.
+            localities: BTreeMap::new(),
         };
         let mut sorted: Vec<&JournalRecord> = records.iter().collect();
         sorted.sort_by_key(|r| r.seq);
@@ -9100,8 +15114,9 @@ impl TwinMemoryStore {
         Ok((store, conflicts))
     }
 
-    /// Save the store (entries + journal) to a file, as JSON.
-    /// The caller chooses the path — one file per Twin/store.
+    /// Save the store (entries + journal + locality tags) to a
+    /// file, as JSON. The caller chooses the path — one file per
+    /// Twin/store.
     pub fn save(&self, path: &Path) -> Result<(), MemoryError> {
         let persisted = PersistedMemoryStore {
             version: 1,
@@ -9109,6 +15124,7 @@ impl TwinMemoryStore {
             verifying_key_bytes: self.verifying_key_bytes.to_vec(),
             entries: self.entries.values().cloned().collect(),
             journal: self.journal.clone(),
+            localities: self.localities.clone(),
         };
         let json = serde_json::to_string_pretty(&persisted)
             .map_err(|e| MemoryError::Corrupt(e.to_string()))?;
@@ -9147,6 +15163,7 @@ impl TwinMemoryStore {
                 .map(|r| r.seq + 1)
                 .max()
                 .unwrap_or(1),
+            localities: persisted.localities,
         };
         for entry in persisted.entries {
             if entry.twin_id != persisted.twin_id {
@@ -9361,6 +15378,144 @@ mod tests {
         let err = TwinMemoryStore::load(&path).unwrap_err();
         assert!(matches!(err, MemoryError::Corrupt(_)));
         let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn fresh_local_write_defaults_to_on_device() {
+        let twin = TwinIdentity::generate();
+        let mut s = store_with(&twin);
+        s.set(&twin, "pref.colour", "blue", false, &dev("desktop"))
+            .unwrap();
+        assert_eq!(s.locality_of("pref.colour"), MemoryLocality::OnDevice);
+        assert!(!s.can_leave_device("pref.colour", TrustLevel::Paired));
+        assert!(s.outbound_entries(TrustLevel::Paired).is_empty());
+    }
+
+    #[test]
+    fn outbound_gate_private_mesh_never_goes_to_untrusted() {
+        let twin = TwinIdentity::generate();
+        let mut s = store_with(&twin);
+        s.set_with_locality(
+            &twin,
+            "secret.pin",
+            "1234",
+            true,
+            &dev("desktop"),
+            MemoryLocality::Mesh,
+        )
+        .unwrap();
+        s.set_with_locality(
+            &twin,
+            "fact.city",
+            "London",
+            false,
+            &dev("desktop"),
+            MemoryLocality::Mesh,
+        )
+        .unwrap();
+        // Private mesh entry: blocked for untrusted, allowed for paired.
+        assert!(!s.can_leave_device("secret.pin", TrustLevel::Untrusted));
+        assert!(s.can_leave_device("secret.pin", TrustLevel::Paired));
+        let to_untrusted: Vec<&str> = s
+            .outbound_entries(TrustLevel::Untrusted)
+            .iter()
+            .map(|e| e.key.as_str())
+            .collect();
+        assert_eq!(to_untrusted, vec!["fact.city"]);
+        let to_paired: Vec<&str> = s
+            .outbound_entries(TrustLevel::Paired)
+            .iter()
+            .map(|e| e.key.as_str())
+            .collect();
+        assert_eq!(to_paired, vec!["fact.city", "secret.pin"]);
+    }
+
+    #[test]
+    fn on_device_entry_never_leaves_even_for_paired_peer() {
+        let twin = TwinIdentity::generate();
+        let mut s = store_with(&twin);
+        s.set_with_locality(
+            &twin,
+            "note.local",
+            "stays here",
+            false,
+            &dev("desktop"),
+            MemoryLocality::OnDevice,
+        )
+        .unwrap();
+        assert!(!s.can_leave_device("note.local", TrustLevel::PairedWithEnclave));
+        assert!(s.outbound_entries(TrustLevel::Paired).is_empty());
+    }
+
+    #[test]
+    fn merged_entries_are_tagged_mesh_and_can_travel_on() {
+        let twin = TwinIdentity::generate();
+        let mut a = store_with(&twin);
+        a.set_with_locality(
+            &twin,
+            "fact.city",
+            "London",
+            false,
+            &dev("desktop"),
+            MemoryLocality::Mesh,
+        )
+        .unwrap();
+        let mut b = store_with(&twin);
+        let report = b.merge(&a, TrustLevel::Paired);
+        assert!(report.applied.contains(&"fact.city".to_string()));
+        // It arrived over the mesh, so it is tagged Mesh here.
+        assert_eq!(b.locality_of("fact.city"), MemoryLocality::Mesh);
+        assert!(b.can_leave_device("fact.city", TrustLevel::Untrusted));
+    }
+
+    #[test]
+    fn locality_tags_survive_save_and_load() {
+        let path = std::env::temp_dir().join("acm-twin-memory-test-locality.json");
+        let twin = TwinIdentity::generate();
+        let mut s = store_with(&twin);
+        s.set_with_locality(
+            &twin,
+            "fact.city",
+            "London",
+            false,
+            &dev("desktop"),
+            MemoryLocality::Mesh,
+        )
+        .unwrap();
+        s.set(&twin, "pref.colour", "blue", false, &dev("desktop"))
+            .unwrap();
+        s.save(&path).unwrap();
+        drop(s);
+        let loaded = TwinMemoryStore::load(&path).unwrap();
+        assert_eq!(loaded.locality_of("fact.city"), MemoryLocality::Mesh);
+        assert_eq!(loaded.locality_of("pref.colour"), MemoryLocality::OnDevice);
+        assert!(loaded.can_leave_device("fact.city", TrustLevel::Untrusted));
+        assert!(!loaded.can_leave_device("pref.colour", TrustLevel::Paired));
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn replayed_entries_default_to_on_device() {
+        let twin = TwinIdentity::generate();
+        let mut s = store_with(&twin);
+        s.set_with_locality(
+            &twin,
+            "fact.city",
+            "London",
+            false,
+            &dev("desktop"),
+            MemoryLocality::Mesh,
+        )
+        .unwrap();
+        let journal = s.journal().to_vec();
+        let twin_id = s.twin_id().clone();
+        let key = twin.public_key_bytes();
+        drop(s);
+        let (rebuilt, _) = TwinMemoryStore::replay(&journal, &twin_id, key).unwrap();
+        // The journal carries no locality tags: after a crash the
+        // safe default applies and the entry stays put.
+        assert_eq!(rebuilt.locality_of("fact.city"), MemoryLocality::OnDevice);
+        assert!(rebuilt.outbound_entries(TrustLevel::Paired).is_empty());
     }
 }
 
@@ -11750,6 +17905,7 @@ edition = "2021"
 
 [dependencies]
 acm-core = { path = "../acm-core" }
+acm-twin = { path = "../acm-twin" }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 thiserror = "2.0"

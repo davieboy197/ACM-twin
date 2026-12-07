@@ -17,6 +17,7 @@ name = "acm-ai"
 version = "0.1.0"
 dependencies = [
  "acm-core",
+ "acm-twin",
  "mistralrs",
  "proptest",
  "reqwest 0.12.28",

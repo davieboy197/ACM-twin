@@ -496,5 +496,256 @@ fn main() {
     assert!(!conflict_b.conflicts.is_empty());
     assert_eq!(sync_b.get("pref.tone").unwrap().value, "cold");
 
+    // 17. A2A handshake: the Twin's Agent Card, signed by the Twin
+    //    key and derived from the signed manifest. A peer agent
+    //    verifies the card against the Twin id it already
+    //    authenticated over iroh — no HTTPS, no API key, no central
+    //    server. (In-process exchange here: a live two-machine
+    //    exchange needs UDP, which this sandbox blocks. The
+    //    `node a2a-listen` / `node a2a-send` commands are the
+    //    real-channel form for real hardware.)
+    use acm_twin::{
+        build_send_message_request, parse_send_message_response, sign_agent_card,
+        verify_signed_card, A2aMessage, A2aServer, AgentCard, TaskState,
+    };
+    let card = AgentCard::from_manifest(&manifest).unwrap();
+    let signed = sign_agent_card(&twin, &card).unwrap();
+    println!("\n17. A2A handshake: signed Agent Card from the Twin manifest");
+    println!(
+        "    card verifies against its Twin id: {}",
+        verify_signed_card(&signed, Some(&twin.twin_id().0)).is_ok()
+    );
+    let mut a2a_server = A2aServer::new();
+    let a2a_message = A2aMessage::user_text("msg-1", "summarise my notes");
+    let a2a_request = build_send_message_request("req-1", &a2a_message).unwrap();
+    let a2a_response = a2a_server.handle_request(&a2a_request, &|prompt: &str| {
+        Ok(format!("summary of: {prompt}"))
+    });
+    let a2a_task = parse_send_message_response(&a2a_response).unwrap();
+    println!(
+        "    one SendMessage in, one completed Task out: {:?}",
+        a2a_task.status.state
+    );
+    assert!(verify_signed_card(&signed, Some(&twin.twin_id().0)).is_ok());
+    assert_eq!(a2a_task.status.state, TaskState::Completed);
+
+    // 18. MCP server: the Twin as an MCP server (protocol
+    //    2025-06-18, stdio, no API key, no cloud). Every tool call
+    //    passes the Twin gate first — a signed identity proof in
+    //    `params._meta.twin_identity`. A call with no proof is
+    //    refused before any tool runs.
+    use acm_ai::mcp::McpServer;
+    let mcp_device = DeviceIdentity::generate();
+    let mcp_cap = cap("mcp-laptop", 8, 16.0, false);
+    let mcp_known = vec![KnownDevice {
+        id: mcp_device.device_id(),
+        trust: TrustLevel::Paired,
+        capability: mcp_cap.clone(),
+    }];
+    let mut mcp = McpServer::new(&manifest.twin_id.0, mcp_known);
+    let init = mcp
+        .handle_line(
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"demo","version":"0.1.0"}}}"#,
+            now_secs,
+        )
+        .unwrap();
+    let proof = serde_json::to_value(mcp_device.sign_capability(mcp_cap.clone()).unwrap()).unwrap();
+    let list = mcp
+        .handle_line(
+            r#"{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}"#,
+            now_secs,
+        )
+        .unwrap();
+    let call = mcp
+        .handle_line(
+            &format!(
+                r#"{{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{{"name":"twin_verify_identity","arguments":{{"signed_capability":{}}},"_meta":{{"twin_identity":{}}}}}}}"#,
+                proof, proof
+            ),
+            now_secs,
+        )
+        .unwrap();
+    let no_proof = mcp
+        .handle_line(
+            r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"twin_verify_identity","arguments":{}}}"#,
+            now_secs,
+        )
+        .unwrap();
+    println!("\n18. MCP server for the Twin (stdio, behind the Twin gate)");
+    println!(
+        "    initialize answers protocol 2025-06-18: {}",
+        init.contains("2025-06-18")
+    );
+    println!(
+        "    tools/list exposes twin_verify_identity: {}",
+        list.contains("twin_verify_identity")
+    );
+    println!(
+        "    signed call verifies the identity: {}",
+        call.contains("\"verified\":true")
+    );
+    println!(
+        "    call with no proof refused (-32002): {}",
+        no_proof.contains("-32002")
+    );
+    assert!(init.contains("2025-06-18"));
+    assert!(list.contains("twin_verify_identity"));
+    assert!(call.contains("\"verified\":true"));
+    assert!(no_proof.contains("-32002"));
+
+    // 19. Memory summarisation: a finished assistant turn is
+    //    compressed into a signed Twin Memory entry (the
+    //    claude-mem pattern) — summary plus key facts, versioned
+    //    and signed by the Twin, merged through the normal trust
+    //    rules. The entry is private and on-device, so it never
+    //    leaves this machine for an untrusted peer.
+    use acm_ai::summarise::TurnSummariser;
+    let mut sum_store = TwinMemoryStore::new(&twin);
+    let mut summariser = TurnSummariser::new(
+        &twin,
+        &mut sum_store,
+        DeviceId("laptop".into()),
+        true,
+        TrustLevel::Paired,
+    );
+    let mut assistant2 = Assistant::new();
+    let t_sum = assistant2
+        .turn_summarised(
+            "My name is Alex and I prefer warm light.",
+            "turn-sum-1",
+            Sensitivity::Private,
+            &known,
+            &LocalBackend,
+            Some(&mut summariser),
+        )
+        .unwrap();
+    drop(summariser);
+    let sum_entry_present = sum_store.get("turn.summary.turn-sum-1").is_some();
+    println!("\n19. Memory summarisation: turn compressed into a signed entry");
+    println!(
+        "    turn produced a summary report: {}",
+        t_sum.summary_report.is_some()
+    );
+    println!("    signed entry stored: {}", sum_entry_present);
+    println!(
+        "    private entry never leaves for an untrusted peer: {}",
+        !sum_store.can_leave_device("turn.summary.turn-sum-1", TrustLevel::Untrusted)
+    );
+    println!(
+        "    the same entry may travel to a paired device: {}",
+        sum_store.can_leave_device("turn.summary.turn-sum-1", TrustLevel::Paired)
+    );
+    // A fresh local write is OnDevice by default: pinned here,
+    // it never leaves at all — not even for a paired device.
+    sum_store
+        .set(
+            &twin,
+            "note.local-only",
+            "scribbled on this device",
+            false,
+            &DeviceId("laptop".into()),
+        )
+        .unwrap();
+    println!(
+        "    fresh local (OnDevice) entry never leaves, even paired: {}",
+        !sum_store.can_leave_device("note.local-only", TrustLevel::Paired)
+    );
+    assert!(t_sum.summary_report.is_some());
+    assert!(sum_entry_present);
+    assert!(!sum_store.can_leave_device("turn.summary.turn-sum-1", TrustLevel::Untrusted));
+    assert!(sum_store.can_leave_device("turn.summary.turn-sum-1", TrustLevel::Paired));
+    assert!(!sum_store.can_leave_device("note.local-only", TrustLevel::Paired));
+
+    // 20. GPU memory + home workload sharing: devices advertise
+    //    capability, including a GPU claim carried inside the
+    //    signed manifest — so the signature proves who claimed it.
+    //    Model work prefers the GPU box; background work does not
+    //    care about the GPU; and a Private task never goes to the
+    //    untrusted stranger, even though it claims the biggest GPU.
+    //    (Claims are self-reported — nothing here probes hardware
+    //    or runs a model. No GPU exists in this sandbox.)
+    use acm_core::capability::{GpuInfo, WorkloadKind};
+    use acm_core::task::route_task_for_workload;
+    let gpu_devices = vec![
+        PairedDevice::new(DeviceId("gpu-box".into()), TrustLevel::Paired, "gpu-box")
+            .with_gpu(GpuInfo::new(Some("Demo GPU".into()), Some(16384))),
+        PairedDevice::new(
+            DeviceId("desktop".into()),
+            TrustLevel::PairedWithEnclave,
+            "desktop",
+        ),
+    ];
+    let gpu_manifest = twin
+        .sign_manifest(
+            TwinProfile::new("Alex"),
+            manifest.context.clone(),
+            gpu_devices,
+        )
+        .unwrap();
+    let gpu_claims = gpu_manifest.verified_gpu_claims();
+    let mut tampered_gpu = gpu_manifest.clone();
+    tampered_gpu.context.set("pref.tone", "cold");
+    println!("\n20. GPU capability + home workload routing");
+    println!(
+        "    verified GPU claims from the signed manifest: {}",
+        gpu_claims.len()
+    );
+    println!(
+        "    tampered manifest yields no claims: {}",
+        tampered_gpu.verified_gpu_claims().is_empty()
+    );
+    let home_known = vec![
+        KnownDevice {
+            id: DeviceId("stranger-gpu".into()),
+            trust: TrustLevel::Untrusted,
+            capability: cap("stranger-gpu", 64, 128.0, true),
+        },
+        KnownDevice {
+            id: DeviceId("desktop".into()),
+            trust: TrustLevel::PairedWithEnclave,
+            capability: cap("desktop", 16, 32.0, true),
+        },
+        KnownDevice {
+            id: DeviceId("gpu-box".into()),
+            trust: TrustLevel::Paired,
+            capability: cap("gpu-box", 4, 8.0, false),
+        },
+    ];
+    let home_gpu_claims = vec![
+        (
+            DeviceId("gpu-box".into()),
+            GpuInfo::new(Some("Demo GPU".into()), Some(16384)),
+        ),
+        (
+            DeviceId("stranger-gpu".into()),
+            GpuInfo::new(Some("Stranger GPU".into()), Some(16384)),
+        ),
+    ];
+    let model_task = Task {
+        id: "model-1".into(),
+        sensitivity: Sensitivity::Private,
+        payload: "run the model".into(),
+    };
+    let model_choice = route_task_for_workload(
+        &model_task,
+        WorkloadKind::Model,
+        &home_known,
+        &home_gpu_claims,
+    )
+    .unwrap();
+    let bg_choice = route_task_for_workload(
+        &model_task,
+        WorkloadKind::Background,
+        &home_known,
+        &home_gpu_claims,
+    )
+    .unwrap();
+    println!("    model work routed to: {}", model_choice.id.0);
+    println!("    background work routed to: {}", bg_choice.id.0);
+    assert_eq!(gpu_claims.len(), 1);
+    assert!(tampered_gpu.verified_gpu_claims().is_empty());
+    assert_eq!(model_choice.id.0, "gpu-box");
+    assert_eq!(bg_choice.id.0, "desktop");
+
     println!("\n=== demo complete ===");
 }

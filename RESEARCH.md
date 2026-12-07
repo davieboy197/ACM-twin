@@ -247,6 +247,77 @@ All seven are hand tests in `acm-ai/src/task.rs`,
 backend is deterministic, so the routing and retrieval tests do
 not depend on a model being installed.
 
+### A2A handshake
+
+46. **A signed Agent Card proves the Twin, not just a key.** The
+    card is derived from the signed manifest and signed
+    JWS-style (EdDSA, JCS canonicalisation, spec §8.3). Verification
+    binds the card's interface URL to the `kid` Twin id: a card
+    re-pointed at another Twin fails at the endpoint check even
+    though its signature is valid. One `SendMessage` in returns
+    one completed Task. Hand tests in `acm-twin/src/a2a.rs`
+    (A2A v1.0.0, verified against the real a2aproject/A2A spec).
+    Honest limit: the task exchange is proven in-process; a
+    live two-machine exchange is unproven — this sandbox blocks
+    UDP, and the `iroh://` interface URL is an ACM-local
+    deviation a stock HTTPS A2A client cannot dial.
+
+### MCP server
+
+47. **Every MCP tool call passes the Twin gate first.** A call
+    with no signed identity proof in `params._meta.twin_identity`
+    is refused with -32002 before any tool runs; a Private task
+    or private memory write from an untrusted caller is refused
+    at the gate. Hand tests in `acm-ai/src/mcp.rs` (MCP protocol
+    2025-06-18, stdio, verified against the real spec).
+    The unsigned store and refusing verifier inside `acm-ai`
+    are seams, not the finished shape: `acm-node` closes them
+    (`mcp_wiring.rs`, `node mcp-serve`) with the real signed
+    Twin Memory store and the real attestation verifier, proven
+    by 4 tests and a live stdio smoke run.
+
+### Memory summarisation
+
+48. **A finished turn becomes a signed memory entry.** The
+    summary and key facts are versioned and signed by the Twin
+    and merged through the normal trust rules — a conflicting
+    summary is reported, never silently overwritten; an unsigned
+    or tampered entry is rejected. Hand tests in
+    `acm-ai/src/summarise.rs` and `acm-ai/src/assistant.rs`.
+    Honest limit: fact extraction is cue-word heuristics, not
+    a model. A signature proves the Twin signed the summary,
+    not that it is true.
+
+### GPU capability and home workload routing
+
+49. **Model work prefers a GPU device; Private work never
+    leaves the home mesh to reach one.** GPU claims ride inside
+    the signed manifest, so a tampered manifest yields no
+    claims at all. Routing by workload kind prefers GPU-bearing
+    devices for model work and ignores the GPU for background
+    work; the Private/Public trust filter applies first, so an
+    untrusted device with the bigger GPU is never chosen for a
+    Private task. Hand tests in `acm-core/src/capability.rs`,
+    `acm-core/src/task.rs` and `acm-twin/src/manifest.rs`.
+50. **Private memory never leaves for an untrusted peer, and
+    OnDevice entries never leave at all.** The outbound gate
+    (`can_leave_device` / `outbound_entries`) is the code path
+    a sync transport must use — reading the entry map directly
+    bypasses it. Hand tests in `acm-twin/src/memory.rs`.
+    Honest limit: GPU claims are self-reported. The signature
+    proves who claimed a GPU, not that the GPU exists. Nothing
+    here probes hardware, runs a model, or moves work across a
+    network.
+
+### 6G — a future direction, not a build
+
+Direct device-to-device radio links, when they arrive, would
+strengthen this mesh: discovery and transport would no longer
+depend on the home Wi-Fi or LAN being up, and two devices in
+the same room could talk with less latency and fewer hops.
+That is a direction, not a design and not a timeline — no 6G
+code exists in this repo, and no date is claimed for it.
+
 Property tests use `proptest`. If an invariant fails, proptest shrinks
 the input to the smallest failing case — that is the point: a
 researcher can trust the invariant more than a hand-picked example.

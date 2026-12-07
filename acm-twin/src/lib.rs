@@ -16,6 +16,7 @@
 //! - A signature proves possession of a key, not trust. Trust comes from
 //!   pairing, which is Phase 1 work.
 
+pub mod a2a;
 pub mod attestation;
 pub mod context;
 pub mod export;
@@ -26,6 +27,12 @@ pub mod memory;
 pub mod revocation;
 pub mod sync;
 
+pub use a2a::{
+    build_send_message_request, parse_send_message_response, sign_agent_card, verify_card_endpoint,
+    verify_signed_card, A2aArtifact, A2aError, A2aMessage, A2aPart, A2aRole, A2aServer, A2aTask,
+    AgentCapabilities, AgentCard, AgentCardSignature, AgentInterface, AgentSkill, JsonRpcError,
+    JsonRpcRequest, JsonRpcResponse, SignedAgentCard, TaskState, TaskStatus, TextPart,
+};
 pub use context::{ContextEntry, TwinContext};
 pub use export::{EncryptedTwinExport, ExportError};
 pub use identity::{TwinError, TwinId, TwinIdentity};

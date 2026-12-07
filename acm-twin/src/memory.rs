@@ -34,6 +34,20 @@
 //! the same key at the same version will disagree until a human
 //! resolves the conflict, and this module says so instead of
 //! pretending otherwise.
+//!
+//! Memory locality: every entry is tagged with where its
+//! embeddings/computation live — [`MemoryLocality::OnDevice`]
+//! (pinned to the device that wrote it) or
+//! [`MemoryLocality::Mesh`] (lives on the mesh and may travel).
+//! The tag is store-side policy metadata, not part of the signed
+//! entry: `SignedMemoryEntry` is also constructed by revocation
+//! code, so its shape cannot grow here. What IS signed and
+//! enforced is the `private` flag. The outbound gate —
+//! [`TwinMemoryStore::outbound_entries`] — is the code path that
+//! decides what leaves a device: OnDevice entries never leave,
+//! and private entries never go to an untrusted peer. A tag can
+//! only pin or unpin a public entry; it can never leak a private
+//! one, because the private rule does not depend on the tag.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -45,6 +59,33 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::identity::{TwinId, TwinIdentity};
+
+/// Where a memory entry's embeddings/computation live.
+///
+/// - [`MemoryLocality::OnDevice`]: pinned to the device that wrote
+///   it. The entry never leaves that device — see
+///   [`TwinMemoryStore::outbound_entries`].
+/// - [`MemoryLocality::Mesh`]: lives on the mesh. The entry may
+///   travel to another device, subject to the private rule: a
+///   private entry never goes to an untrusted peer.
+///
+/// The tag is local policy, not a security boundary — the security
+/// boundary is the signed `private` flag on the entry. A flipped
+/// tag can at worst send a public entry that was meant to stay
+/// put; it cannot leak a private entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MemoryLocality {
+    OnDevice,
+    Mesh,
+}
+
+impl Default for MemoryLocality {
+    /// The safe default: a fresh local write stays here.
+    fn default() -> Self {
+        Self::OnDevice
+    }
+}
 
 /// Errors from Twin Memory.
 #[derive(Debug, Error, PartialEq, Eq)]
@@ -147,7 +188,9 @@ pub struct MergeReport {
     pub rejected: Vec<String>,
 }
 
-/// The on-disk format. Version 1.
+/// The on-disk format. Version 1. `localities` is new: files
+/// written before it existed load with every entry defaulting to
+/// [`MemoryLocality::OnDevice`] — the safe direction.
 #[derive(Debug, Serialize, Deserialize)]
 struct PersistedMemoryStore {
     version: u32,
@@ -155,6 +198,8 @@ struct PersistedMemoryStore {
     verifying_key_bytes: Vec<u8>,
     entries: Vec<SignedMemoryEntry>,
     journal: Vec<JournalRecord>,
+    #[serde(default)]
+    localities: BTreeMap<String, MemoryLocality>,
 }
 
 /// A versioned memory store for one Twin.
@@ -171,6 +216,9 @@ pub struct TwinMemoryStore {
     entries: BTreeMap<String, SignedMemoryEntry>,
     journal: Vec<JournalRecord>,
     next_seq: u64,
+    /// Where each entry's embeddings/computation live. Entries
+    /// with no tag here default to [`MemoryLocality::OnDevice`].
+    localities: BTreeMap<String, MemoryLocality>,
 }
 
 impl TwinMemoryStore {
@@ -182,6 +230,7 @@ impl TwinMemoryStore {
             entries: BTreeMap::new(),
             journal: Vec::new(),
             next_seq: 1,
+            localities: BTreeMap::new(),
         }
     }
 
@@ -215,10 +264,53 @@ impl TwinMemoryStore {
         VerifyingKey::from_bytes(&self.verifying_key_bytes).map_err(|_| MemoryError::BadSignature)
     }
 
+    /// Where this entry's embeddings/computation live. Entries
+    /// with no tag default to [`MemoryLocality::OnDevice`].
+    pub fn locality_of(&self, key: &str) -> MemoryLocality {
+        self.localities.get(key).copied().unwrap_or_default()
+    }
+
+    /// The outbound gate: the code path that decides whether one
+    /// entry may leave this device for a peer of the given trust.
+    /// - An [`MemoryLocality::OnDevice`] entry never leaves: its
+    ///   embeddings/computation are pinned to this device.
+    /// - A private entry never goes to an untrusted peer.
+    /// - Anything else may leave.
+    ///
+    /// A future sync transport must build what it sends with
+    /// [`TwinMemoryStore::outbound_entries`], not by reading
+    /// `entries()` directly — reading the map bypasses this gate.
+    pub fn can_leave_device(&self, key: &str, peer_trust: TrustLevel) -> bool {
+        let Some(entry) = self.entries.get(key) else {
+            return false;
+        };
+        if self.locality_of(key) == MemoryLocality::OnDevice {
+            return false;
+        }
+        if entry.private && peer_trust == TrustLevel::Untrusted {
+            return false;
+        }
+        true
+    }
+
+    /// The entries that may leave this device for a peer of the
+    /// given trust, in key order. This is the list a sync
+    /// transport sends — nothing else leaves the device.
+    pub fn outbound_entries(&self, peer_trust: TrustLevel) -> Vec<&SignedMemoryEntry> {
+        self.entries
+            .keys()
+            .filter(|key| self.can_leave_device(key, peer_trust))
+            .filter_map(|key| self.entries.get(key))
+            .collect()
+    }
+
     /// Write a memory. The version bumps by 1 for an existing
     /// key, starts at 1 for a new key. The entry is signed by
     /// the Twin and the write is journaled as committed before
-    /// this returns.
+    /// this returns. The entry is tagged
+    /// [`MemoryLocality::OnDevice`]: a fresh local write stays
+    /// here unless the caller says otherwise with
+    /// [`TwinMemoryStore::set_with_locality`].
     pub fn set(
         &mut self,
         identity: &TwinIdentity,
@@ -226,6 +318,30 @@ impl TwinMemoryStore {
         value: &str,
         private: bool,
         device_id: &DeviceId,
+    ) -> Result<&SignedMemoryEntry, MemoryError> {
+        self.set_with_locality(
+            identity,
+            key,
+            value,
+            private,
+            device_id,
+            MemoryLocality::OnDevice,
+        )
+    }
+
+    /// Write a memory with an explicit locality tag. Same rules
+    /// as [`TwinMemoryStore::set`], plus the tag: use
+    /// [`MemoryLocality::Mesh`] only for entries whose
+    /// embeddings/computation are meant to live on the mesh and
+    /// travel between devices.
+    pub fn set_with_locality(
+        &mut self,
+        identity: &TwinIdentity,
+        key: &str,
+        value: &str,
+        private: bool,
+        device_id: &DeviceId,
+        locality: MemoryLocality,
     ) -> Result<&SignedMemoryEntry, MemoryError> {
         if identity.twin_id() != self.twin_id {
             return Err(MemoryError::WrongTwin);
@@ -239,6 +355,7 @@ impl TwinMemoryStore {
         };
         self.next_seq += 1;
         self.journal.push(record);
+        self.localities.insert(key.to_string(), locality);
         self.entries.insert(key.to_string(), entry);
         Ok(self.entries.get(key).unwrap())
     }
@@ -302,7 +419,10 @@ impl TwinMemoryStore {
     }
 
     /// Apply an entry that has already passed verification, and
-    /// journal it as committed.
+    /// journal it as committed. The entry arrived over the mesh,
+    /// so it is tagged [`MemoryLocality::Mesh`]: its
+    /// embeddings/computation live on the mesh, not pinned to
+    /// this device.
     fn apply_entry(&mut self, entry: &SignedMemoryEntry) {
         let record = JournalRecord {
             seq: self.next_seq,
@@ -311,6 +431,8 @@ impl TwinMemoryStore {
         };
         self.next_seq += 1;
         self.journal.push(record);
+        self.localities
+            .insert(entry.key.clone(), MemoryLocality::Mesh);
         self.entries.insert(entry.key.clone(), entry.clone());
     }
 
@@ -334,6 +456,11 @@ impl TwinMemoryStore {
             entries: BTreeMap::new(),
             journal: Vec::new(),
             next_seq: 1,
+            // The journal carries no locality tags, so rebuilt
+            // entries default to OnDevice — the safe direction:
+            // after a crash, nothing is assumed to live on the
+            // mesh until it is re-shared.
+            localities: BTreeMap::new(),
         };
         let mut sorted: Vec<&JournalRecord> = records.iter().collect();
         sorted.sort_by_key(|r| r.seq);
@@ -373,8 +500,9 @@ impl TwinMemoryStore {
         Ok((store, conflicts))
     }
 
-    /// Save the store (entries + journal) to a file, as JSON.
-    /// The caller chooses the path — one file per Twin/store.
+    /// Save the store (entries + journal + locality tags) to a
+    /// file, as JSON. The caller chooses the path — one file per
+    /// Twin/store.
     pub fn save(&self, path: &Path) -> Result<(), MemoryError> {
         let persisted = PersistedMemoryStore {
             version: 1,
@@ -382,6 +510,7 @@ impl TwinMemoryStore {
             verifying_key_bytes: self.verifying_key_bytes.to_vec(),
             entries: self.entries.values().cloned().collect(),
             journal: self.journal.clone(),
+            localities: self.localities.clone(),
         };
         let json = serde_json::to_string_pretty(&persisted)
             .map_err(|e| MemoryError::Corrupt(e.to_string()))?;
@@ -420,6 +549,7 @@ impl TwinMemoryStore {
                 .map(|r| r.seq + 1)
                 .max()
                 .unwrap_or(1),
+            localities: persisted.localities,
         };
         for entry in persisted.entries {
             if entry.twin_id != persisted.twin_id {
@@ -634,6 +764,144 @@ mod tests {
         let err = TwinMemoryStore::load(&path).unwrap_err();
         assert!(matches!(err, MemoryError::Corrupt(_)));
         let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn fresh_local_write_defaults_to_on_device() {
+        let twin = TwinIdentity::generate();
+        let mut s = store_with(&twin);
+        s.set(&twin, "pref.colour", "blue", false, &dev("desktop"))
+            .unwrap();
+        assert_eq!(s.locality_of("pref.colour"), MemoryLocality::OnDevice);
+        assert!(!s.can_leave_device("pref.colour", TrustLevel::Paired));
+        assert!(s.outbound_entries(TrustLevel::Paired).is_empty());
+    }
+
+    #[test]
+    fn outbound_gate_private_mesh_never_goes_to_untrusted() {
+        let twin = TwinIdentity::generate();
+        let mut s = store_with(&twin);
+        s.set_with_locality(
+            &twin,
+            "secret.pin",
+            "1234",
+            true,
+            &dev("desktop"),
+            MemoryLocality::Mesh,
+        )
+        .unwrap();
+        s.set_with_locality(
+            &twin,
+            "fact.city",
+            "London",
+            false,
+            &dev("desktop"),
+            MemoryLocality::Mesh,
+        )
+        .unwrap();
+        // Private mesh entry: blocked for untrusted, allowed for paired.
+        assert!(!s.can_leave_device("secret.pin", TrustLevel::Untrusted));
+        assert!(s.can_leave_device("secret.pin", TrustLevel::Paired));
+        let to_untrusted: Vec<&str> = s
+            .outbound_entries(TrustLevel::Untrusted)
+            .iter()
+            .map(|e| e.key.as_str())
+            .collect();
+        assert_eq!(to_untrusted, vec!["fact.city"]);
+        let to_paired: Vec<&str> = s
+            .outbound_entries(TrustLevel::Paired)
+            .iter()
+            .map(|e| e.key.as_str())
+            .collect();
+        assert_eq!(to_paired, vec!["fact.city", "secret.pin"]);
+    }
+
+    #[test]
+    fn on_device_entry_never_leaves_even_for_paired_peer() {
+        let twin = TwinIdentity::generate();
+        let mut s = store_with(&twin);
+        s.set_with_locality(
+            &twin,
+            "note.local",
+            "stays here",
+            false,
+            &dev("desktop"),
+            MemoryLocality::OnDevice,
+        )
+        .unwrap();
+        assert!(!s.can_leave_device("note.local", TrustLevel::PairedWithEnclave));
+        assert!(s.outbound_entries(TrustLevel::Paired).is_empty());
+    }
+
+    #[test]
+    fn merged_entries_are_tagged_mesh_and_can_travel_on() {
+        let twin = TwinIdentity::generate();
+        let mut a = store_with(&twin);
+        a.set_with_locality(
+            &twin,
+            "fact.city",
+            "London",
+            false,
+            &dev("desktop"),
+            MemoryLocality::Mesh,
+        )
+        .unwrap();
+        let mut b = store_with(&twin);
+        let report = b.merge(&a, TrustLevel::Paired);
+        assert!(report.applied.contains(&"fact.city".to_string()));
+        // It arrived over the mesh, so it is tagged Mesh here.
+        assert_eq!(b.locality_of("fact.city"), MemoryLocality::Mesh);
+        assert!(b.can_leave_device("fact.city", TrustLevel::Untrusted));
+    }
+
+    #[test]
+    fn locality_tags_survive_save_and_load() {
+        let path = std::env::temp_dir().join("acm-twin-memory-test-locality.json");
+        let twin = TwinIdentity::generate();
+        let mut s = store_with(&twin);
+        s.set_with_locality(
+            &twin,
+            "fact.city",
+            "London",
+            false,
+            &dev("desktop"),
+            MemoryLocality::Mesh,
+        )
+        .unwrap();
+        s.set(&twin, "pref.colour", "blue", false, &dev("desktop"))
+            .unwrap();
+        s.save(&path).unwrap();
+        drop(s);
+        let loaded = TwinMemoryStore::load(&path).unwrap();
+        assert_eq!(loaded.locality_of("fact.city"), MemoryLocality::Mesh);
+        assert_eq!(loaded.locality_of("pref.colour"), MemoryLocality::OnDevice);
+        assert!(loaded.can_leave_device("fact.city", TrustLevel::Untrusted));
+        assert!(!loaded.can_leave_device("pref.colour", TrustLevel::Paired));
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn replayed_entries_default_to_on_device() {
+        let twin = TwinIdentity::generate();
+        let mut s = store_with(&twin);
+        s.set_with_locality(
+            &twin,
+            "fact.city",
+            "London",
+            false,
+            &dev("desktop"),
+            MemoryLocality::Mesh,
+        )
+        .unwrap();
+        let journal = s.journal().to_vec();
+        let twin_id = s.twin_id().clone();
+        let key = twin.public_key_bytes();
+        drop(s);
+        let (rebuilt, _) = TwinMemoryStore::replay(&journal, &twin_id, key).unwrap();
+        // The journal carries no locality tags: after a crash the
+        // safe default applies and the entry stays put.
+        assert_eq!(rebuilt.locality_of("fact.city"), MemoryLocality::OnDevice);
+        assert!(rebuilt.outbound_entries(TrustLevel::Paired).is_empty());
     }
 }
 

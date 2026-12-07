@@ -1,10 +1,12 @@
 use acm_core::device::DeviceId;
 use acm_core::self_resolve::TaskCheckpoint;
 use acm_core::task::{KnownDevice, Sensitivity};
+use acm_twin::memory::MergeReport;
 
 use crate::backend::AiBackend;
 use crate::conversation::Conversation;
 use crate::memory::{ask_with_memory, MemoryStore};
+use crate::summarise::TurnSummariser;
 use crate::task::{run_ai_task, AiKind, AiTask, AiTaskError};
 
 /// The result of one assistant turn: the answer, where it ran,
@@ -16,6 +18,14 @@ pub struct AssistantTurn {
     pub device: DeviceId,
     pub checkpoint: TaskCheckpoint,
     pub memories_used: Vec<String>,
+    /// The Twin Memory merge report for this turn's summary, if
+    /// the turn was run with a summariser (see
+    /// [`Assistant::turn_summarised`]). `None` means no summary
+    /// was attempted — the caller opted out, or the turn ran
+    /// through [`Assistant::turn`]. A report with entries in
+    /// `conflicts`, `rejected` or `dropped_private` means the
+    /// summary did not land cleanly; check it.
+    pub summary_report: Option<MergeReport>,
 }
 
 /// A full local AI assistant: conversation history + long-term
@@ -93,8 +103,45 @@ impl Assistant {
             device: result.device,
             checkpoint: result.checkpoint,
             memories_used,
+            summary_report: None,
         })
     }
+
+    // --- BEGIN: turn summarisation (memory summarisation) ---
+    /// Run one turn and compress it into a signed Twin Memory
+    /// entry — the claude-mem pattern (see `summarise.rs`).
+    ///
+    /// This is [`Assistant::turn`] plus the summary step. Pass
+    /// `summariser: None` to opt out: the turn runs exactly as
+    /// `turn` does and no summary entry is written.
+    ///
+    /// A summary failure never fails the turn: the answer was
+    /// already produced and stored, so the turn stands and the
+    /// error is recorded on the summariser (`last_error`).
+    /// A merge outcome that did not land cleanly — a conflict,
+    /// a rejection, a dropped private entry — is not an error
+    /// either; it is in `turn.summary_report`, and the caller
+    /// should check it.
+    pub fn turn_summarised(
+        &mut self,
+        user_message: &str,
+        task_id: &str,
+        sensitivity: Sensitivity,
+        devices: &[KnownDevice],
+        backend: &dyn AiBackend,
+        summariser: Option<&mut TurnSummariser<'_>>,
+    ) -> Result<AssistantTurn, AiTaskError> {
+        let mut turn = self.turn(user_message, task_id, sensitivity, devices, backend)?;
+        if let Some(s) = summariser {
+            // An Err here leaves the turn standing; the error is
+            // on the summariser for the caller to inspect.
+            if let Ok(report) = s.record(task_id, user_message, &turn.answer) {
+                turn.summary_report = report;
+            }
+        }
+        Ok(turn)
+    }
+    // --- END: turn summarisation ---
 }
 
 /// Run a single assistant turn without keeping an `Assistant`
@@ -111,6 +158,30 @@ pub fn run_assistant_turn(
 ) -> Result<AssistantTurn, AiTaskError> {
     assistant.turn(user_message, task_id, sensitivity, devices, backend)
 }
+
+// --- BEGIN: turn summarisation (memory summarisation) ---
+/// Run a single assistant turn and compress it into a signed
+/// Twin Memory entry, unless the caller opts out with
+/// `summariser: None`. Mirrors [`run_assistant_turn`].
+pub fn run_assistant_turn_summarised(
+    assistant: &mut Assistant,
+    user_message: &str,
+    task_id: &str,
+    sensitivity: Sensitivity,
+    devices: &[KnownDevice],
+    backend: &dyn AiBackend,
+    summariser: Option<&mut TurnSummariser<'_>>,
+) -> Result<AssistantTurn, AiTaskError> {
+    assistant.turn_summarised(
+        user_message,
+        task_id,
+        sensitivity,
+        devices,
+        backend,
+        summariser,
+    )
+}
+// --- END: turn summarisation ---
 
 #[cfg(test)]
 mod tests {
@@ -249,4 +320,145 @@ mod tests {
         let err = backend.embed("hello").unwrap_err();
         assert!(matches!(err, AiError::Unavailable(_)));
     }
+
+    // --- BEGIN: turn summarisation (memory summarisation) ---
+    #[test]
+    fn summarised_turn_writes_signed_entry() {
+        use crate::summarise::TurnSummariser;
+        use acm_twin::memory::TwinMemoryStore;
+        use acm_twin::TwinIdentity;
+
+        let twin = TwinIdentity::generate();
+        let mut store = TwinMemoryStore::new(&twin);
+        let mut summariser = TurnSummariser::new(
+            &twin,
+            &mut store,
+            DeviceId("desktop".into()),
+            false,
+            TrustLevel::Paired,
+        );
+        let mut a = Assistant::new();
+        let turn = a
+            .turn_summarised(
+                "My favourite colour is blue.",
+                "turn-1",
+                Sensitivity::Private,
+                &paired_devices(),
+                &LocalBackend,
+                Some(&mut summariser),
+            )
+            .unwrap();
+        // The turn itself is unchanged: history and memory as usual.
+        assert_eq!(a.conversation.len(), 2);
+        assert_eq!(a.memory.len(), 1);
+        // And the summary landed as a signed Twin Memory entry.
+        let report = turn.summary_report.expect("summary report");
+        assert_eq!(report.applied, vec!["turn.summary.turn-1".to_string()]);
+        drop(summariser); // release the store borrow
+        let entry = store.get("turn.summary.turn-1").unwrap();
+        assert!(entry.verify(&twin.verifying_key()).is_ok());
+        assert!(entry.value.contains("favourite colour"));
+    }
+
+    #[test]
+    fn summarised_turn_opt_out_writes_no_entry() {
+        use acm_twin::memory::TwinMemoryStore;
+        use acm_twin::TwinIdentity;
+
+        let twin = TwinIdentity::generate();
+        let store = TwinMemoryStore::new(&twin);
+        let mut a = Assistant::new();
+        let turn = a
+            .turn_summarised(
+                "My favourite colour is blue.",
+                "turn-1",
+                Sensitivity::Private,
+                &paired_devices(),
+                &LocalBackend,
+                None, // opt out
+            )
+            .unwrap();
+        assert!(turn.summary_report.is_none());
+        assert!(store.is_empty());
+        // The turn itself still ran and was remembered.
+        assert_eq!(a.conversation.len(), 2);
+        assert_eq!(a.memory.len(), 1);
+    }
+
+    #[test]
+    fn summarised_turn_conflict_is_reported_not_overwritten() {
+        use crate::summarise::TurnSummariser;
+        use acm_twin::memory::TwinMemoryStore;
+        use acm_twin::TwinIdentity;
+
+        let twin = TwinIdentity::generate();
+        let mut store = TwinMemoryStore::new(&twin);
+        let mut summariser = TurnSummariser::new(
+            &twin,
+            &mut store,
+            DeviceId("desktop".into()),
+            false,
+            TrustLevel::Paired,
+        );
+        let mut a = Assistant::new();
+        let devices = paired_devices();
+        a.turn_summarised(
+            "My favourite colour is blue.",
+            "turn-1",
+            Sensitivity::Private,
+            &devices,
+            &LocalBackend,
+            Some(&mut summariser),
+        )
+        .unwrap();
+        // Same task_id, different turn: the summary conflicts and
+        // the first summary is kept.
+        let turn = a
+            .turn_summarised(
+                "My favourite colour is red.",
+                "turn-1",
+                Sensitivity::Private,
+                &devices,
+                &LocalBackend,
+                Some(&mut summariser),
+            )
+            .unwrap();
+        let report = turn.summary_report.expect("summary report");
+        assert_eq!(report.conflicts, vec!["turn.summary.turn-1".to_string()]);
+    }
+
+    #[test]
+    fn run_assistant_turn_summarised_free_function_matches_the_method() {
+        use crate::summarise::TurnSummariser;
+        use acm_twin::memory::TwinMemoryStore;
+        use acm_twin::TwinIdentity;
+
+        let twin = TwinIdentity::generate();
+        let mut store = TwinMemoryStore::new(&twin);
+        let mut summariser = TurnSummariser::new(
+            &twin,
+            &mut store,
+            DeviceId("desktop".into()),
+            false,
+            TrustLevel::Paired,
+        );
+        let mut a = Assistant::new();
+        let turn = run_assistant_turn_summarised(
+            &mut a,
+            "Hello.",
+            "turn-1",
+            Sensitivity::Private,
+            &paired_devices(),
+            &LocalBackend,
+            Some(&mut summariser),
+        )
+        .unwrap();
+        assert_eq!(turn.device.0, "desktop");
+        assert_eq!(a.conversation.len(), 2);
+        assert_eq!(
+            turn.summary_report.expect("summary report").applied,
+            vec!["turn.summary.turn-1".to_string()]
+        );
+    }
+    // --- END: turn summarisation ---
 }

@@ -15,7 +15,15 @@ pub enum TrustLevel {
     PairedWithEnclave,
 }
 
-/// What a device reports about itself.
+/// What a device reports about itself: CPU, total memory, NPU, and
+/// power state.
+///
+/// The GPU is advertised separately, in
+/// [`crate::capability::AdvertisedCapability`]: this struct is
+/// constructed literally in `identity`, `self_resolve`, `acm-ai`
+/// and `acm-node`, so adding a field here would break those call
+/// sites. The GPU claim rides alongside it and only counts once it
+/// has arrived through a Twin-signed manifest.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Capability {
     pub device_name: String,
@@ -27,18 +35,38 @@ pub struct Capability {
 }
 
 impl Capability {
-    /// Rough single-number score used for routing. Not a benchmark.
-    pub fn routing_score(&self) -> f64 {
-        let base = self.cpu_cores as f64 * 1.0 + self.ram_gb * 0.5;
-        let npu_bonus = if self.has_npu { 4.0 } else { 0.0 };
-        let power_factor = match (self.plugged_in, self.battery_percent) {
+    /// Total system memory in gigabytes, as advertised. GPU memory
+    /// is separate — see `crate::capability::GpuInfo::memory_gb`.
+    pub fn total_memory_gb(&self) -> f64 {
+        self.ram_gb
+    }
+
+    /// True when the device is on mains power. Background work
+    /// prefers mains-powered devices; see
+    /// `crate::capability::AdvertisedCapability::score_for`.
+    pub fn is_mains_powered(&self) -> bool {
+        self.plugged_in
+    }
+
+    /// Power factor from the power state: mains power counts
+    /// fully, a low battery counts for little. Routing multiplies
+    /// scores by this, so a device on a nearly dead battery is
+    /// never picked for real work, GPU or not.
+    pub fn power_factor(&self) -> f64 {
+        match (self.plugged_in, self.battery_percent) {
             (true, _) => 1.0,
             (false, Some(b)) if b >= 50 => 0.8,
             (false, Some(b)) if b >= 20 => 0.5,
             (false, Some(_)) => 0.1,
             (false, None) => 1.0,
-        };
-        (base + npu_bonus) * power_factor
+        }
+    }
+
+    /// Rough single-number score used for routing. Not a benchmark.
+    pub fn routing_score(&self) -> f64 {
+        let base = self.cpu_cores as f64 * 1.0 + self.ram_gb * 0.5;
+        let npu_bonus = if self.has_npu { 4.0 } else { 0.0 };
+        (base + npu_bonus) * self.power_factor()
     }
 }
 
@@ -69,5 +97,14 @@ mod tests {
         let without = cap(8, 16.0, false, None, true);
         let with = cap(8, 16.0, true, None, true);
         assert!(with.routing_score() > without.routing_score());
+    }
+
+    #[test]
+    fn total_memory_and_mains_accessors() {
+        let c = cap(8, 16.0, false, None, true);
+        assert_eq!(c.total_memory_gb(), 16.0);
+        assert!(c.is_mains_powered());
+        let battery = cap(8, 16.0, false, Some(80), false);
+        assert!(!battery.is_mains_powered());
     }
 }

@@ -32,6 +32,13 @@
 //!   the assistant's memory and conversation saved to a local
 //!   JSON file, so they survive a restart. A local file store,
 //!   not a synced database — it does not move between devices.
+//! - [`McpServer`] — the Twin's tools over the Model Context
+//!   Protocol (2025-06-18), JSON-RPC 2.0 on stdio. Five tools
+//!   (verify identity, route a task, read/write Twin Memory,
+//!   attest presence), every call passing through the Twin gate
+//!   first: a signed identity proof in `params._meta`, verified
+//!   with real Ed25519 via `acm-core`. No network listener, no
+//!   API key, no cloud.
 //!
 //! What this is NOT: a model, or a cloud API. It is the full
 //! assistant layer in front of a local model. Bring your own
@@ -44,8 +51,10 @@ pub mod assistant;
 pub mod backend;
 pub mod conversation;
 pub mod local;
+pub mod mcp;
 pub mod memory;
 pub mod persist;
+pub mod summarise;
 pub mod task;
 
 #[cfg(feature = "mistral")]
@@ -58,6 +67,10 @@ pub use assistant::{run_assistant_turn, Assistant, AssistantTurn};
 pub use backend::{AiBackend, AiError};
 pub use conversation::{Conversation, Message, Role};
 pub use local::LocalBackend;
+pub use mcp::{
+    AttestationClaim, AttestationVerifier, Caller, InMemoryTwinMemory, McpError, McpMemoryStore,
+    McpServer, MemoryRecord, NoSignatureVerifier, MCP_PROTOCOL_VERSION,
+};
 pub use memory::{ask_with_memory, cosine_similarity, MemoryEntry, MemoryStore, ScoredMemory};
 pub use persist::{load_assistant, save_assistant, PersistError};
 pub use task::{run_ai_task, AiKind, AiResult, AiTask, AiTaskError};

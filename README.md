@@ -53,7 +53,40 @@ you depart. See `ONE_PROJECT.md` for the full story.
   conflict reporting on merge, signed paired-device list, signed
   manifest, JSON export/import for migration, and recovery-key
   reissue of a new Twin after the main key is lost
-- A passing test suite (`cargo test`) — 188 tests
+- A passing test suite (`cargo test`) — 292 tests
+- **A2A handshake (`acm-twin/src/a2a.rs`, A2A v1.0.0):** the
+  Twin's Agent Card, derived from the signed manifest and
+  signed by the Twin key (JWS/EdDSA). A peer verifies the card
+  against the Twin id it already authenticated over iroh — no
+  HTTPS, no API key, no central server. `node a2a-card` /
+  `a2a-listen` / `a2a-send` are the node commands. The task
+  exchange is proven in-process; a live two-machine exchange
+  is still unproven.
+- **MCP server (`acm-ai/src/mcp.rs`, protocol 2025-06-18):**
+  the Twin as an MCP server over stdio — `twin_verify_identity`,
+  `twin_route_task`, `twin_memory_read`, `twin_memory_write`,
+  `twin_attest_presence` — every call passing the Twin gate
+  first (signed identity proof, -32002 without one). Any MCP
+  client can use the Twin locally, behind its own gate. The
+  server in `acm-ai` is unsigned by design (no Ed25519 there);
+  `acm-node/src/bin/mcp_wiring.rs` wires in the real signed
+  Twin Memory store and the real attestation verifier, and
+  `node mcp-serve` runs it over stdio.
+- **Memory summarisation (`acm-ai/src/summarise.rs`):** a
+  finished assistant turn is compressed into a signed Twin
+  Memory entry — summary plus key facts, versioned and signed
+  by the Twin, merged through the normal trust rules. Conflicts
+  are reported, never silently overwritten.
+- **GPU capability + home workload routing
+  (`acm-core/src/capability.rs`, `acm-core/src/task.rs`):**
+  devices advertise CPU, GPU and memory inside the signed
+  manifest; model work prefers GPU-bearing devices, background
+  work does not care about the GPU, and a Private task never
+  leaves the home mesh for a bigger GPU on an untrusted device.
+  Twin Memory entries carry a locality tag (`OnDevice` /
+  `Mesh`) and the outbound gate decides what may leave.
+  Claims are self-reported — nothing here probes hardware or
+  runs a model.
 - **Twin keys in the OS keychain (`acm-twin/src/keychain.rs`):**
   the signing and recovery keys live in the OS keychain where
   one exists (macOS Keychain, Windows Credential Manager,
@@ -126,12 +159,14 @@ you depart. See `ONE_PROJECT.md` for the full story.
 
 - **acm-core — the rules:** device identity, signed capabilities,
   routing (private tasks never go to untrusted devices), pairing
-  code and signed handshake.
+  code and signed handshake, capability advertisement and
+  workload routing (model work prefers GPU devices, background
+  work does not).
 - **acm-twin — the identity:** the Twin itself — ID from the public
   key, profile, versioned context, signed manifest, paired-device
   list, recovery-key reissue, encrypted export, OS keychain
-  storage, signed revocation, presence attestation, and Loro
-  CRDT sync of Twin Memory.
+  storage, signed revocation, presence attestation, Loro
+  CRDT sync of Twin Memory, and the signed A2A Agent Card.
 - **acm-net — the networking:** Phase 1 discovery and pairing —
   mDNS on the LAN, the pairing session tying code + handshake
   together, and the iroh transport: the Twin key is the endpoint
@@ -149,7 +184,10 @@ you depart. See `ONE_PROJECT.md` for the full story.
   `Assistant` that runs a turn end to end. An AI task is routed
   by the Twin *before* any prompt is sent — a private prompt
   never goes to an untrusted device, even if it has the bigger
-  model.
+  model. The Twin is also an MCP server (stdio, protocol
+  2025-06-18) exposing verify, route, memory and attest as
+  tools behind the Twin gate, and a finished turn can be
+  compressed into a signed Twin Memory entry.
 - **acm-node — the runner:** the program you actually run. It puts
   the others together — `cargo run` for the node, `demo` for
   the full two-device story, `bench` for the timings.
@@ -159,6 +197,41 @@ you depart. See `ONE_PROJECT.md` for the full story.
   candle-fl, Burn and Flower — they do not work on this project,
   their patterns fed into it.
 
+## How this differs from OpenClaw — and what it is for
+
+OpenClaw (395,805 stars, December 2026) is the biggest thing
+in personal AI on GitHub right now, and it proves the idea this
+repo is built on: an assistant you own, on your own machine,
+meeting you in WhatsApp, Telegram, Discord and the rest. Its
+shape is worth studying — one Gateway process per host, channel
+adapters that normalise every messaging platform into one
+internal message, an access policy that says no *before* the
+model ever sees a message, sessions, skills, persistent memory.
+
+What OpenClaw does not have is the part this repo builds: a
+portable identity. Its Gateway is bound to one host — one
+WhatsApp session per machine, one Telegram connection, one
+config file. There is no signed identity that moves between
+your devices, no mesh in which your devices trust each other
+by key, no revocation when a device is lost, and no way for
+two of your own assistants to prove who they are to each
+other without an API key or a registry.
+
+That is what the Twin is for. ACM-twin is the missing
+identity layer for a personal assistant that meets you in
+your chats: the Twin is who the assistant *is*, the mesh is
+how its devices find and trust each other, and the MCP server
+is how any MCP client — Claude, OpenClaw, or anything else
+speaking MCP — can use the Twin locally, behind its own gate.
+OpenClaw is the wave; the Twin is what lets the assistant in
+that wave travel with you instead of living on one machine.
+
+zeroclaw (33,706 stars, December 2026, Rust, Apache-2.0) is
+the closest in spirit — "you own the agent, the data, the
+machine" — and the clearest proof the Twin-plus-mesh gap is
+still open: single-machine, no cross-device identity. See
+`MARKET.md` for both, next to Linger.
+
 ## What it does NOT do
 
 - The two-device exchange exists as the `node` binary (iroh,
@@ -166,7 +239,23 @@ you depart. See `ONE_PROJECT.md` for the full story.
   sandbox blocks UDP, and iroh is QUIC-over-UDP. The live tests
   are gated behind `ACM_NET_LIVE=1`; run them on real hardware.
   NAT behaviour with relays off is unproven, and mDNS is not yet
-  wired to iroh addresses.
+  wired to iroh addresses. The A2A task exchange is proven
+  in-process only, and the `iroh://` Agent Card URL is an
+  ACM-local deviation a stock HTTPS A2A client cannot dial.
+- The MCP server inside `acm-ai` is unsigned by design (that
+  crate has no Ed25519) and its default attestation verifier
+  refuses by design. The real signed store and verifier are
+  wired in by `acm-node/src/bin/mcp_wiring.rs` (`node
+  mcp-serve`): memory written over MCP lands as a signed entry
+  in `twin-memory.json`, and attestations are verified for real.
+  Memory summarisation extracts facts with cue-word
+  heuristics, not a model; a signature proves the Twin signed
+  a summary, not that it is true.
+- GPU capability claims are self-reported: a signature proves
+  who claimed a GPU, not that the GPU exists. Nothing here
+  probes hardware, runs a model, or moves work across a
+  network. No 6G code exists — 6G is a future-direction note
+  in `RESEARCH.md` only, with no timeline claimed.
 - AI is the full assistant layer in front of a local model, not
   a model itself. The local backend summarises and embeds
   deterministically for tests and demos; the Ollama backend needs
